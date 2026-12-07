@@ -4,7 +4,7 @@
 
 | Page | What it covers |
 | --- | --- |
-| [Getting started](getting-started.md) | Installing a release or building from source, opening projects, the start screen, the app launcher entry |
+| [Getting started](getting-started.md) | Installing a release or building from source, opening projects, windows, the start screen, the app launcher entry |
 | [The editor](editor.md) | The window and its tool windows, search, Structure, Markdown preview, terminal, saving and reloading |
 | [Keymap](keymap.md) | The default shortcuts and your own `keymap.toml` |
 | [Languages](languages.md) | Supported languages, file associations, language servers and how to install them |

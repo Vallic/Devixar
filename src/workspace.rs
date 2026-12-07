@@ -17,6 +17,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::app_root::OpenIn;
 use crate::debugger::{self, Debugger, DebuggerEvent};
 use crate::docs::DocsPanel;
 use crate::editor::{EditorPane, EditorPaneEvent};
@@ -230,6 +231,7 @@ impl Focusable for Workspace {
 impl Workspace {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let root = root.canonicalize().unwrap_or(root);
+        crate::app_root::set_window_project(window.window_handle(), Some(root.clone()), cx);
         let session = Session::load();
         let saved = session.project(&root).cloned().unwrap_or_default();
         let project_name: SharedString = session.display_name(&root).into();
@@ -1270,12 +1272,67 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Opens a project from this window. A window that shows it already
+    /// comes to the front; otherwise `open_project_in` says where it goes.
     pub fn open_project(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let root = root.canonicalize().unwrap_or(root);
+        if root == self.root {
+            return;
+        }
+        if let Some(other) = crate::app_root::window_of(&root, cx) {
+            crate::app_root::activate(other, cx);
+            return;
+        }
+        match OpenIn::from_setting(&Settings::global(cx).open_project_in) {
+            OpenIn::NewWindow => self.open_in_new_window(Some(root), window, cx),
+            OpenIn::CurrentWindow => self.replace_project(root, window, cx),
+            OpenIn::Ask => {
+                let this = cx.entity().downgrade();
+                crate::app_root::ask_where(
+                    &root.clone(),
+                    &self.project_name.clone(),
+                    move |choice, window, cx| {
+                        _ = this.update(cx, |ws, cx| match choice {
+                            OpenIn::NewWindow => {
+                                ws.open_in_new_window(Some(root.clone()), window, cx)
+                            }
+                            _ => ws.replace_project(root.clone(), window, cx),
+                        });
+                    },
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// This window shows `root` instead of its project.
+    fn replace_project(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.editor
             .update(cx, |editor, cx| editor.save_all(window, cx));
         self.save_session(cx);
         *self = Self::new(root, window, cx);
         cx.notify();
+    }
+
+    /// A window for a project, or for the start screen with `None`.
+    fn open_in_new_window(
+        &mut self,
+        root: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Keep this window's files and session as they are now.
+        self.editor
+            .update(cx, |editor, cx| editor.save_all(window, cx));
+        self.save_session(cx);
+        let near = crate::app_root::bounds_of(window);
+        cx.defer(move |cx| {
+            let bounds = crate::app_root::next_bounds(Some(near), cx);
+            if let Err(err) = crate::app_root::open_window(root, bounds, cx) {
+                log::warn!("could not open a window: {err:#}");
+            }
+        });
     }
 
     // ------------------------------------------------------------ events
@@ -2813,6 +2870,7 @@ impl Workspace {
             "rename-project" => self.rename_project(window, cx),
             "reindex-project" => self.reindex_project(window, cx),
             "close-project" => self.close_project(window, cx),
+            "new-window" => self.open_in_new_window(None, window, cx),
             "refresh-tree" => self.project.update(cx, |project, cx| project.refresh(cx)),
             "search-tree" => self.open_search(window, cx),
             "local-history" => {
@@ -3537,6 +3595,10 @@ impl Workspace {
                         .item(item(
                             "Open Folder…",
                             Rc::new(|ws, w, cx| ws.on_open_folder(&OpenFolder, w, cx)),
+                        ))
+                        .item(item(
+                            "New Window",
+                            Rc::new(|ws, w, cx| ws.open_in_new_window(None, w, cx)),
                         ));
                     if !recent.is_empty() {
                         let this = this.clone();
@@ -4354,6 +4416,7 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("rename-project", "Rename Project…", ""),
     ("reindex-project", "Reindex Project", ""),
     ("close-project", "Close Project", ""),
+    ("new-window", "New Window", ""),
     ("format", "Reformat Code", "Ctrl+Alt+L"),
     ("parameter-info", "Parameter Info", "Ctrl+P"),
     ("optimize-imports", "Optimize Imports", "Ctrl+Alt+O"),

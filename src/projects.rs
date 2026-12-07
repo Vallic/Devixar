@@ -153,6 +153,25 @@ pub fn location(root: &Path) -> PathBuf {
         .unwrap_or_else(|| root.to_path_buf())
 }
 
+/// The project folder for a file: the nearest folder with version control
+/// or a project manifest, else the file's own folder.
+pub fn project_root_for(file: &Path) -> PathBuf {
+    const MARKERS: &[&str] = &[
+        ".git",
+        "Cargo.toml",
+        "go.mod",
+        "package.json",
+        "composer.json",
+        "pyproject.toml",
+    ];
+    let start = file.parent().unwrap_or(file);
+    start
+        .ancestors()
+        .find(|dir| MARKERS.iter().any(|m| dir.join(m).exists()))
+        .unwrap_or(start)
+        .to_path_buf()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

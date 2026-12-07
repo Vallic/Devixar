@@ -39,7 +39,9 @@ Highlighting uses tree-sitter; the terminal uses alacritty's terminal engine.
 | `src/run_context.rs` | Test at the cursor, per language and test runner |
 | `src/themes.rs`, `assets/themes/` | UI theme, syntax color schemes, fonts |
 | `src/desktop.rs`, `assets/devixar.svg` | App launcher entry and icon (`devixar-light.svg` for light backgrounds) |
-| `src/app_root.rs`, `src/welcome.rs`, `src/projects.rs` | The start screen and the project list |
+| `src/app_root.rs` | Windows: what each shows (the start screen or a project), which window shows which project, opening new ones and what other starts hand over |
+| `src/instance.rs` | Running once: a second start hands its folders and files to the running Devixar over a socket |
+| `src/welcome.rs`, `src/projects.rs` | The start screen and the project list |
 | `src/debugger/` | Breakpoints, the Debug window, Delve (DAP) and Xdebug (DBGp) clients |
 | `src/code_style.rs` | Code style: presets, `.editorconfig`, formatters |
 | `src/diff_view.rs`, `src/local_history.rs`, `src/local_history_view.rs` | Diffs, and local history |

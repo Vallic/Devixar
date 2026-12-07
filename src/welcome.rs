@@ -143,6 +143,13 @@ impl Welcome {
             window.push_notification(format!("{} no longer exists.", root.display()), cx);
             return;
         }
+        // Open in another window already: bring that one forward.
+        if let Some(other) = crate::app_root::window_of(&root, cx)
+            && other.window_id() != window.window_handle().window_id()
+        {
+            crate::app_root::activate(other, cx);
+            return;
+        }
         cx.emit(WelcomeEvent::Open(root));
     }
 

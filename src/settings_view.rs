@@ -576,7 +576,21 @@ fn appearance_page(workspace: &WeakEntity<Workspace>, cx: &App) -> SettingPage {
             ]),
         )
         .group(
-            section("Start Screen").items([
+            section("Projects and Windows").items([
+                SettingItem::new(
+                    "Open projects",
+                    SettingField::dropdown(
+                        vec![
+                            ("ask".into(), "Ask each time".into()),
+                            ("new_window".into(), "In a new window".into()),
+                            ("current_window".into(), "In the current window".into()),
+                        ],
+                        |cx| Settings::global(cx).open_project_in.clone().into(),
+                        |value, cx| save("open_project_in", value.to_string(), cx),
+                    )
+                    .default_value("ask"),
+                )
+                .description("Where Open Folder… and Recent Projects open a project from a project's window. A project open in another window already comes to the front instead."),
                 SettingItem::new(
                     "Group projects by",
                     SettingField::dropdown(
@@ -587,14 +601,14 @@ fn appearance_page(workspace: &WeakEntity<Workspace>, cx: &App) -> SettingPage {
                     .default_value("language"),
                 ),
                 SettingItem::new(
-                    "Reopen the last project at startup",
+                    "Reopen projects at startup",
                     SettingField::switch(
                         |cx| Settings::global(cx).reopen_last_project,
                         |value, cx| save("reopen_last_project", value, cx),
                     )
                     .default_value(false),
                 )
-                .description("Off: start with the list of projects. Starting with a folder or file argument always opens it."),
+                .description("The projects that were open when Devixar closed, each in its own window. Off: start with the list of projects. A folder or file given when starting Devixar always opens."),
             ]),
         )
 }

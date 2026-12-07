@@ -56,7 +56,7 @@ fn entry(exe: &Path, icon: &Path) -> String {
          Name={APP_TITLE}\n\
          GenericName=Code Editor\n\
          Comment=Fast native code editor\n\
-         Exec={exec} %f\n\
+         Exec={exec} %F\n\
          Icon={icon}\n\
          Terminal=false\n\
          StartupNotify=true\n\
@@ -141,7 +141,7 @@ mod tests {
         for key in [
             "Type=Application\n",
             "Name=Devixar\n",
-            "Exec=/opt/devixar %f\n",
+            "Exec=/opt/devixar %F\n",
             "Icon=/i/devixar.svg\n",
         ] {
             assert!(text.contains(key), "{key}");

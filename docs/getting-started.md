@@ -62,15 +62,35 @@ devixar --install-desktop     # launcher entry and icon in ~/.local/share
 ## Opening projects
 
 ```sh
-devixar [FOLDER | FILE | FILE:LINE[:COLUMN]]
+devixar [FOLDER | FILE | FILE:LINE[:COLUMN]]...
 ```
 
 A folder opens as a project; a file opens in the editor, at a line and
 column when given as compilers, tests and coding agents print them
 (`src/main.rs:12:5`). Without an argument
 Devixar shows the start screen with your projects
-(`reopen_last_project = true` in [settings](settings.md) opens the last one
-instead).
+(`reopen_last_project = true` in [settings](settings.md) opens the projects
+that were open when Devixar closed instead, each in its own window).
+
+## Windows
+
+Each window shows one project. The project's menu (its name at the top
+left) has Open Folder… and Recent Projects; Devixar asks whether to open the
+project in a new window or in this one, in place of its project. Tick
+"Remember my choice" to stop asking, or set it in Settings → Appearance →
+Open projects (`open_project_in` in [settings](settings.md)). A project that
+is open in another window already comes to the front instead.
+
+Devixar runs once: starting it again while it runs (`devixar FOLDER`, a
+file opened with Devixar from the file manager or Finder, the app icon)
+hands the folders and files to the running Devixar, which opens each in the
+window that shows its project, else in a new window, and exits. A file
+opens in the window whose project holds it.
+
+New Window in the same menu (or in Find Action) opens a window with the start
+screen. Close Project closes the window when other windows are open; in the
+last window it goes back to the start screen. Closing the last window quits
+Devixar.
 
 ## The start screen
 

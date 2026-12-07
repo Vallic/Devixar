@@ -7,7 +7,27 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
-## [Unreleased]
+## [0.1.1] - 2026-12-07
+
+### Added
+
+- A window for each project: open a project in a new window or in the
+  current one (Devixar asks, or remembers your choice), New Window, and
+  reopening every project that was open at the last close.
+- Devixar runs once: starting it again (from a terminal, the file manager,
+  Finder or the app icon) hands the folders and files to the running one,
+  which opens them in the window of their project or a new one.
+- Several folders and files on the command line.
+- macOS: "Open With" and the Dock icon take folders too.
+
+### Fixed
+
+- macOS: terminal tabs start a login shell, as Terminal does, so
+  `~/.zprofile` runs (Homebrew's PATH); started from Finder or the Dock,
+  Devixar takes the login shell's environment, so tools like `ddev`,
+  `docker` and Homebrew's language servers are found.
+- macOS: files opened with Devixar from Finder open.
+- An unknown command-line option is an error instead of a folder name.
 
 ## [0.1.0] - 2026-12-07
 

@@ -32,6 +32,7 @@ mod git_panel;
 mod grammars;
 mod grid;
 mod import;
+mod instance;
 mod keymap;
 mod languages;
 mod licenses;
@@ -66,7 +67,6 @@ mod workspace;
 
 use std::path::{Path, PathBuf};
 
-use gpui_kit::component::{Theme, TitleBar};
 use gpui_kit::*;
 
 /// Binary, config and data folders, the project's `.devixar/` folder.
@@ -74,8 +74,6 @@ pub const APP_NAME: &str = "devixar";
 /// Shown in the window title and title bar.
 pub const APP_TITLE: &str = "Devixar";
 
-/// The project folder for a file: the nearest folder with version control
-/// or a project manifest, else the file's own folder.
 /// `src/main.rs:12:5` → the file, and line 12, column 5 counted from 0. Only
 /// when the whole doesn't name a file itself.
 fn split_location(path: PathBuf) -> (PathBuf, Option<(u32, u32)>) {
@@ -103,31 +101,14 @@ fn split_location(path: PathBuf) -> (PathBuf, Option<(u32, u32)>) {
     }
 }
 
-fn project_root_for(file: &Path) -> PathBuf {
-    const MARKERS: &[&str] = &[
-        ".git",
-        "Cargo.toml",
-        "go.mod",
-        "package.json",
-        "composer.json",
-        "pyproject.toml",
-    ];
-    let start = file.parent().unwrap_or(file);
-    start
-        .ancestors()
-        .find(|dir| MARKERS.iter().any(|m| dir.join(m).exists()))
-        .unwrap_or(start)
-        .to_path_buf()
-}
-
 fn main() {
-    terminal::forget_parent_terminal();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
     let arg = std::env::args_os().nth(1).map(PathBuf::from);
     match arg.as_deref().and_then(Path::to_str) {
         Some("--help" | "-h") => {
-            println!("Usage: {APP_NAME} [FOLDER | FILE]");
+            println!("Usage: {APP_NAME} [FOLDER | FILE[:LINE[:COLUMN]]]...");
+            println!("       (opened in the running {APP_TITLE}, if one runs)");
             println!("       {APP_NAME} --version             print the version");
             println!(
                 "       {APP_NAME} --install-server NAME download a language server, such as marksman"
@@ -175,125 +156,141 @@ fn main() {
         }
         _ => {}
     }
-    // FILE:LINE[:COLUMN], as compilers, tests and agents print locations.
-    let (arg, at) = match arg.map(split_location) {
-        Some((path, at)) => (Some(path), at),
-        None => (None, None),
+    // Folders and files to open; FILE:LINE[:COLUMN] as compilers, tests and
+    // agents print locations.
+    let mut targets = Vec::new();
+    for arg in std::env::args_os().skip(1).map(PathBuf::from) {
+        if arg.to_str().is_some_and(|a| a.starts_with('-')) {
+            eprintln!(
+                "{APP_NAME}: unknown option {}; see {APP_NAME} --help",
+                arg.display()
+            );
+            std::process::exit(2);
+        }
+        let (path, at) = split_location(arg);
+        targets.push(instance::Target {
+            path: path.canonicalize().unwrap_or(path),
+            at,
+        });
+    }
+    // Devixar runs already: it opens them (or comes to the front).
+    let server = match instance::claim(&targets) {
+        instance::Claim::Forwarded => return,
+        instance::Claim::Primary(server) => Some(server),
+        instance::Claim::Alone => None,
     };
-    let arg = arg.map(|p| p.canonicalize().unwrap_or(p));
-    let (root, file) = match arg {
-        Some(path) if path.is_file() => (Some(project_root_for(&path)), Some(path)),
-        Some(path) => (Some(path), None),
-        // The project list, or the last project when the settings say so.
-        None if settings::Settings::load().reopen_last_project => (
-            settings::Session::load()
-                .recent_projects
-                .into_iter()
-                .find(|p| p.is_dir()),
-            None,
-        ),
-        None => (None, None),
+    // Before any thread starts: both change this process's environment.
+    platform::load_login_environment();
+    terminal::forget_parent_terminal();
+
+    // The projects that were open, when the settings say to reopen them.
+    let reopen = if targets.is_empty() && settings::Settings::load().reopen_last_project {
+        app_root::projects_to_reopen(&settings::Session::load())
+    } else {
+        Vec::new()
     };
+    // Later starts of Devixar, and on macOS files opened from Finder.
+    let (opened_tx, opened) = smol::channel::unbounded::<Vec<instance::Target>>();
+    if let Some(server) = server {
+        server.serve(opened_tx.clone());
+    }
+    let application = gpui_kit::application().with_assets(assets::AppAssets);
+    application.on_open_urls(move |urls| {
+        let targets: Vec<instance::Target> = urls
+            .iter()
+            .filter_map(|url| instance::file_url_path(url))
+            .map(|path| instance::Target { path, at: None })
+            .collect();
+        if !targets.is_empty() {
+            let _ = opened_tx.try_send(targets);
+        }
+    });
+    application.run(move |cx| {
+        gpui_kit::init(cx);
 
-    gpui_kit::application()
-        .with_assets(assets::AppAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
+        let settings = settings::Settings::load();
+        let extensions = extensions::Extensions::load();
+        let mut languages = languages::Languages::builtin();
+        languages.extend(extensions.languages.clone());
+        for problem in languages.set_associations(&settings.file_associations) {
+            log::warn!("file_associations: {problem}");
+        }
+        cx.set_global(settings);
+        cx.set_global(languages);
+        cx.set_global(extensions);
 
-            let settings = settings::Settings::load();
-            let extensions = extensions::Extensions::load();
-            let mut languages = languages::Languages::builtin();
-            languages.extend(extensions.languages.clone());
-            for problem in languages.set_associations(&settings.file_associations) {
-                log::warn!("file_associations: {problem}");
+        grammars::register();
+        editor::init(cx);
+        grid::init(cx);
+        databases::init(cx);
+        project_panel::init(cx);
+        tree_search::init(cx);
+        structure_panel::init(cx);
+        licenses::init(cx);
+        update::init(cx);
+        terminal::init(cx);
+        workspace::init(cx);
+        lsp::init(cx);
+        debugger::init(cx);
+        for problem in keymap::apply(cx) {
+            log::warn!("{problem}");
+        }
+
+        app_root::init(cx);
+
+        if targets.is_empty() {
+            // One window per project, each a little below the one
+            // before; the start screen when there is none.
+            let mut projects: Vec<Option<PathBuf>> = reopen.into_iter().map(Some).collect();
+            if projects.is_empty() {
+                projects.push(None);
             }
-            cx.set_global(settings);
-            cx.set_global(languages);
-            cx.set_global(extensions);
-
-            grammars::register();
-            editor::init(cx);
-            grid::init(cx);
-            databases::init(cx);
-            project_panel::init(cx);
-            tree_search::init(cx);
-            structure_panel::init(cx);
-            licenses::init(cx);
-            update::init(cx);
-            terminal::init(cx);
-            workspace::init(cx);
-            lsp::init(cx);
-            debugger::init(cx);
-            for problem in keymap::apply(cx) {
-                log::warn!("{problem}");
-            }
-
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(1440.), px(900.)), cx)),
-                window_min_size: Some(size(px(640.), px(400.))),
-                app_id: Some(APP_NAME.into()),
-                #[cfg(target_os = "linux")]
-                window_decorations: Some(WindowDecorations::Client),
-                ..TitleBar::window_options()
-            };
-            let opened = gpui_kit::open_window(options, cx, move |window, cx| {
-                let settings = settings::Settings::global(cx).clone();
-                themes::apply(&settings, Some(window), cx);
-                // Follow the desktop's light/dark switch when the theme is "system".
-                window
-                    .observe_window_appearance(|window, cx| {
-                        if settings::Settings::global(cx).theme == "system" {
-                            Theme::sync_system_appearance(Some(window), cx);
-                        }
-                    })
-                    .detach();
-                cx.new(|cx| app_root::AppRoot::new(root.clone(), window, cx))
-            });
-            match opened {
-                Ok((window, app)) => {
-                    let workspace = app.read(cx).workspace();
-                    if let (Some(file), Some(workspace)) = (file, &workspace) {
-                        _ = window.update(cx, |_, window, cx| {
-                            workspace.update(cx, |ws, cx| match at {
-                                Some((line, column)) => ws.open_at(&file, line, column, window, cx),
-                                None => ws.open_file(&file, window, cx),
-                            });
-                        });
-                    }
-                    // Development aid: run a Find Action command at startup, such
-                    // as DEVIXAR_ACTION=settings, to look at a screen without input;
-                    // DEVIXAR_ACTION_DELAY=ms waits first (for a language server).
-                    if let (Ok(action), Some(workspace)) =
-                        (std::env::var("DEVIXAR_ACTION"), workspace)
-                    {
-                        let delay = std::env::var("DEVIXAR_ACTION_DELAY")
-                            .ok()
-                            .and_then(|ms| ms.parse().ok())
-                            .unwrap_or(0);
-                        cx.spawn(async move |cx| {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_millis(delay))
-                                .await;
-                            _ = window.update(cx, |_, window, cx| {
-                                workspace.update(cx, |ws, cx| ws.run_action(&action, window, cx));
-                            });
-                        })
-                        .detach();
-                    }
-                }
-                Err(err) => {
+            let mut bounds = app_root::next_bounds(None, cx);
+            for project in projects {
+                if let Err(err) = app_root::open_window(project, bounds, cx) {
                     eprintln!("{APP_NAME}: could not open a window: {err:#}");
-                    cx.quit();
                 }
+                bounds = app_root::next_bounds(Some(bounds), cx);
             }
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
+        } else {
+            app_root::open_targets(targets, cx);
+            if cx.windows().is_empty() {
+                app_root::open_targets(Vec::new(), cx);
+            }
+        }
+        if cx.windows().is_empty() {
+            cx.quit();
+            return;
+        }
+        cx.spawn(async move |cx| {
+            while let Ok(targets) = opened.recv().await {
+                cx.update(|cx| app_root::open_targets(targets, cx));
+            }
+        })
+        .detach();
+        // Development aid: run a Find Action command at startup, such
+        // as DEVIXAR_ACTION=settings, to look at a screen without input;
+        // DEVIXAR_ACTION_DELAY=ms waits first (for a language server).
+        if let (Ok(action), Some((window, workspace))) = (
+            std::env::var("DEVIXAR_ACTION"),
+            app_root::first_workspace(cx),
+        ) {
+            let delay = std::env::var("DEVIXAR_ACTION_DELAY")
+                .ok()
+                .and_then(|ms| ms.parse().ok())
+                .unwrap_or(0);
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(delay))
+                    .await;
+                _ = window.update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| ws.run_action(&action, window, cx));
+                });
             })
             .detach();
-            cx.activate(true);
-        });
+        }
+        cx.activate(true);
+    });
 }
 
 #[cfg(test)]
