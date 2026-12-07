@@ -109,6 +109,7 @@ fn account_shell() -> Option<String> {
 /// What starts the user's shell as a login shell where terminals do that:
 /// on macOS (Terminal and iTerm2 do), so `~/.zprofile` runs, where
 /// Homebrew puts its folder on PATH.
+#[cfg(unix)]
 pub fn login_shell_args() -> &'static [&'static str] {
     if cfg!(target_os = "macos") {
         &["-l"]
