@@ -19,6 +19,11 @@ asking.
 When the agent exits, its tab stays open with the shell, so you can read the
 output or start it again.
 
+The agent gets every key, as in a terminal of its own: Tab, Shift+Tab and
+Escape are its, and so is Shift+Enter, which starts a new line in Claude
+Code (Enter sends). That works through the kitty keyboard protocol, which
+the agents turn on themselves; see [the terminal](editor.md#terminal).
+
 ## Agents Devixar finds
 
 These are listed when their command is on `PATH` or in the usual per-user

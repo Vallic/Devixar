@@ -19,6 +19,7 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
+    super::view::init(cx);
     cx.bind_keys([
         KeyBinding::new("ctrl-pagedown", NextTerminalTab, Some("TerminalPanel")),
         KeyBinding::new("ctrl-pageup", PreviousTerminalTab, Some("TerminalPanel")),
@@ -309,6 +310,17 @@ impl TerminalPanel {
         if !self.tabs.is_empty() {
             self.activate(self.active, window, cx);
         }
+    }
+
+    /// Each tab's shell process and label, for the memory indicator.
+    pub fn processes(&self, cx: &App) -> Vec<(u32, String)> {
+        self.tabs
+            .iter()
+            .filter_map(|tab| {
+                let pid = tab.view.read(cx).pid()?;
+                Some((pid, self.tab_label(tab, cx).to_string()))
+            })
+            .collect()
     }
 
     fn tab_label(&self, tab: &TerminalTab, cx: &App) -> SharedString {

@@ -576,6 +576,28 @@ fn appearance_page(workspace: &WeakEntity<Workspace>, cx: &App) -> SettingPage {
             ]),
         )
         .group(
+            section("Status Bar").items([
+                SettingItem::new(
+                    "Memory in use",
+                    SettingField::switch(
+                        |cx| Settings::global(cx).memory_indicator,
+                        |value, cx| save("memory_indicator", value, cx),
+                    )
+                    .default_value(true),
+                )
+                .description("The memory Devixar and the programs it started use. Click it for what that is made of: Devixar itself, each language server, each terminal tab with what runs in it."),
+                SettingItem::new(
+                    "Who changed the line",
+                    SettingField::switch(
+                        |cx| Settings::global(cx).line_blame,
+                        |value, cx| save("line_blame", value, cx),
+                    )
+                    .default_value(true),
+                )
+                .description("The author, date and commit message of the line at the cursor, from git blame."),
+            ]),
+        )
+        .group(
             section("Projects and Windows").items([
                 SettingItem::new(
                     "Open projects",
@@ -948,46 +970,52 @@ fn debugger_page() -> SettingPage {
 /// Import from JetBrains IDEs and VS Code: one row per installation found.
 fn import_page() -> SettingPage {
     let mut sources: Vec<(String, bool, std::path::PathBuf)> = Vec::new();
-    // One per product: the newest version is listed first.
-    let mut seen = Vec::new();
-    for found in crate::import::jetbrains_installations() {
-        let product: String = found
-            .name
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_string();
-        if !seen.contains(&product) {
-            seen.push(product);
-            sources.push((found.name, true, found.dir));
-        }
+    // One per product: its newest version.
+    for found in crate::import::jetbrains_products() {
+        sources.push((found.name, true, found.dir));
     }
     for found in crate::import::vscode_installations() {
         sources.push((found.name, false, found.dir));
     }
-    let items: Vec<SettingItem> = if sources.is_empty() {
-        vec![
+    let mut items: Vec<SettingItem> = Vec::new();
+    if sources.is_empty() {
+        items.push(
             SettingItem::new("Nothing to import", SettingField::render(|_, _, _| div()))
-                .description(
-                    "No JetBrains IDE (~/.config/JetBrains) or VS Code settings were found.",
-                ),
-        ]
+                .description("No JetBrains IDE or VS Code settings were found on this computer."),
+        );
     } else {
+        items.push(
+            SettingItem::new(
+                "Projects of all editors",
+                SettingField::render(|_, _, _| {
+                    Button::new("import-all-projects")
+                        .label("Import…")
+                        .outline()
+                        .small()
+                        .on_click(|_, window, cx| import_projects(window, cx))
+                }),
+            )
+            .description(
+                "Only the projects on the lists of the editors below, without their settings. \
+                 You pick which ones.",
+            ),
+        );
+    }
+    items.extend(
         sources
             .into_iter()
             .enumerate()
             .map(|(ix, (name, jetbrains, dir))| {
-                let label = name.clone();
                 let what = if jetbrains {
-                    "Settings, code style and keymap"
+                    "Projects, settings, code style and keymap"
                 } else {
-                    "settings.json and keybindings.json"
+                    "Projects, settings.json and keybindings.json"
                 };
                 let description = format!("{what}, from {}", crate::projects::tilde(&dir));
                 SettingItem::new(
-                    name.clone(),
+                    name,
                     SettingField::render(move |_, _, _| {
-                        let (name, dir) = (label.clone(), dir.clone());
+                        let dir = dir.clone();
                         Button::new(("import", ix))
                             .label("Import…")
                             .outline()
@@ -998,104 +1026,252 @@ fn import_page() -> SettingPage {
                                 } else {
                                     crate::import::from_vscode(&dir)
                                 };
-                                preview_import(name.clone(), imported, window, cx);
+                                import_dialog(imported, window, cx);
                             })
                     }),
                 )
                 .description(description)
-            })
-            .collect()
-    };
+            }),
+    );
     SettingPage::new("Import")
         .icon(IconName::ArrowDown)
-        .description("Theme, fonts, editor options, code style, file associations and your own shortcuts. You see what will change before anything is written.")
+        .description("Projects, theme, fonts, editor options, code style, file associations and your own shortcuts. You see what was found and pick the parts to import before anything is written.")
         .group(section("From other editors").items(items))
 }
 
-/// Shows what an import would change, with a button to do it.
-fn preview_import(
-    name: String,
-    imported: crate::import::Imported,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    use crate::import::Value;
-    let mut lines: Vec<String> = Vec::new();
-    for (key, value) in &imported.settings {
-        let value = match value {
-            Value::Str(s) => format!("“{s}”"),
-            Value::Int(n) => n.to_string(),
-            Value::Float(f) => f.to_string(),
-            Value::Bool(b) => b.to_string(),
-        };
-        lines.push(format!("Setting  {key} = {value}"));
-    }
-    for (language, style) in &imported.code_style {
-        let mut parts = Vec::new();
-        if let Some(n) = style.indent_size {
-            parts.push(format!("indent {n}"));
-        }
-        if let Some(t) = style.hard_tabs {
-            parts.push(if t { "tabs".into() } else { "spaces".into() });
-        }
-        if let Some(n) = style.max_line_length {
-            parts.push(format!("line length {n}"));
-        }
-        if style.trim_trailing_whitespace == Some(true) {
-            parts.push("trim trailing spaces".into());
-        }
-        if style.insert_final_newline == Some(true) {
-            parts.push("final newline".into());
-        }
-        lines.push(format!("Code style  {language}: {}", parts.join(", ")));
-    }
-    for (pattern, language) in &imported.file_associations {
-        lines.push(format!("File type  {pattern} → {language}"));
-    }
-    for (command, keys) in &imported.keymap {
-        lines.push(format!("Shortcut  {command} = {keys}"));
-    }
-    let notes = imported.skipped.clone();
-    let nothing = lines.is_empty();
-    let imported = std::rc::Rc::new(imported);
+/// Offers the projects of every other editor found, to pick from.
+pub(crate) fn import_projects(window: &mut Window, cx: &mut App) {
+    import_dialog(crate::import::all_projects(), window, cx);
+}
+
+/// Shows what an import holds, part by part with a checkbox each, and
+/// carries out the checked parts.
+fn import_dialog(mut imported: crate::import::Imported, window: &mut Window, cx: &mut App) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::import::{Choice, Value};
+    use gpui_kit::component::checkbox::Checkbox;
+
+    // Projects Devixar lists already are not offered again.
+    let listed = crate::settings::Session::load().recent_projects;
+    let already = imported.without_projects(&listed);
+
+    let settings: Vec<String> = imported
+        .settings
+        .iter()
+        .map(|(key, value)| {
+            let value = match value {
+                Value::Str(s) => format!("“{s}”"),
+                Value::Int(n) => n.to_string(),
+                Value::Float(f) => f.to_string(),
+                Value::Bool(b) => b.to_string(),
+            };
+            format!("{key} = {value}")
+        })
+        .collect();
+    let code_style: Vec<String> = imported
+        .code_style
+        .iter()
+        .map(|(language, style)| {
+            let mut parts = Vec::new();
+            if let Some(n) = style.indent_size {
+                parts.push(format!("indent {n}"));
+            }
+            if let Some(t) = style.hard_tabs {
+                parts.push(if t { "tabs".into() } else { "spaces".into() });
+            }
+            if let Some(n) = style.max_line_length {
+                parts.push(format!("line length {n}"));
+            }
+            if style.trim_trailing_whitespace == Some(true) {
+                parts.push("trim trailing spaces".into());
+            }
+            if style.insert_final_newline == Some(true) {
+                parts.push("final newline".into());
+            }
+            format!("{language}: {}", parts.join(", "))
+        })
+        .collect();
+    let file_types: Vec<String> = imported
+        .file_associations
+        .iter()
+        .map(|(pattern, language)| format!("{pattern} → {language}"))
+        .collect();
+    let shortcuts: Vec<String> = imported
+        .keymap
+        .iter()
+        .map(|(command, keys)| format!("{command} = {keys}"))
+        .collect();
+    let projects: Vec<(SharedString, SharedString)> = imported
+        .projects
+        .iter()
+        .map(|project| {
+            let name = project
+                .name
+                .clone()
+                .unwrap_or_else(|| crate::settings::folder_name(&project.root));
+            (name.into(), crate::projects::tilde(&project.root).into())
+        })
+        .collect();
+
+    let choice = Rc::new(RefCell::new(Choice::everything(&imported)));
+    let imported = Rc::new(imported);
     window.open_dialog(cx, move |dialog, window, cx| {
         let theme = cx.theme().clone();
+        let muted = theme.muted_foreground;
         let height = (window.viewport_size().height - px(300.)).max(px(200.));
-        let mut body = gpui_kit::component::v_flex().gap_1().text_sm();
-        if nothing {
-            body = body.child(
-                div()
-                    .text_color(theme.muted_foreground)
-                    .child("Nothing to import: the settings there are the defaults."),
-            );
+        let now = choice.borrow().clone();
+        // The padding keeps a checkbox's focus ring inside the scrolling area.
+        let mut body = gpui_kit::component::v_flex().gap_3().p_1().text_sm();
+
+        if imported.is_empty() {
+            body = body.child(div().text_color(muted).child(if already > 0 {
+                "Nothing new to import."
+            } else {
+                "Nothing to import: no projects were found, and the settings there are the defaults."
+            }));
         }
-        for line in &lines {
-            body = body.child(
-                div()
-                    .font_family(theme.mono_font_family.clone())
-                    .text_xs()
-                    .child(line.clone()),
-            );
+        if already > 0 {
+            body = body.child(div().text_xs().text_color(muted).child(format!(
+                "{already} of the projects found {} in Devixar's list already.",
+                if already == 1 { "is" } else { "are" }
+            )));
         }
-        if !notes.is_empty() {
-            body = body.child(
-                div()
-                    .pt_3()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Not imported"),
+
+        if !projects.is_empty() {
+            let chosen = now.projects.iter().filter(|on| **on).count();
+            let all = choice.clone();
+            let mut part = gpui_kit::component::v_flex().gap_1().child(
+                h_flex().child(
+                    Checkbox::new("import-part-projects")
+                        .label(format!("Projects ({chosen} of {})", projects.len()))
+                        .checked(chosen > 0)
+                        .on_click(move |checked, window, _| {
+                            all.borrow_mut().projects.fill(*checked);
+                            window.refresh();
+                        }),
+                ),
             );
-            for note in &notes {
-                body = body.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(note.clone()),
+            for (ix, (name, path)) in projects.iter().enumerate() {
+                let one = choice.clone();
+                part = part.child(
+                    h_flex()
+                        .pl_6()
+                        .gap_3()
+                        .child(
+                            Checkbox::new(("import-project", ix))
+                                .label(name.clone())
+                                .checked(now.projects[ix])
+                                .small()
+                                .on_click(move |checked, window, _| {
+                                    one.borrow_mut().projects[ix] = *checked;
+                                    window.refresh();
+                                }),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(path.clone()),
+                        ),
                 );
             }
+            body = body.child(part);
         }
-        let imported = imported.clone();
+
+        let part = |id: &'static str,
+                    title: &str,
+                    lines: &[String],
+                    on: bool,
+                    set: fn(&mut Choice, bool)| {
+            let choice = choice.clone();
+            gpui_kit::component::v_flex()
+                .gap_1()
+                .child(
+                    h_flex().child(
+                        Checkbox::new(id)
+                            .label(format!("{title} ({})", lines.len()))
+                            .checked(on)
+                            .on_click(move |checked, window, _| {
+                                set(&mut choice.borrow_mut(), *checked);
+                                window.refresh();
+                            }),
+                    ),
+                )
+                .children(lines.iter().map(|line| {
+                    div()
+                        .pl_6()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_xs()
+                        .when(!on, |this| this.text_color(muted))
+                        .child(line.clone())
+                }))
+        };
+        if !settings.is_empty() {
+            body = body.child(part(
+                "import-part-settings",
+                "Settings",
+                &settings,
+                now.settings,
+                |choice, on| choice.settings = on,
+            ));
+        }
+        if !code_style.is_empty() {
+            body = body.child(part(
+                "import-part-code-style",
+                "Code style",
+                &code_style,
+                now.code_style,
+                |choice, on| choice.code_style = on,
+            ));
+        }
+        if !file_types.is_empty() {
+            body = body.child(part(
+                "import-part-file-types",
+                "File types",
+                &file_types,
+                now.file_associations,
+                |choice, on| choice.file_associations = on,
+            ));
+        }
+        if !shortcuts.is_empty() {
+            body = body.child(part(
+                "import-part-shortcuts",
+                "Shortcuts",
+                &shortcuts,
+                now.keymap,
+                |choice, on| choice.keymap = on,
+            ));
+        }
+
+        if !imported.skipped.is_empty() {
+            body = body.child(
+                gpui_kit::component::v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Not imported"),
+                    )
+                    .children(
+                        imported
+                            .skipped
+                            .iter()
+                            .map(|note| div().text_xs().text_color(muted).child(note.clone())),
+                    ),
+            );
+        }
+
+        let chosen = imported.only(&now);
+        let label = match chosen.summary() {
+            Some(summary) => format!("Import {summary}"),
+            None => "Import".to_string(),
+        };
         dialog
-            .title(format!("Import from {name}"))
+            .title(format!("Import from {}", imported.source))
             .w(px(720.))
             .child(
                 div()
@@ -1107,12 +1283,12 @@ fn preview_import(
             .footer(
                 h_flex().justify_end().gap_2().child(
                     Button::new("import-now")
-                        .label("Import")
+                        .label(label)
                         .primary()
                         .small()
-                        .disabled(nothing)
+                        .disabled(chosen.is_empty())
                         .on_click(move |_, window, cx| {
-                            let result = apply_import(&imported, cx);
+                            let result = apply_import(&chosen, cx);
                             window.close_dialog(cx);
                             window.push_notification(result, cx);
                         }),
@@ -1121,7 +1297,8 @@ fn preview_import(
     });
 }
 
-/// Writes an import into settings.toml and keymap.toml; returns a summary.
+/// Writes an import into settings.toml, keymap.toml and the list of
+/// projects; returns a summary.
 fn apply_import(imported: &crate::import::Imported, cx: &mut App) -> String {
     use crate::import::Value;
     let mut errors = Vec::new();
@@ -1171,16 +1348,27 @@ fn apply_import(imported: &crate::import::Imported, cx: &mut App) -> String {
             log::warn!("{problem}");
         }
     }
+    if !imported.projects.is_empty() {
+        // After the projects Devixar has, in the order they were listed.
+        let mut session = crate::settings::Session::load();
+        for project in &imported.projects {
+            session.update_project(&project.root, |known| {
+                if known.name.is_none() {
+                    known.name = project.name.clone();
+                }
+            });
+            // One Devixar remembers but no longer lists is listed again.
+            if !session.recent_projects.contains(&project.root) {
+                session.recent_projects.push(project.root.clone());
+            }
+        }
+        session.save();
+        crate::welcome::projects_changed(cx);
+    }
     cx.set_global(Settings::load());
+    let summary = imported.summary().unwrap_or_else(|| "nothing".into());
     if errors.is_empty() {
-        format!(
-            "Imported from {}: {} settings, {} code styles, {} file types, {} shortcuts.",
-            imported.source,
-            imported.settings.len(),
-            imported.code_style.len(),
-            imported.file_associations.len(),
-            imported.keymap.len()
-        )
+        format!("Imported from {}: {summary}.", imported.source)
     } else {
         format!("Import finished with problems: {}", errors.join("; "))
     }

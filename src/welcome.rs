@@ -35,6 +35,18 @@ struct Project {
     exists: bool,
 }
 
+/// Changed when the list of projects is written behind the start screen's
+/// back (an import): start screens reload on it.
+#[derive(Default)]
+struct ProjectsChanged(u64);
+
+impl Global for ProjectsChanged {}
+
+/// Tells every start screen that the list of projects changed.
+pub fn projects_changed(cx: &mut App) {
+    cx.default_global::<ProjectsChanged>().0 += 1;
+}
+
 pub struct Welcome {
     projects: Vec<Project>,
     search: Entity<InputState>,
@@ -55,11 +67,15 @@ impl Welcome {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         window.set_window_title(crate::APP_TITLE);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search projects"));
-        let subscriptions = vec![cx.subscribe_in(
-            &search,
-            window,
-            |this, _, event: &InputEvent, window, cx| {
-                match event {
+        let subscriptions = vec![
+            cx.observe_global::<ProjectsChanged>(|this, cx| {
+                this.reload(cx);
+                cx.notify();
+            }),
+            cx.subscribe_in(
+                &search,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => cx.notify(),
                     InputEvent::PressEnter { .. } => {
                         if let Some(root) = this
@@ -73,9 +89,9 @@ impl Welcome {
                         }
                     }
                     _ => {}
-                }
-            },
-        )];
+                },
+            ),
+        ];
         search.update(cx, |input, cx| input.focus(window, cx));
         let mut this = Welcome {
             projects: Vec::new(),
@@ -453,19 +469,23 @@ impl Render for Welcome {
 
         let mut list = v_flex().gap_4().pb_6();
         if self.projects.is_empty() {
-            list = list.child(
-                v_flex()
-                    .py_12()
-                    .items_center()
-                    .gap_2()
-                    .text_color(theme.muted_foreground)
-                    .child(div().text_base().child("No projects yet"))
-                    .child(
-                        div()
-                            .text_sm()
-                            .child("Open a folder to start; it will be listed here next time."),
-                    ),
-            );
+            list =
+                list.child(
+                    v_flex()
+                        .py_12()
+                        .items_center()
+                        .gap_2()
+                        .text_color(theme.muted_foreground)
+                        .child(div().text_base().child("No projects yet"))
+                        .child(
+                            div()
+                                .text_sm()
+                                .child("Open a folder to start; it will be listed here next time."),
+                        )
+                        .child(div().text_sm().child(
+                            "Import brings over the projects of JetBrains IDEs and VS Code.",
+                        )),
+                );
         } else if groups.is_empty() {
             list = list.child(
                 div()
@@ -523,7 +543,7 @@ impl Render for Welcome {
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(env!("CARGO_PKG_VERSION")),
+                                    .child(crate::VERSION),
                             ),
                     ),
             )
@@ -572,6 +592,17 @@ impl Render for Welcome {
                             .child(Input::new(&self.search).cleanable(true)),
                     )
                     .child(group_menu)
+                    .child(
+                        Button::new("welcome-import")
+                            .icon(IconName::ArrowDown)
+                            .label("Import…")
+                            .outline()
+                            .small()
+                            .tooltip("Projects from JetBrains IDEs and VS Code")
+                            .on_click(|_, window, cx| {
+                                crate::settings_view::import_projects(window, cx)
+                            }),
+                    )
                     .child(
                         Button::new("welcome-open")
                             .icon(IconName::FolderOpen)

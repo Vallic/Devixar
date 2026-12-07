@@ -53,7 +53,10 @@ the editor reloads them as they change.
   or on another machine, start in a tab from Ctrl+Shift+T or the terminal's
   menu. Agent Sessions lists their earlier sessions in the project to
   resume. Files they change reload, and unsaved edits are never overwritten
-  without asking.
+  without asking. The terminal speaks the kitty keyboard protocol, so
+  Shift+Enter is a new line in Claude Code.
+- **Memory in use** in the status bar: Devixar and what it started, with
+  each language server and terminal tab on a click.
 - **Notifications** for missing language servers, failed tasks and updates.
 - **Offline documentation** from [DevDocs](https://devdocs.io), with
   docsets per language and project, and web searches of the official
@@ -65,8 +68,9 @@ the editor reloads them as they change.
   your own interface themes from a template with every color; the whole
   window zooms with Ctrl+= and Ctrl+-.
 - **Familiar shortcuts**: the JetBrains IDE keymap by default, all of them
-  on F1, and everything reachable without a mouse; settings and shortcuts
-  import from JetBrains IDEs and VS Code.
+  on F1, and everything reachable without a mouse.
+- **Import** from JetBrains IDEs and VS Code: their projects, settings, code
+  style and shortcuts, each part and each project yours to pick.
 - **Vallic Cloud**: a project with `vallic.yaml` gets deploy, logs, SSH and
   database tasks for the `vallic` command line.
 
@@ -104,7 +108,7 @@ More in [Getting started](docs/getting-started.md).
 - [Settings](docs/settings.md): the Settings window, `settings.toml`, where files are kept.
 - [Themes](docs/themes.md): light and dark, syntax color schemes, your own themes.
 - [Code style](docs/code-style.md): indentation, formatters, presets, `.editorconfig`.
-- [Importing settings](docs/import.md): from JetBrains IDEs and VS Code.
+- [Importing projects and settings](docs/import.md): from JetBrains IDEs and VS Code.
 - [Extensions](docs/extensions.md): languages, servers, docsets and tasks from TOML files.
 - [Working with AI coding tools](docs/ai-agents.md): Devixar alongside AI tools in the terminal.
 - [Updates](docs/updates.md): how Devixar checks for new versions.

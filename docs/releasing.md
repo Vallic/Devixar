@@ -7,16 +7,16 @@ Work goes into `develop`; `develop` goes into `main` when it's time to release.
 | Branch | Each push builds | Version |
 | --- | --- | --- |
 | `main` | a **draft** release `vX.Y.Z`, with the `## [X.Y.Z]` section of `CHANGELOG.md` as its notes | the one in `Cargo.toml` |
-| `develop` | the `dev` **pre-release**, replaced each time | `X.Y.Z-dev.<run number>` |
+| `develop` | the `dev` **pre-release**, replaced each time | `X.Y.Z-dev.<run number>`: the one in `Cargo.toml`, or the patch version after it once that one is published |
 
 Actions → Release → Run workflow does the same for either branch. A push to
 `main` whose version is published already builds nothing.
 
 Each run also runs [CI](../.github/workflows/ci.yml): the signing key check,
-clippy and the tests on Linux, macOS and Windows, alongside the builds. The
-last job, which signs and publishes, waits for it: a release or dev build
-whose tests fail is never published, and the previous dev build stays. Pull
-requests run CI on its own.
+the version and changelog check, clippy and the tests on Linux, macOS and
+Windows, alongside the builds. The last job, which signs and publishes, waits
+for it: a release or dev build whose tests fail is never published, and the
+previous dev build stays. Pull requests run CI on its own.
 
 ## What a release contains
 
@@ -49,23 +49,26 @@ before `X.Y.Z`, so the release replaces them.
 
 ## Cutting a release
 
-On `develop`:
+As you work, write each change's note under `## [Unreleased]` at the top of
+`CHANGELOG.md` (add the heading when it isn't there). The notes become the
+release's description, and what the app shows with the update.
 
-1. Set the new version in `Cargo.toml` (`X.Y.Z`, numbers only: the Windows
-   installer takes nothing else), and run `cargo check` so `Cargo.lock` follows
-   (the release builds with `--locked`).
-2. In `CHANGELOG.md`, rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`,
-   start a new empty `## [Unreleased]` above it, and update the links at the
-   bottom. These notes are the release's description and what the app shows
-   with the update.
-3. Optionally add `<release version="X.Y.Z" date="YYYY-MM-DD"/>` to
-   `packaging/linux/dev.devixar.Devixar.metainfo.xml` (software centers show
-   it).
-4. Commit, open a pull request from `develop` into `main`, and merge it once CI
-   passes.
+When it's time, on `develop`:
 
-The push to `main` builds the draft release `vX.Y.Z` (about half an hour; the
-Plan job stops right away if `CHANGELOG.md` has no section for the version).
+1. Run `packaging/release.py patch`, or `minor`, `major`, or a version such
+   as `0.2.0` (numbers only: the Windows installer takes nothing else). It
+   does the bookkeeping and commits nothing:
+   - sets the version in `Cargo.toml` and `Cargo.lock`;
+   - makes `## [Unreleased]` the section `## [X.Y.Z] - <today>`;
+   - writes, from the changelog's headings, the links at its end and the
+     release list in `packaging/linux/dev.devixar.Devixar.metainfo.xml`
+     (software centers show it).
+2. Commit, open a pull request from `develop` into `main`, and merge it once
+   CI passes. Merge with **Create a merge commit**: `develop` lives on, and
+   squashing or rebasing would leave `main` with commits `develop` doesn't
+   have, so the next pull request would list everything again.
+
+The push to `main` builds the draft release `vX.Y.Z` (about half an hour).
 Then:
 
 1. Open the draft, check the notes, and try the packages (at least one per
@@ -74,8 +77,36 @@ Then:
    at their next check (at start and twice a day), or at once with Check Now
    in Settings → About.
 
-Pushing to `main` again before publishing builds the draft again. After a
-release, bump `develop` to the next version so dev builds number past it.
+Pushing to `main` again before publishing builds the draft again.
+
+Nothing needs changing after a release. `Cargo.toml` keeps the released
+version until the next release is prepared, and dev builds in between count
+as the patch version after it (`0.1.3-dev.N` once 0.1.2 is published), so
+they sort after the release they follow, as packages and for the updater.
+
+### The release script
+
+| Command | What it does |
+| --- | --- |
+| `packaging/release.py` | Shows where things stand: the version, whether it is out, whether notes are waiting, and what to run. Changes nothing. |
+| `packaging/release.py patch` (`minor`, `major`, `X.Y.Z`) | Prepares that release, as above. |
+| `packaging/release.py X.Y.Z`, the version already prepared | Adds notes written since under `[Unreleased]` to its section, kind by kind, and sets today's date. For changes that land while the pull request is open. |
+| `packaging/release.py --sync` | Writes the links and the release list again, after a heading or a date was changed by hand. |
+| `packaging/release.py --check` | What CI runs; see below. |
+
+The script asks git whether a version is out: its tag exists, here or on
+`origin` (a tag is made when a draft is published). A released version's
+section is never changed, and the next release isn't prepared while the
+current one is still a draft: publish it first.
+
+CI's **Version and changelog** job runs the script's tests and
+`--check`: `Cargo.lock` has `Cargo.toml`'s version, the releases in the
+changelog are dated and newest first, and the links and the release list
+are theirs. On a pull request into `main` it runs `--check --release` too,
+which fails when the version in `Cargo.toml` has no notes, or notes are
+still under `[Unreleased]` and would be in no release. The Plan job of the
+release itself stops as well when `CHANGELOG.md` has no section for the
+version.
 
 ## One-time setup
 

@@ -16,7 +16,19 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 
 use super::backend::{GridSize, Launch, Session};
-use super::keys;
+use super::keys::{self, Phase};
+
+actions!(terminal, [SendTab, SendShiftTab]);
+
+/// Tab and Shift+Tab belong to the program in the terminal (completion in
+/// a shell, modes in Claude Code); without these the window takes them to
+/// move the focus.
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", SendTab, Some("Terminal")),
+        KeyBinding::new("shift-tab", SendShiftTab, Some("Terminal")),
+    ]);
+}
 
 const PADDING_X: f32 = 6.;
 const LINE_HEIGHT_FACTOR: f32 = 1.3;
@@ -135,6 +147,11 @@ impl TerminalView {
 
     pub fn has_exited(&self) -> bool {
         self.exited
+    }
+
+    /// The shell's process id, while it runs.
+    pub fn pid(&self) -> Option<u32> {
+        self.session.as_ref().filter(|_| !self.exited)?.pid()
     }
 
     /// Whether the shell ended right after it started: it failed to start,
@@ -286,14 +303,78 @@ impl TerminalView {
             return;
         }
 
-        if let Some(bytes) = keys::to_esc(keystroke, session.mode()) {
-            self.clear_selection();
-            let session = self.session.as_ref().expect("checked above");
-            session.scroll(Scroll::Bottom);
+        // A character typed with AltGr (Windows) or Option (macOS) is text,
+        // whatever the modifiers look like.
+        if let Some(text) = keys::typed_text(
+            keystroke,
+            event.prefer_character_input,
+            cfg!(target_os = "macos"),
+        ) {
+            self.write_input(text.as_bytes().to_vec(), cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        let phase = if event.is_held {
+            Phase::Repeat
+        } else {
+            Phase::Press
+        };
+        if self.send_key(keystroke, phase, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Releases, for the programs that asked to hear of them.
+    fn on_key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        // Its press went out as the text it types, which has no release.
+        if keys::typed_text(&event.keystroke, false, cfg!(target_os = "macos")).is_some() {
+            return;
+        }
+        if let Some(bytes) = keys::encode(&event.keystroke, session.mode(), Phase::Release) {
             session.write(bytes);
             cx.stop_propagation();
-            cx.notify();
         }
+    }
+
+    fn on_send_tab(&mut self, _: &SendTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.send_named_key("tab", cx);
+    }
+
+    fn on_send_shift_tab(&mut self, _: &SendShiftTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.send_named_key("shift-tab", cx);
+    }
+
+    fn send_named_key(&mut self, keystroke: &'static str, cx: &mut Context<Self>) {
+        if let Ok(keystroke) = Keystroke::parse(keystroke) {
+            self.send_key(&keystroke, Phase::Press, cx);
+        }
+    }
+
+    /// Types a key into the terminal; false when it is not one for it.
+    fn send_key(&mut self, keystroke: &Keystroke, phase: Phase, cx: &mut Context<Self>) -> bool {
+        let bytes = self
+            .session
+            .as_ref()
+            .and_then(|session| keys::encode(keystroke, session.mode(), phase));
+        let Some(bytes) = bytes else {
+            return false;
+        };
+        self.write_input(bytes, cx);
+        true
+    }
+
+    /// Sends what was typed to the program, and shows the end of the output.
+    fn write_input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.clear_selection();
+        if let Some(session) = &self.session {
+            session.scroll(Scroll::Bottom);
+            session.write(bytes);
+        }
+        cx.notify();
     }
 
     fn has_selection(&self) -> bool {
@@ -569,6 +650,9 @@ impl Render for TerminalView {
         let mono_family = cx.theme().mono_font_family.clone();
 
         base.on_key_down(cx.listener(Self::on_key_down))
+            .on_key_up(cx.listener(Self::on_key_up))
+            .on_action(cx.listener(Self::on_send_tab))
+            .on_action(cx.listener(Self::on_send_shift_tab))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))

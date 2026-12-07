@@ -1,9 +1,10 @@
 //! Bringing settings over from JetBrains IDEs and VS Code.
 //!
 //! Reads what JetBrains IDEs and VS Code (and its relatives VSCodium,
-//! Code - OSS and Cursor) keep on Linux, and translates it to Devixar's
-//! names: settings.toml keys, language ids, command ids and GPUI keystrokes.
-//! Nothing here writes anywhere.
+//! Code - OSS and Cursor) keep in their settings folders, and translates it
+//! to Devixar's names: settings.toml keys, language ids, command ids and
+//! GPUI keystrokes; and the projects on their lists. Nothing here writes
+//! anywhere.
 //!
 //! The `from_*` functions find and read the files; the `parse_*` functions
 //! do the translating from file contents, so they can be tested without an
@@ -54,10 +55,21 @@ pub struct Imported {
     pub keymap: Vec<(String, String)>,
     /// File name pattern → Devixar language id (VS Code files.associations).
     pub file_associations: Vec<(String, String)>,
+    /// The folders on the editor's list of projects that still exist, the
+    /// most recently used first.
+    pub projects: Vec<Project>,
     /// Plain-English notes on what was found but not imported, e.g.
     /// "Keymap “Mac OS X 10.5+” isn't available in Devixar; ...",
     /// "VS Code command editor.action.foo has no Devixar equivalent".
     pub skipped: Vec<String>,
+}
+
+/// A project another editor has on its list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Project {
+    pub root: PathBuf,
+    /// The name the editor shows for it, when that is not its folder's.
+    pub name: Option<String>,
 }
 
 /// An editor installation whose settings can be imported.
@@ -121,9 +133,182 @@ impl Imported {
         for (command, keystroke) in other.keymap {
             self.bind(&command, keystroke);
         }
+        for (pattern, language) in other.file_associations {
+            match self
+                .file_associations
+                .iter_mut()
+                .find(|(p, _)| *p == pattern)
+            {
+                Some(entry) => entry.1 = language,
+                None => self.file_associations.push((pattern, language)),
+            }
+        }
+        for project in other.projects {
+            if !self.projects.iter().any(|p| p.root == project.root) {
+                self.projects.push(project);
+            }
+        }
         for note in other.skipped {
             self.note(note);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Projects
+
+/// A project as an editor's list has it, before the disk is looked at.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listed {
+    pub path: PathBuf,
+    pub name: Option<String>,
+    /// When it was last used, in the editor's own unit; larger is later.
+    pub last_used: u64,
+}
+
+/// What became of an editor's list: the projects to offer, and what was
+/// left out of it.
+#[derive(Default)]
+struct Projects {
+    found: Vec<Project>,
+    /// Folders that no longer exist.
+    gone: usize,
+}
+
+/// The listed folders that still exist, the most recently used first and
+/// each once. A listed file (a solution, a workspace) stands for its folder.
+/// `skip` leaves out an editor's own folders, which are no projects.
+fn existing_projects(mut listed: Vec<Listed>, skip: impl Fn(&Path) -> bool) -> Projects {
+    listed.sort_by_key(|entry| std::cmp::Reverse(entry.last_used));
+    let mut out = Projects::default();
+    for entry in listed {
+        let root = if entry.path.is_file() {
+            entry.path.parent().map(Path::to_path_buf)
+        } else {
+            Some(entry.path)
+        };
+        let Some(root) = root.filter(|root| root.is_dir()) else {
+            out.gone += 1;
+            continue;
+        };
+        let root = root.canonicalize().unwrap_or(root);
+        if skip(&root) || out.found.iter().any(|p| p.root == root) {
+            continue;
+        }
+        let folder = root.file_name().and_then(|n| n.to_str());
+        let name = entry
+            .name
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty() && Some(name.as_str()) != folder);
+        out.found.push(Project { root, name });
+    }
+    out
+}
+
+/// Which parts of an import to carry out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    /// One per project, in the order of [`Imported::projects`].
+    pub projects: Vec<bool>,
+    pub settings: bool,
+    pub code_style: bool,
+    pub file_associations: bool,
+    pub keymap: bool,
+}
+
+impl Choice {
+    pub fn everything(imported: &Imported) -> Self {
+        Self {
+            projects: vec![true; imported.projects.len()],
+            settings: true,
+            code_style: true,
+            file_associations: true,
+            keymap: true,
+        }
+    }
+}
+
+/// "1 project", "3 projects".
+fn counted(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+impl Imported {
+    /// Whether there is nothing in it to carry out.
+    pub fn is_empty(&self) -> bool {
+        self.projects.is_empty()
+            && self.settings.is_empty()
+            && self.code_style.is_empty()
+            && self.file_associations.is_empty()
+            && self.keymap.is_empty()
+    }
+
+    /// The chosen parts of it.
+    pub fn only(&self, choice: &Choice) -> Imported {
+        fn kept<T: Clone>(list: &[T], chosen: bool) -> Vec<T> {
+            if chosen { list.to_vec() } else { Vec::new() }
+        }
+        Imported {
+            source: self.source.clone(),
+            projects: self
+                .projects
+                .iter()
+                .zip(&choice.projects)
+                .filter(|(_, chosen)| **chosen)
+                .map(|(project, _)| project.clone())
+                .collect(),
+            settings: kept(&self.settings, choice.settings),
+            code_style: kept(&self.code_style, choice.code_style),
+            file_associations: kept(&self.file_associations, choice.file_associations),
+            keymap: kept(&self.keymap, choice.keymap),
+            skipped: Vec::new(),
+        }
+    }
+
+    /// Takes out the projects in `known` (those Devixar lists already);
+    /// returns how many that were.
+    pub fn without_projects(&mut self, known: &[PathBuf]) -> usize {
+        let before = self.projects.len();
+        self.projects.retain(|p| !known.contains(&p.root));
+        before - self.projects.len()
+    }
+
+    /// What is in it, as "2 projects, 5 settings and 1 shortcut"; None when
+    /// that is nothing.
+    pub fn summary(&self) -> Option<String> {
+        let parts: Vec<String> = [
+            (self.projects.len(), "project", "projects"),
+            (self.settings.len(), "setting", "settings"),
+            (self.code_style.len(), "code style", "code styles"),
+            (self.file_associations.len(), "file type", "file types"),
+            (self.keymap.len(), "shortcut", "shortcuts"),
+        ]
+        .into_iter()
+        .filter(|(count, _, _)| *count > 0)
+        .map(|(count, one, many)| counted(count, one, many))
+        .collect();
+        match parts.split_last()? {
+            (only, []) => Some(only.clone()),
+            (last, rest) => Some(format!("{} and {last}", rest.join(", "))),
+        }
+    }
+
+    fn add_projects(&mut self, projects: Projects) {
+        if projects.gone > 0 {
+            let verb = if projects.gone == 1 {
+                "exists"
+            } else {
+                "exist"
+            };
+            self.note(format!(
+                "{} on the list no longer {verb} on this computer",
+                counted(projects.gone, "project", "projects")
+            ));
+        }
+        self.merge(Imported {
+            projects: projects.found,
+            ..Imported::default()
+        });
     }
 }
 
@@ -765,8 +950,9 @@ pub fn from_vscode(user_dir: &Path) -> Imported {
     let settings = read(&user_dir.join("settings.json"));
     let keybindings = read(&user_dir.join("keybindings.json"));
     if settings.is_none() && keybindings.is_none() {
-        out.note("Found no settings.json or keybindings.json, so there was nothing to import");
+        out.note("Found no settings.json or keybindings.json: the settings there are the defaults");
     }
+    vscode_projects(user_dir, &mut out);
     if let Some(text) = settings {
         out.merge(parse_vscode_settings(&text));
     }
@@ -779,6 +965,144 @@ pub fn from_vscode(user_dir: &Path) -> Imported {
         });
     }
     out
+}
+
+/// A `file://` URI as a path, with its percent-encoding undone. None for any
+/// other kind: folders on other computers (SSH, WSL, containers) and virtual
+/// file systems. `windows`: take the slash off `/c:/Users/…`.
+fn file_uri_path(uri: &str, windows: bool) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    // "file:///path" has no host; "file://server/share" is a network share.
+    let (host, path) = match rest.find('/') {
+        Some(0) => ("", rest),
+        Some(at) => rest.split_at(at),
+        None => return None,
+    };
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut raw = path.bytes();
+    while let Some(byte) = raw.next() {
+        if byte != b'%' {
+            bytes.push(byte);
+            continue;
+        }
+        let hex = [raw.next()?, raw.next()?];
+        let hex = std::str::from_utf8(&hex).ok()?;
+        bytes.push(u8::from_str_radix(hex, 16).ok()?);
+    }
+    let mut path = String::from_utf8(bytes).ok()?;
+    if !host.is_empty() {
+        if !windows {
+            return None;
+        }
+        path = format!("//{host}{path}");
+    } else if windows {
+        let mut chars = path.chars();
+        let drive = (chars.next(), chars.next(), chars.next());
+        if let (Some('/'), Some(letter), Some(':')) = drive
+            && letter.is_ascii_alphabetic()
+        {
+            path.remove(0);
+        }
+    }
+    Some(PathBuf::from(path))
+}
+
+/// What one of VS Code's `workspaceStorage/<id>/workspace.json` points at.
+#[derive(Debug, PartialEq)]
+enum VscodeWorkspace {
+    Folder(PathBuf),
+    /// A `.code-workspace` file, which lists folders.
+    File(PathBuf),
+    /// On another computer, or not on a disk at all.
+    Remote,
+}
+
+fn parse_vscode_workspace(text: &str, windows: bool) -> Option<VscodeWorkspace> {
+    let json: Json = serde_json::from_str(&strip_jsonc(text)).ok()?;
+    let uri = |key: &str| match json.get(key)? {
+        Json::String(uri) => Some(uri.clone()),
+        // Old versions kept the URI taken apart.
+        Json::Object(parts) => Some(format!(
+            "{}://{}",
+            json_str(parts, "scheme")?,
+            json_str(parts, "path")?
+        )),
+        _ => None,
+    };
+    let local = |uri: String, kind: fn(PathBuf) -> VscodeWorkspace| {
+        file_uri_path(&uri, windows).map_or(VscodeWorkspace::Remote, kind)
+    };
+    if let Some(folder) = uri("folder") {
+        return Some(local(folder, VscodeWorkspace::Folder));
+    }
+    let file = uri("workspace").or_else(|| uri("configuration"))?;
+    Some(local(file, VscodeWorkspace::File))
+}
+
+/// The folders a `.code-workspace` file lists; relative ones are relative
+/// to the file.
+fn parse_code_workspace(text: &str, file: &Path, windows: bool) -> Vec<PathBuf> {
+    let Ok(json) = serde_json::from_str::<Json>(&strip_jsonc(text)) else {
+        return Vec::new();
+    };
+    let base = file.parent().unwrap_or(Path::new(""));
+    json.get("folders")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|folder| {
+            if let Some(path) = folder.get("path").and_then(Json::as_str) {
+                return Some(base.join(path));
+            }
+            file_uri_path(folder.get("uri")?.as_str()?, windows)
+        })
+        .collect()
+}
+
+/// The folders VS Code has opened: it keeps a `workspaceStorage/<id>` folder
+/// for each, whose workspace.json says which folder or workspace file it is.
+fn vscode_projects(user_dir: &Path, out: &mut Imported) {
+    let Ok(entries) = fs::read_dir(user_dir.join("workspaceStorage")) else {
+        return;
+    };
+    let mut listed = Vec::new();
+    let mut remote = 0;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Some(workspace) = read(&dir.join("workspace.json"))
+            .and_then(|text| parse_vscode_workspace(&text, cfg!(windows)))
+        else {
+            continue;
+        };
+        // Its state file is written whenever the folder is used.
+        let last_used = [dir.join("state.vscdb"), dir.clone()]
+            .iter()
+            .find_map(|path| fs::metadata(path).ok()?.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |since| since.as_secs());
+        let paths = match workspace {
+            VscodeWorkspace::Folder(path) => vec![path],
+            VscodeWorkspace::File(file) => read(&file)
+                .map(|text| parse_code_workspace(&text, &file, cfg!(windows)))
+                .unwrap_or_default(),
+            VscodeWorkspace::Remote => {
+                remote += 1;
+                continue;
+            }
+        };
+        listed.extend(paths.into_iter().map(|path| Listed {
+            path,
+            name: None,
+            last_used,
+        }));
+    }
+    if remote > 0 {
+        let folders = if remote == 1 { "folder" } else { "folders" };
+        out.note(format!(
+            "{remote} {folders} on other computers (SSH, WSL, containers) can't be opened as projects"
+        ));
+    }
+    out.add_projects(existing_projects(listed, |_| false));
 }
 
 /// VS Code's settings and keybindings files are "JSON with comments": `//`
@@ -1419,7 +1743,134 @@ pub fn from_jetbrains(dir: &Path) -> Imported {
     if let Some(active) = option_file("keymap.xml").and_then(|xml| jetbrains_active_keymap(&xml)) {
         out.merge(jetbrains_keymaps(&dir.join("keymaps"), &active));
     }
+
+    jetbrains_projects(dir, &mut out);
     out
+}
+
+/// The projects on the list of the IDE whose config folder is `dir`.
+fn jetbrains_projects(dir: &Path, out: &mut Imported) {
+    let options = dir.join("options");
+    let mut listed = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        // Rider keeps its solutions in a file of their own.
+        for name in ["recentProjects.xml", "recentSolutions.xml"] {
+            if let Some(xml) = read(&options.join(name)) {
+                listed.extend(parse_jetbrains_recent_projects(&xml, &home));
+            }
+        }
+    }
+    for entry in &mut listed {
+        // A project's own name is in its .idea folder.
+        if entry.name.is_none() {
+            entry.name = read(&entry.path.join(".idea").join(".name"));
+        }
+    }
+    // The IDEs' own folders hold what they call projects too (DataGrip's
+    // default one, scratches); those are no folders of code.
+    let own = dir
+        .parent()
+        .and_then(|all| all.canonicalize().ok())
+        .unwrap_or_else(|| dir.to_path_buf());
+    out.add_projects(existing_projects(listed, |root| root.starts_with(&own)));
+}
+
+/// One installation per JetBrains product: its newest version.
+pub fn jetbrains_products() -> Vec<Installation> {
+    newest_per_product(jetbrains_installations())
+}
+
+/// `installations` are newest first per product, named "Product version".
+fn newest_per_product(installations: Vec<Installation>) -> Vec<Installation> {
+    let mut seen: Vec<String> = Vec::new();
+    installations
+        .into_iter()
+        .filter(|found| {
+            let product = found
+                .name
+                .rsplit_once(' ')
+                .map_or(found.name.as_str(), |(product, _)| product)
+                .to_string();
+            let new = !seen.contains(&product);
+            seen.push(product);
+            new
+        })
+        .collect()
+}
+
+/// The projects of every editor found, each once and without any settings:
+/// the newest version of each JetBrains IDE, then VS Code and its relatives.
+pub fn all_projects() -> Imported {
+    let mut sources = Vec::new();
+    for found in jetbrains_products() {
+        let mut one = Imported {
+            source: found.name,
+            ..Imported::default()
+        };
+        jetbrains_projects(&found.dir, &mut one);
+        sources.push(one);
+    }
+    for found in vscode_installations() {
+        let mut one = Imported {
+            source: found.name,
+            ..Imported::default()
+        };
+        vscode_projects(&found.dir, &mut one);
+        sources.push(one);
+    }
+    combine_projects(sources)
+}
+
+fn combine_projects(sources: Vec<Imported>) -> Imported {
+    let mut out = Imported {
+        source: "other editors".into(),
+        ..Imported::default()
+    };
+    for mut one in sources {
+        // Which editor a note is about.
+        for note in std::mem::take(&mut one.skipped) {
+            out.note(format!("{}: {note}", one.source));
+        }
+        out.merge(one);
+    }
+    out
+}
+
+/// The projects in an IDE's recentProjects.xml, in the file's order.
+/// `$USER_HOME$` in their paths is `home`.
+pub fn parse_jetbrains_recent_projects(xml: &str, home: &Path) -> Vec<Listed> {
+    let Ok(doc) = Document::parse(xml) else {
+        return Vec::new();
+    };
+    doc.descendants()
+        .filter(|node| node.has_tag_name("entry"))
+        .filter_map(|entry| {
+            let info = entry
+                .descendants()
+                .find(|node| node.has_tag_name("RecentProjectMetaInfo"))?;
+            // Taken off the Welcome screen's list by hand.
+            if info.attribute("hidden") == Some("true") {
+                return None;
+            }
+            let key = entry.attribute("key")?;
+            let path = match key.strip_prefix("$USER_HOME$") {
+                Some(rest) => home.join(rest.trim_start_matches(['/', '\\'])),
+                // Any other variable is a place inside the IDE.
+                None if key.contains('$') => return None,
+                None => PathBuf::from(key),
+            };
+            let time = |name: &str| {
+                option_value(info, name)
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(0)
+            };
+            Some(Listed {
+                path,
+                name: info.attribute("displayName").map(str::to_string),
+                last_used: time("activationTimestamp").max(time("projectOpenTimestamp")),
+            })
+        })
+        .collect()
 }
 
 /// A project's own JetBrains code style: <root>/.idea/codeStyles/Project.xml,
@@ -2656,11 +3107,429 @@ mod tests {
         );
     }
 
+    fn roots(imported: &Imported) -> Vec<PathBuf> {
+        imported.projects.iter().map(|p| p.root.clone()).collect()
+    }
+
+    #[test]
+    fn jetbrains_recent_projects() {
+        let xml = r#"<application>
+  <component name="RecentProjectsManager">
+    <option name="additionalInfo">
+      <map>
+        <entry key="$USER_HOME$/code/shop">
+          <value>
+            <RecentProjectMetaInfo frameTitle="shop – index.php" projectWorkspaceId="a1">
+              <option name="activationTimestamp" value="1700000000500" />
+              <option name="binFolder" value="$APPLICATION_HOME_DIR$/bin" />
+              <option name="projectOpenTimestamp" value="1700000000100" />
+            </RecentProjectMetaInfo>
+          </value>
+        </entry>
+        <entry key="/srv/www/api">
+          <value>
+            <RecentProjectMetaInfo displayName="Payments API" opened="true">
+              <option name="activationTimestamp" value="1700000000200" />
+              <option name="projectOpenTimestamp" value="1700000000900" />
+            </RecentProjectMetaInfo>
+          </value>
+        </entry>
+        <entry key="$USER_HOME$/code/removed">
+          <value>
+            <RecentProjectMetaInfo hidden="true">
+              <option name="projectOpenTimestamp" value="1700000000950" />
+            </RecentProjectMetaInfo>
+          </value>
+        </entry>
+        <entry key="$APPLICATION_CONFIG_DIR$/projects/default">
+          <value>
+            <RecentProjectMetaInfo>
+              <option name="projectOpenTimestamp" value="1700000000990" />
+            </RecentProjectMetaInfo>
+          </value>
+        </entry>
+      </map>
+    </option>
+    <option name="lastOpenedProject" value="$USER_HOME$/code/shop" />
+  </component>
+</application>"#;
+        let listed = parse_jetbrains_recent_projects(xml, Path::new("/home/dev"));
+        assert_eq!(
+            listed,
+            [
+                Listed {
+                    path: "/home/dev/code/shop".into(),
+                    name: None,
+                    last_used: 1700000000500,
+                },
+                Listed {
+                    path: "/srv/www/api".into(),
+                    name: Some("Payments API".into()),
+                    last_used: 1700000000900,
+                },
+            ]
+        );
+        assert_eq!(
+            parse_jetbrains_recent_projects("<not xml", Path::new("/")),
+            []
+        );
+    }
+
+    #[test]
+    fn listed_projects_that_exist() {
+        let root = TempDir::new("listed");
+        root.write("shop/composer.json", "{}");
+        root.write("api/go.mod", "module api");
+        root.write("game/Game.sln", "");
+        root.write("ide/scratch/a.txt", "");
+        let listed = |path: &str, name: Option<&str>, last_used| Listed {
+            path: root.0.join(path),
+            name: name.map(str::to_string),
+            last_used,
+        };
+        let found = existing_projects(
+            vec![
+                listed("shop", Some("shop"), 10),
+                listed("api", Some(" Payments API\n"), 30),
+                listed("gone", None, 40),
+                // A solution file stands for its folder.
+                listed("game/Game.sln", None, 20),
+                // Listed twice, and one of the IDE's own.
+                listed("api", None, 5),
+                listed("ide/scratch", None, 50),
+            ],
+            |path| path.starts_with(root.0.join("ide").canonicalize().unwrap()),
+        );
+        assert_eq!(found.gone, 1);
+        let dir = |name: &str| root.0.join(name).canonicalize().unwrap();
+        assert_eq!(
+            found.found,
+            [
+                Project {
+                    root: dir("api"),
+                    name: Some("Payments API".into()),
+                },
+                Project {
+                    root: dir("game"),
+                    name: None,
+                },
+                // Its name is its folder's: nothing to carry over.
+                Project {
+                    root: dir("shop"),
+                    name: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn jetbrains_projects_from_a_config_folder() {
+        let root = TempDir::new("jetbrains-projects");
+        root.write("code/shop/.idea/.name", "Web Shop\n");
+        root.write("code/api/main.go", "package main");
+        root.write("JetBrains/DataGrip2031.1/projects/default/x", "");
+        let entry = |path: PathBuf, time: u32| {
+            format!(
+                r#"<entry key="{}"><value><RecentProjectMetaInfo>
+                   <option name="projectOpenTimestamp" value="{time}" />
+                   </RecentProjectMetaInfo></value></entry>"#,
+                path.display()
+            )
+        };
+        let xml = format!(
+            r#"<application><component name="RecentProjectsManager">
+               <option name="additionalInfo"><map>{}{}{}{}</map></option>
+               </component></application>"#,
+            entry(root.0.join("code/api"), 1),
+            entry(root.0.join("code/shop"), 2),
+            entry(root.0.join("code/deleted"), 3),
+            entry(root.0.join("JetBrains/DataGrip2031.1/projects/default"), 4),
+        );
+        root.write("JetBrains/PhpStorm2031.1/options/recentProjects.xml", &xml);
+        let imported = from_jetbrains(&root.0.join("JetBrains/PhpStorm2031.1"));
+        let dir = |name: &str| root.0.join(name).canonicalize().unwrap();
+        assert_eq!(
+            imported.projects,
+            [
+                Project {
+                    root: dir("code/shop"),
+                    name: Some("Web Shop".into()),
+                },
+                Project {
+                    root: dir("code/api"),
+                    name: None,
+                },
+            ]
+        );
+        assert_eq!(
+            imported.skipped,
+            ["1 project on the list no longer exists on this computer"]
+        );
+    }
+
+    #[test]
+    fn an_import_is_carried_out_in_the_chosen_parts() {
+        let project = |name: &str| Project {
+            root: PathBuf::from("/code").join(name),
+            name: None,
+        };
+        let mut imported = Imported {
+            source: "PhpStorm 2031.1".into(),
+            projects: vec![project("shop"), project("api"), project("docs")],
+            settings: vec![("tab_size".into(), Value::Int(2))],
+            keymap: pairs(&[("format", "ctrl-alt-l"), ("save", "ctrl-s")]),
+            skipped: vec!["A note".into()],
+            ..Imported::default()
+        };
+        assert_eq!(
+            imported.summary().as_deref(),
+            Some("3 projects, 1 setting and 2 shortcuts")
+        );
+        assert!(!imported.is_empty());
+
+        // Devixar lists one of them already.
+        assert_eq!(imported.without_projects(&["/code/api".into()]), 1);
+        assert_eq!(
+            roots(&imported),
+            [PathBuf::from("/code/shop"), "/code/docs".into()]
+        );
+
+        let mut choice = Choice::everything(&imported);
+        assert_eq!(imported.only(&choice).summary(), imported.summary());
+        choice.projects[0] = false;
+        choice.settings = false;
+        let chosen = imported.only(&choice);
+        assert_eq!(roots(&chosen), [PathBuf::from("/code/docs")]);
+        assert!(chosen.settings.is_empty());
+        assert_eq!(chosen.keymap.len(), 2);
+        assert_eq!(
+            chosen.summary().as_deref(),
+            Some("1 project and 2 shortcuts")
+        );
+
+        choice.projects.fill(false);
+        choice.keymap = false;
+        let nothing = imported.only(&choice);
+        assert!(nothing.is_empty());
+        assert_eq!(nothing.summary(), None);
+        assert_eq!(
+            Imported {
+                code_style: vec![("php".into(), Style::default())],
+                ..Imported::default()
+            }
+            .summary()
+            .as_deref(),
+            Some("1 code style")
+        );
+    }
+
+    #[test]
+    fn projects_of_all_editors() {
+        let installation = |name: &str| Installation {
+            name: name.into(),
+            dir: PathBuf::new(),
+        };
+        let newest: Vec<String> = newest_per_product(vec![
+            installation("GoLand 2031.1"),
+            installation("GoLand 2030.3"),
+            installation("IntelliJ IDEA Community 2031.1"),
+            installation("IntelliJ IDEA Community 2030.1"),
+            installation("PhpStorm 2030.2"),
+        ])
+        .into_iter()
+        .map(|found| found.name)
+        .collect();
+        assert_eq!(
+            newest,
+            [
+                "GoLand 2031.1",
+                "IntelliJ IDEA Community 2031.1",
+                "PhpStorm 2030.2"
+            ]
+        );
+
+        let source = |name: &str, projects: &[&str], note: Option<&str>| Imported {
+            source: name.into(),
+            projects: projects
+                .iter()
+                .map(|p| Project {
+                    root: PathBuf::from("/code").join(p),
+                    name: None,
+                })
+                .collect(),
+            skipped: note.into_iter().map(str::to_string).collect(),
+            ..Imported::default()
+        };
+        let all = combine_projects(vec![
+            source("GoLand 2031.1", &["api", "infra"], None),
+            source(
+                "PhpStorm 2030.2",
+                &["shop", "infra"],
+                Some("1 project is gone"),
+            ),
+            source("VS Code", &["shop", "docs"], None),
+        ]);
+        // Each once, in the order the editors were read.
+        assert_eq!(
+            roots(&all),
+            ["api", "infra", "shop", "docs"].map(|p| PathBuf::from("/code").join(p))
+        );
+        assert_eq!(all.skipped, ["PhpStorm 2030.2: 1 project is gone"]);
+        assert_eq!(all.source, "other editors");
+    }
+
+    #[test]
+    fn file_uris() {
+        let unix = |uri| file_uri_path(uri, false);
+        assert_eq!(unix("file:///home/dev/shop"), Some("/home/dev/shop".into()));
+        assert_eq!(
+            unix("file:///home/dev/My%20Shop/%C5%A1kola"),
+            Some("/home/dev/My Shop/škola".into())
+        );
+        // On other computers, or not files at all.
+        assert_eq!(unix("vscode-remote://ssh-remote%2Bbox/home/dev/shop"), None);
+        assert_eq!(unix("vscode-vfs://github/owner/repo"), None);
+        assert_eq!(unix("file://server/share/shop"), None);
+        assert_eq!(unix("file:///home/dev/bad%2"), None);
+        assert_eq!(unix("file:///home/dev/bad%zz"), None);
+
+        let windows = |uri| file_uri_path(uri, true);
+        assert_eq!(
+            windows("file:///c%3A/Users/dev/shop"),
+            Some("c:/Users/dev/shop".into())
+        );
+        assert_eq!(
+            windows("file:///C:/Users/dev/shop"),
+            Some("C:/Users/dev/shop".into())
+        );
+        assert_eq!(
+            windows("file://server/share/shop"),
+            Some("//server/share/shop".into())
+        );
+    }
+
+    #[test]
+    fn vscode_workspace_files() {
+        use VscodeWorkspace::{File, Folder, Remote};
+        let parse = |text| parse_vscode_workspace(text, false);
+        assert_eq!(
+            parse(r#"{"folder": "file:///home/dev/shop"}"#),
+            Some(Folder("/home/dev/shop".into()))
+        );
+        assert_eq!(
+            parse(r#"{"workspace": "file:///home/dev/all.code-workspace"}"#),
+            Some(File("/home/dev/all.code-workspace".into()))
+        );
+        // As old versions wrote it.
+        assert_eq!(
+            parse(
+                r#"{"configuration": {"$mid": 1, "path": "/home/dev/all.code-workspace", "scheme": "file"}}"#
+            ),
+            Some(File("/home/dev/all.code-workspace".into()))
+        );
+        assert_eq!(
+            parse(r#"{"folder": "vscode-remote://wsl%2Bubuntu/home/dev/shop"}"#),
+            Some(Remote)
+        );
+        // An empty window's storage names no folder.
+        assert_eq!(parse("{}"), None);
+        assert_eq!(parse("not json"), None);
+
+        let folders = parse_code_workspace(
+            r#"{
+                // Two folders next to the file and one elsewhere.
+                "folders": [
+                    {"path": "shop"},
+                    {"name": "API", "path": "../api"},
+                    {"uri": "file:///srv/www/site"},
+                    {"uri": "vscode-remote://ssh-remote%2Bbox/srv"},
+                ],
+                "settings": {},
+            }"#,
+            Path::new("/home/dev/all.code-workspace"),
+            false,
+        );
+        assert_eq!(
+            folders,
+            [
+                PathBuf::from("/home/dev/shop"),
+                PathBuf::from("/home/dev/../api"),
+                PathBuf::from("/srv/www/site"),
+            ]
+        );
+    }
+
+    #[test]
+    fn vscode_projects_from_workspace_storage() {
+        let root = TempDir::new("vscode-projects");
+        root.write("code/shop/package.json", "{}");
+        root.write("code/api/go.mod", "module api");
+        root.write("code/docs/index.md", "# Docs");
+        // A file:// URI for a path under the temp folder, on any system.
+        let uri = |relative: &str| {
+            let path = root
+                .0
+                .join(relative)
+                .display()
+                .to_string()
+                .replace('\\', "/");
+            let path = path.replace(' ', "%20");
+            if path.starts_with('/') {
+                format!("file://{path}")
+            } else {
+                format!("file:///{path}")
+            }
+        };
+        root.write(
+            "code/all.code-workspace",
+            r#"{"folders": [{"path": "api"}, {"path": "docs"}]}"#,
+        );
+        let user = root.0.join("Code/User");
+        let storage = |id: &str, json: String| {
+            root.write(
+                &format!("Code/User/workspaceStorage/{id}/workspace.json"),
+                &json,
+            );
+        };
+        storage("1", format!(r#"{{"folder": "{}"}}"#, uri("code/shop")));
+        storage(
+            "2",
+            format!(r#"{{"workspace": "{}"}}"#, uri("code/all.code-workspace")),
+        );
+        storage("3", format!(r#"{{"folder": "{}"}}"#, uri("code/deleted")));
+        storage(
+            "4",
+            r#"{"folder": "vscode-remote://ssh-remote%2Bbox/srv/app"}"#.into(),
+        );
+        storage("5", format!(r#"{{"folder": "{}"}}"#, uri("code/api")));
+        // An empty window, and something that is no storage folder.
+        storage("1700000000000", "{}".into());
+        root.write("Code/User/workspaceStorage/notes.txt", "");
+
+        let imported = from_vscode(&user);
+        let mut found = roots(&imported);
+        found.sort();
+        let dir = |name: &str| root.0.join(name).canonicalize().unwrap();
+        assert_eq!(found, [dir("code/api"), dir("code/docs"), dir("code/shop")]);
+        assert!(imported.projects.iter().all(|p| p.name.is_none()));
+        assert_eq!(
+            imported.skipped,
+            [
+                "Found no settings.json or keybindings.json: the settings there are the defaults",
+                "1 folder on other computers (SSH, WSL, containers) can't be opened as projects",
+                "1 project on the list no longer exists on this computer",
+            ]
+        );
+    }
+
     #[test]
     fn vscode_folder() {
         let root = TempDir::new("vscode");
         let user = root.0.join("VSCodium/User");
-        root.write("VSCodium/User/settings.json", r#"{ "editor.tabSize": 4, }"#);
+        root.write(
+            "VSCodium/User/settings.json",
+            r#"{ "editor.tabSize": 4, "files.associations": {"*.install": "php"}, }"#,
+        );
         root.write(
             "VSCodium/User/keybindings.json",
             r#"[{ "key": "ctrl+alt+l", "command": "editor.action.formatDocument" }]"#,
@@ -2669,6 +3538,7 @@ mod tests {
         assert_eq!(imported.source, "VSCodium");
         assert_eq!(setting(&imported, "tab_size"), Some(&Value::Int(4)));
         assert_eq!(imported.keymap, pairs(&[("format", "ctrl-alt-l")]));
+        assert_eq!(imported.file_associations, pairs(&[("*.install", "php")]));
         assert!(imported.skipped.is_empty());
 
         let empty = from_vscode(&root.0.join("Cursor/User"));

@@ -7,8 +7,10 @@ name: Release
 #   read latest.json from the latest published release. A push to main whose version is published
 #   already builds nothing.
 # - develop → the `dev` pre-release (tag `dev`, replaced by every push), version
-#   X.Y.Z-dev.<run number>. No latest.json: dev builds are installed by hand, never offered as
-#   updates.
+#   X.Y.Z-dev.<run number>: Cargo.toml's X.Y.Z, or the patch version after it once that one is
+#   published. No latest.json: dev builds are installed by hand, never offered as updates.
+#
+# packaging/release.py prepares a release: the version, the changelog section, the release list.
 # - Run workflow (workflow_dispatch) does the same for main or develop.
 #
 # The build jobs only build; the last job signs every asset with minisign (<asset>.minisig, from
@@ -69,26 +71,36 @@ jobs:
             echo "::error::the version in Cargo.toml must be X.Y.Z (the MSI takes nothing else), not '$base'"
             exit 1
           fi
-          if (( 10#${BASH_REMATCH[1]} > 255 || 10#${BASH_REMATCH[2]} > 255 || 10#${BASH_REMATCH[3]} > 65535 )); then
+          major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]}
+          if (( 10#$major > 255 || 10#$minor > 255 || 10#$patch > 65535 )); then
             echo "::error::$base is beyond Windows Installer's limits (255.255.65535)"
             exit 1
           fi
+          # Whether Cargo.toml's version is out: its release is published, not a draft.
+          states=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.tag_name == \"v$base\") | if .draft then \"draft\" else \"published\" end")
+          published=false
+          if grep -qx published <<<"$states"; then published=true; fi
           case "$GITHUB_REF_NAME" in
-            main) channel=stable version=$base package_version=$base tag=v$base ;;
+            main)
+              channel=stable version=$base package_version=$base tag=v$base
+              if $published; then
+                echo "::notice::$tag is published already: packaging/release.py prepares the next release"
+                echo "build=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi ;;
             develop)
               channel=dev tag=dev
+              # Cargo.toml keeps a release's version until the next one is prepared
+              # (packaging/release.py). What is built in between is on the way to a later
+              # version: it counts as the next patch, so it sorts after the release it follows,
+              # as a package and for the updater.
+              if $published; then
+                base=$((10#$major)).$((10#$minor)).$((10#$patch + 1))
+              fi
               version=$base-dev.$GITHUB_RUN_NUMBER package_version=$base~dev.$GITHUB_RUN_NUMBER ;;
             *) echo "::error::releases come from main (stable) and develop (dev), not '$GITHUB_REF_NAME'"; exit 1 ;;
           esac
-          if [ "$channel" = stable ]; then
-            states=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
-              --jq ".[] | select(.tag_name == \"$tag\") | if .draft then \"draft\" else \"published\" end")
-            if grep -qx published <<<"$states"; then
-              echo "::notice::$tag is published already: bump the version in Cargo.toml to release again"
-              echo "build=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
           {
             echo "build=true"
             echo "channel=$channel"

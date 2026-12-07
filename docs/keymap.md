@@ -66,7 +66,7 @@ Everything can be reached from the keyboard:
 - **Tool windows**: Alt+1, Alt+3, Alt+5, Alt+7, Alt+8, Alt+9 and Alt+F12 open a tool
   window and move the focus there; pressed again in it, they hide it. Escape
   goes back to the editor from every tool window except the terminal, where
-  Escape belongs to the program running in it.
+  Escape, Tab and Shift+Tab belong to the program running in it.
 - **Lists**: the project tree, the Structure filter, the search bar, pickers
   and the licenses list move with Up/Down and open with Enter.
 - **Pickers and dialogs** close with Escape.

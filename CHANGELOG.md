@@ -7,6 +7,39 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
+## [0.1.2] - 2026-12-07
+
+### Added
+
+- Memory in use in the status bar: Devixar and the programs it started. A
+  click lists Devixar itself, each language server and each terminal tab
+  with what runs in it, and can restart the language servers
+  (`memory_indicator` in the settings turns it off).
+- Import of projects from JetBrains IDEs and VS Code: Settings → Import,
+  Import… on the start screen, or Import Projects in Find Action. The
+  import dialog has a checkbox for every part (projects, settings, code
+  style, file types, shortcuts) and for every project, so you pick what
+  comes over.
+- The terminal speaks the kitty keyboard protocol for programs that ask for
+  it: Shift+Enter is a new line in Claude Code, and Neovim, Helix and fish
+  tell Ctrl+I from Tab and Escape from Alt.
+- Settings → Appearance → Status Bar: switches for the memory indicator and
+  for who changed the line.
+
+### Fixed
+
+- Language servers kept running, and their memory stayed in use, after
+  their project or window was closed; restarting them could leave a second
+  copy. Closing a project now stops its servers, and closed editor tabs
+  give their memory back.
+- Tab and Shift+Tab in the terminal went to the window instead of the
+  program in it: no completion in the shell, and no accepting a suggestion
+  or switching modes in Claude Code.
+- macOS and Windows: a character typed with Option or AltGr (@ [ ] { } |
+  on many keyboard layouts) reached the terminal as an Alt or Ctrl+Alt
+  shortcut instead of the character.
+- File associations in VS Code's settings were found but not imported.
+
 ## [0.1.1] - 2026-12-07
 
 ### Added
@@ -106,5 +139,7 @@ The first release.
   app or the terminal, before tasks and git operations, and on closing a
   tab; it never overwrites a file changed on disk.
 
-[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/Vallic/Devixar/releases/tag/v0.1.2
+[0.1.1]: https://github.com/Vallic/Devixar/releases/tag/v0.1.1
 [0.1.0]: https://github.com/Vallic/Devixar/releases/tag/v0.1.0

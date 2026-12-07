@@ -1497,11 +1497,17 @@ impl EditorPane {
             .as_ref()
             .is_some_and(|l| l.block_comment.is_some());
         let editor = || {
-            let state = state.clone();
+            // Weak: the editor keeps this closure in its state, so a strong
+            // handle here would be a cycle that never frees the buffer (nor
+            // the language server its providers hold).
+            let state = state.downgrade();
             Editor::new(&tab.state)
                 .bordered(false)
                 .h_full()
                 .context_menu(move |menu, _, cx| {
+                    let Some(state) = state.upgrade() else {
+                        return menu;
+                    };
                     let selection = !state.read(cx).selected_range().is_empty();
                     let menu =
                         default_context_menu(menu, state.read(cx).context_menu_capabilities())

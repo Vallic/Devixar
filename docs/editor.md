@@ -133,6 +133,20 @@ Ctrl+D) closes the tab, a task's or an agent's tab too, and the terminal
 with its last tab. A shell that fails as it starts keeps its tab, so its
 error can be read.
 
+Keys go to the program in the terminal: Tab completes in the shell, and
+Shift+Tab and Escape are that program's too. The terminal speaks the
+[kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/),
+which programs such as Claude Code, Neovim, Helix and fish turn on to tell
+keys apart that look the same otherwise: Shift+Enter from Enter, Ctrl+I from
+Tab, Escape from the start of a key's code. In Claude Code, Shift+Enter
+starts a new line and Enter sends. A program that does not ask for it gets
+the usual xterm keys.
+
+Alt with a key is sent as Alt (Escape first, as terminals do). A character
+your keyboard layout types with AltGr, or with Option on a Mac (@ [ ] { } |
+on many layouts), is typed as that character; Option with Enter, Backspace
+or an arrow key is Alt.
+
 The shell is yours (`$SHELL`). On macOS it starts as a login shell, as in
 Terminal, so `~/.zprofile` runs too (where Homebrew puts `/opt/homebrew/bin`
 on PATH). Devixar started from Finder or the Dock takes the environment your
@@ -226,4 +240,18 @@ position, line endings, indentation, the language, the version the
 project uses (such as PHP 8.3+ from `composer.json`, Go 1.24 from
 `go.mod`, Node 22 from `.nvmrc`; hover for where it comes from; the
 installed one when the project does not say), the schema of a YAML or
-JSON file, the language server, and the zoom when it isn't 100%.
+JSON file, the language server, the memory in use, and the zoom when it
+isn't 100%.
+
+**Memory in use** is what Devixar and the programs it started take
+together, in every window. Click it for the parts: Devixar itself, each
+language server, each terminal tab with what runs in it (a coding agent, a
+dev server), and anything else, such as a debugger. Each program counts
+with the programs it started in turn. Restart Language Servers, in the same
+popup, gives back what a server has built up. The numbers are what the
+system calls resident memory, as `top` shows it; they update every few
+seconds while a Devixar window is in front, and a program started just now
+can take a little longer to be listed. Settings → Appearance → Status Bar
+turns the indicator off (`memory_indicator` in [settings](settings.md)).
+
+Closing a project, or its window, stops its language servers.

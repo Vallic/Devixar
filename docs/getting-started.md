@@ -99,6 +99,10 @@ The start screen lists your projects, grouped by language or by folder
 [settings](settings.md)). Projects can have names of your own: Rename… in a
 project's menu.
 
+**Import…** brings over the projects of JetBrains IDEs and VS Code: it lists
+the folders on their lists that still exist, and you tick the ones you want.
+See [Importing projects and settings](import.md).
+
 Each project's session (open files, expanded folders) is restored when you
 open it again.
 
@@ -107,4 +111,4 @@ open it again.
 - [The editor](editor.md): the window, search, Markdown preview, terminal.
 - [Keymap](keymap.md): the shortcuts.
 - [Languages](languages.md): install the language servers you need.
-- [Importing settings](import.md) from JetBrains IDEs or VS Code.
+- [Importing projects and settings](import.md) from JetBrains IDEs or VS Code.
