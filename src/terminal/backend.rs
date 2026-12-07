@@ -173,10 +173,9 @@ impl Session {
             env.insert(key.clone(), value.clone());
         }
 
-        #[cfg(unix)]
-        let wrapped = launch.task && launch.command.is_some();
-        #[cfg(not(unix))]
-        let wrapped = false;
+        // A task's command runs in a wrapper that reports its exit code (Unix shells only); else
+        // the command is typed into the shell once it starts.
+        let wrapped = cfg!(unix) && launch.task && launch.command.is_some();
         #[cfg(unix)]
         let shell = match (&launch.command, wrapped) {
             (Some(command), true) => tty::Shell::new(
