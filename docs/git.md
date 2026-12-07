@@ -20,8 +20,12 @@ Right-click a file or folder → Git:
   what that commit changed in the file.
 - **Rollback…**: throws away the uncommitted changes, staged or not, of the
   file or everything in the folder, after a confirmation that lists them.
-  New files that were added to Git are only unstaged, unless you tick
-  "Delete added files". Untracked files are never touched.
+  For a folder or the project the list has a checkbox per file, all ticked:
+  untick the ones to keep (All and None tick or untick the lot). New files
+  that were added to Git are only unstaged, unless you tick "Also delete
+  files added since the last commit". Untracked files are never touched.
+  Find Action → "Git: Rollback Changes in Project…" opens it for
+  everything.
 - **Get from Branch…**: replaces the file or folder with its version on
   another branch or tag (`git checkout <branch> -- <path>`).
 

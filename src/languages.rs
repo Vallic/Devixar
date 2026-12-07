@@ -29,6 +29,11 @@ pub struct ServerDef {
     /// itself (`devixar --install-server NAME`).
     #[serde(default)]
     pub download: Option<Download>,
+    /// A server only some versions of its program have (`tsc --lsp`, from
+    /// TypeScript 7 on): when it will not start, that is not reported as a
+    /// failure, and the language's other servers are the ones to install.
+    #[serde(default)]
+    pub optional: bool,
     /// Ask for completions only while the server is not indexing.
     /// intelephense, asked during its first indexing of a project, answers
     /// nothing to any completion for the rest of its run.

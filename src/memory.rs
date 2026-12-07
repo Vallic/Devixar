@@ -172,6 +172,9 @@ impl Sampler {
 #[derive(Default)]
 pub struct Monitor {
     usage: Option<Usage>,
+    /// What each window's programs are, as of the reading. The popup must
+    /// not ask the windows itself: see [`crate::app_root::workspaces`].
+    known: Vec<Known>,
 }
 
 impl Global for Monitor {}
@@ -210,8 +213,17 @@ pub fn init(cx: &mut App) {
                 usage = Some(reading.rounded());
             }
             cx.update(|cx| {
-                if cx.global::<Monitor>().usage != usage {
-                    cx.global_mut::<Monitor>().usage = usage;
+                let known: Vec<Known> = if usage.is_some() {
+                    crate::app_root::workspaces(cx)
+                        .iter()
+                        .map(|workspace| workspace.read(cx).known_programs(cx))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let monitor = cx.global::<Monitor>();
+                if monitor.usage != usage || monitor.known != known {
+                    *cx.global_mut::<Monitor>() = Monitor { usage, known };
                     cx.refresh_windows();
                 }
             });
@@ -245,6 +257,7 @@ pub enum Role {
 }
 
 /// A window's programs: its project's name, and each process with its role.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Known {
     pub project: String,
     pub programs: Vec<(u32, Role)>,
@@ -322,11 +335,7 @@ fn render_breakdown(cx: &mut App) -> AnyElement {
     let Some(usage) = Monitor::usage(cx).cloned() else {
         return div().child("Memory is not being read.").into_any_element();
     };
-    let known: Vec<Known> = crate::app_root::workspaces(cx)
-        .iter()
-        .map(|workspace| workspace.read(cx).known_programs(cx))
-        .collect();
-    let groups = breakdown(&usage, &known);
+    let groups = breakdown(&usage, &cx.global::<Monitor>().known);
     let theme = cx.theme();
     let muted = theme.muted_foreground;
 

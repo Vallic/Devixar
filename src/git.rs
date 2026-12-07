@@ -494,6 +494,16 @@ pub fn rollback_targets<'a>(changes: &'a [Change], rel: &str) -> Vec<&'a Change>
     out
 }
 
+/// The changes whose box is ticked, in the Rollback dialog's list.
+pub fn chosen(changes: &[Change], ticked: &[bool]) -> Vec<Change> {
+    changes
+        .iter()
+        .zip(ticked)
+        .filter(|(_, ticked)| **ticked)
+        .map(|(change, _)| change.clone())
+        .collect()
+}
+
 /// Undoes the uncommitted changes of `targets`, staged or not, so they match
 /// the last commit again. Files added since then are unstaged and, with
 /// `delete_added`, deleted. Runs in `top`.
@@ -675,6 +685,23 @@ mod tests {
             untracked_only[Path::new("/repo/notes")],
             FileState::Untracked
         );
+    }
+
+    #[test]
+    fn the_ticked_changes_are_rolled_back() {
+        let change = |path: &str| Change {
+            path: path.into(),
+            code: 'M',
+            area: Area::Unstaged,
+            old_path: None,
+        };
+        let all = [change("a.php"), change("src/b.php"), change("c.md")];
+        let paths = |ticked: &[bool]| -> Vec<String> {
+            chosen(&all, ticked).into_iter().map(|c| c.path).collect()
+        };
+        assert_eq!(paths(&[true, true, true]), ["a.php", "src/b.php", "c.md"]);
+        assert_eq!(paths(&[true, false, true]), ["a.php", "c.md"]);
+        assert!(paths(&[false, false, false]).is_empty());
     }
 
     #[test]

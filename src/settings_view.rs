@@ -8,13 +8,15 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::searchable_list::{SearchableListDelegate, SearchableListItem};
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::setting::{
-    NumberFieldOptions, SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage,
-    SettingSection, Settings as SettingsPanel, SettingsState,
+    NumberFieldOptions, RenderOptions, SelectIndex, SettingField, SettingGroup, SettingItem,
+    SettingPage, SettingSection, Settings as SettingsPanel, SettingsState,
 };
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, Theme, WindowExt as _, h_flex,
+    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, WindowExt as _, h_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -82,17 +84,20 @@ pub fn open(page: Page, workspace: WeakEntity<Workspace>, window: &mut Window, c
             }
         },
     );
+    let (fonts, font_subscriptions) = FontSelects::new(window, cx);
     let subscription = std::rc::Rc::new((
         subscription,
         agent_subscription,
         ollama_subscription,
         docs_subscription,
+        font_subscriptions,
     ));
     let inputs = Inputs {
         association,
         agent,
         ollama,
         docs_language,
+        fonts,
     };
     state.update(cx, |state, cx| {
         state.set_selected_index(
@@ -197,13 +202,353 @@ struct Inputs {
     agent: Entity<InputState>,
     ollama: Entity<InputState>,
     docs_language: Entity<InputState>,
+    fonts: FontSelects,
+}
+
+/// One of the two font settings.
+#[derive(Clone, Copy, PartialEq)]
+enum FontSetting {
+    Interface,
+    Editor,
+}
+
+impl FontSetting {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Interface => "ui_font",
+            Self::Editor => "mono_font",
+        }
+    }
+
+    /// The family the setting names; empty for the default.
+    fn value(self, cx: &App) -> SharedString {
+        let settings = Settings::global(cx);
+        let font = match self {
+            Self::Interface => &settings.ui_font,
+            Self::Editor => &settings.mono_font,
+        };
+        font.trim().to_string().into()
+    }
+}
+
+/// A font to choose in a font setting.
+#[derive(Clone)]
+struct FontChoice {
+    /// The setting's value: the family, or empty for the default.
+    family: SharedString,
+    title: SharedString,
+    /// Shown after the title, muted.
+    note: Option<SharedString>,
+}
+
+impl SearchableListItem for FontChoice {
+    type Value = SharedString;
+
+    fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+
+    fn value(&self) -> &SharedString {
+        &self.family
+    }
+
+    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        h_flex()
+            .gap_2()
+            .child(self.title.clone())
+            .when_some(self.note.clone(), |row, note| {
+                row.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(note),
+                )
+            })
+    }
+}
+
+/// The fonts of a font setting: one group without a title, or groups that
+/// all have one, as headings. Searching leaves the fonts whose name contains
+/// what was typed.
+struct FontList {
+    groups: Vec<(SharedString, Vec<FontChoice>)>,
+    /// What the search leaves: each group to show, with its rows.
+    shown: Vec<(usize, Vec<usize>)>,
+}
+
+impl FontList {
+    fn new(groups: Vec<(SharedString, Vec<FontChoice>)>) -> Self {
+        let mut list = Self {
+            groups,
+            shown: Vec::new(),
+        };
+        list.search("");
+        list
+    }
+
+    fn search(&mut self, query: &str) {
+        let query = query.trim().to_lowercase();
+        self.shown = self
+            .groups
+            .iter()
+            .enumerate()
+            .filter_map(|(group, (_, fonts))| {
+                let rows: Vec<usize> = fonts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, font)| font.title.to_lowercase().contains(&query))
+                    .map(|(row, _)| row)
+                    .collect();
+                (!rows.is_empty()).then_some((group, rows))
+            })
+            .collect();
+    }
+
+    /// The setting's choices, from what is installed.
+    fn of(setting: FontSetting, cx: &App) -> Self {
+        let installed = crate::fonts::installed(cx);
+        let lists = crate::fonts::lists(installed, crate::fonts::scanned());
+        let (interface_default, editor_default) = crate::themes::default_font_names(cx);
+        let default = match setting {
+            FontSetting::Interface => interface_default,
+            FontSetting::Editor => editor_default,
+        };
+        Self::build(
+            setting,
+            &lists,
+            installed,
+            &default,
+            setting.value(cx),
+            crate::themes::has_real_bold,
+        )
+    }
+
+    /// The default, the font the setting names (`current`) when that is not
+    /// one of the list, then the fonts to choose from. The editor's has the
+    /// monospace fonts first, once the font files are read.
+    fn build(
+        setting: FontSetting,
+        lists: &crate::fonts::Lists,
+        installed: &[String],
+        default: &str,
+        current: SharedString,
+        has_real_bold: impl Fn(&str) -> Option<bool>,
+    ) -> Self {
+        let mut first = vec![FontChoice {
+            family: SharedString::default(),
+            title: format!("Default ({default})").into(),
+            note: None,
+        }];
+        if !current.is_empty() && !lists.all.iter().any(|family| *family == *current) {
+            let note = if installed.iter().any(|family| *family == *current) {
+                "has no letters"
+            } else {
+                "not installed"
+            };
+            first.push(FontChoice {
+                family: current.clone(),
+                title: current,
+                note: Some(note.into()),
+            });
+        }
+        let choice = |family: &String| FontChoice {
+            family: family.clone().into(),
+            title: family.clone().into(),
+            // The interface is where bold text is: headings, the open tab.
+            note: (setting == FontSetting::Interface && has_real_bold(family) == Some(false))
+                .then(|| "no bold".into()),
+        };
+        if setting == FontSetting::Interface || lists.monospace.is_empty() {
+            first.extend(lists.all.iter().map(choice));
+            return Self::new(vec![(SharedString::default(), first)]);
+        }
+        // Every group has a heading or none has: the list takes the height
+        // of all headings from the first group's.
+        first.extend(lists.monospace.iter().map(choice));
+        let other = lists
+            .all
+            .iter()
+            .filter(|family| !lists.monospace.contains(family))
+            .map(choice)
+            .collect();
+        Self::new(vec![
+            ("Monospace".into(), first),
+            ("Other fonts".into(), other),
+        ])
+    }
+}
+
+impl SearchableListDelegate for FontList {
+    type Item = FontChoice;
+
+    fn sections_count(&self, _: &App) -> usize {
+        self.shown.len()
+    }
+
+    fn items_count(&self, section: usize) -> usize {
+        self.shown.get(section).map_or(0, |(_, rows)| rows.len())
+    }
+
+    fn item(&self, ix: IndexPath) -> Option<&FontChoice> {
+        let (group, rows) = self.shown.get(ix.section)?;
+        self.groups.get(*group)?.1.get(*rows.get(ix.row)?)
+    }
+
+    fn position<V>(&self, value: &V) -> Option<IndexPath>
+    where
+        Self::Item: SearchableListItem<Value = V>,
+        V: PartialEq,
+    {
+        for (section, (group, rows)) in self.shown.iter().enumerate() {
+            let fonts = &self.groups.get(*group)?.1;
+            let row = rows
+                .iter()
+                .position(|row| fonts.get(*row).is_some_and(|font| font.value() == value));
+            if let Some(row) = row {
+                return Some(IndexPath::default().section(section).row(row));
+            }
+        }
+        None
+    }
+
+    fn perform_search(&mut self, query: &str, _: &mut Window, _: &mut App) -> Task<()> {
+        self.search(query);
+        Task::ready(())
+    }
+
+    fn render_section_header(
+        &self,
+        section: usize,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let (group, _) = self.shown.get(section)?;
+        let title = self.groups.get(*group)?.0.clone();
+        (!title.is_empty()).then(|| {
+            div()
+                .px_2()
+                .pt_1p5()
+                .pb_0p5()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(title)
+                .into_any_element()
+        })
+    }
+}
+
+/// The lists of the two font settings.
+#[derive(Clone)]
+struct FontSelects {
+    interface: Entity<SelectState<FontList>>,
+    editor: Entity<SelectState<FontList>>,
+}
+
+impl FontSelects {
+    /// The two lists, and what keeps them going while the dialog is open.
+    fn new(window: &mut Window, cx: &mut App) -> (Self, Vec<Subscription>) {
+        let mut subscriptions = Vec::new();
+        let mut select = |setting: FontSetting, cx: &mut App| {
+            let list = FontList::of(setting, cx);
+            let selected = list.position(&setting.value(cx));
+            let state = cx.new(|cx| SelectState::new(list, selected, window, cx).searchable(true));
+            subscriptions.push(window.subscribe(
+                &state,
+                cx,
+                move |_, event: &SelectEvent<FontList>, _, cx| {
+                    let SelectEvent::Confirm(family) = event;
+                    if let Some(family) = family
+                        && *family != setting.value(cx)
+                    {
+                        save(setting.key(), family.to_string(), cx);
+                    }
+                },
+            ));
+            state
+        };
+        let selects = Self {
+            interface: select(FontSetting::Interface, cx),
+            editor: select(FontSetting::Editor, cx),
+        };
+        let weak = [
+            (selects.interface.downgrade(), FontSetting::Interface),
+            (selects.editor.downgrade(), FontSetting::Editor),
+        ];
+        let handle = window.window_handle();
+        // A font set from elsewhere: an import, or the settings file.
+        subscriptions.push(cx.observe_global::<Settings>({
+            let weak = weak.clone();
+            move |cx| {
+                _ = handle.update(cx, |_, window, cx| {
+                    for (state, setting) in &weak {
+                        let Some(state) = state.upgrade() else {
+                            continue;
+                        };
+                        if state.read(cx).selected_value() != Some(&setting.value(cx)) {
+                            sync_font_select(&state, *setting, window, cx);
+                        }
+                    }
+                });
+            }
+        }));
+        // Which fonts have letters and which are monospace is in the font
+        // files: read once, off the main thread, and the lists follow.
+        if crate::fonts::scanned().is_none() {
+            cx.spawn(async move |cx| {
+                let scan = cx
+                    .background_executor()
+                    .spawn(async { crate::fonts::scan() })
+                    .await;
+                crate::fonts::keep_scan(scan);
+                _ = handle.update(cx, |_, window, cx| {
+                    for (state, setting) in &weak {
+                        if let Some(state) = state.upgrade() {
+                            sync_font_select(&state, *setting, window, cx);
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+        (selects, subscriptions)
+    }
+}
+
+/// Puts a font setting's list and its selection in line with the settings.
+fn sync_font_select(
+    state: &Entity<SelectState<FontList>>,
+    setting: FontSetting,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let list = FontList::of(setting, cx);
+    let value = setting.value(cx);
+    state.update(cx, |state, cx| {
+        state.set_items(list, window, cx);
+        state.set_selected_value(&value, window, cx);
+    });
+}
+
+/// A font setting's field: the fonts to choose from, with a search field.
+fn font_field(state: &Entity<SelectState<FontList>>, options: &RenderOptions) -> Select<FontList> {
+    // Wide enough for the longer names; the list below is as wide.
+    Select::new(state)
+        .with_size(options.size())
+        .map(|select| {
+            if options.layout() == Axis::Horizontal {
+                select.w_72()
+            } else {
+                select.w_full()
+            }
+        })
+        .search_placeholder("Search fonts")
 }
 
 fn general_pages(workspace: &WeakEntity<Workspace>, inputs: &Inputs, cx: &App) -> Vec<SettingPage> {
     // Same order as `Page`.
     vec![
         crate::about::page(cx),
-        appearance_page(workspace, cx),
+        appearance_page(workspace, &inputs.fonts),
         editor_page(&inputs.association),
         code_style_page(workspace, cx),
         version_control_page(),
@@ -423,7 +768,7 @@ fn ollama_hosts_item(input: &Entity<InputState>) -> SettingItem {
     )
 }
 
-fn appearance_page(workspace: &WeakEntity<Workspace>, cx: &App) -> SettingPage {
+fn appearance_page(workspace: &WeakEntity<Workspace>, fonts: &FontSelects) -> SettingPage {
     let ui_themes: Vec<(SharedString, SharedString)> =
         crate::themes::ui_choices(&crate::themes::ui_themes())
             .into_iter()
@@ -435,9 +780,14 @@ fn appearance_page(workspace: &WeakEntity<Workspace>, cx: &App) -> SettingPage {
             .into_iter()
             .map(|(name, _)| (name.clone().into(), name.into()))
             .collect();
-    let theme = Theme::global(cx);
-    let ui_font = theme.font_family.clone();
-    let mono_font = theme.mono_font_family.clone();
+    let (interface_font, editor_font) = (fonts.interface.clone(), fonts.editor.clone());
+    // Where bold text needs a font file of its own, the list says which
+    // fonts have none.
+    let bold_note = if crate::themes::has_real_bold("").is_some() {
+        " With a font marked “no bold”, bold text looks regular."
+    } else {
+        ""
+    };
     SettingPage::new("Appearance")
         .icon(IconName::Palette)
         .group(
@@ -495,26 +845,20 @@ fn appearance_page(workspace: &WeakEntity<Workspace>, cx: &App) -> SettingPage {
             section("Fonts").items([
                 SettingItem::new(
                     "Interface font",
-                    SettingField::input(
-                        |cx| Settings::global(cx).ui_font.clone().into(),
-                        |value, cx| save("ui_font", value.to_string(), cx),
-                    )
-                    .default_value(""),
+                    SettingField::render(move |options, _, _| {
+                        font_field(&interface_font, options)
+                    }),
                 )
                 .description(format!(
-                    "Empty: Inter when it is installed, else the system font. On Linux it has to have a bold of its own (not a variable font's), or bold text looks regular: else Cantarell, Open Sans or another such font. In use: {ui_font}."
+                    "One of the fonts installed on this computer. Default: Inter when it is installed, else the system font.{bold_note}"
                 )),
                 SettingItem::new(
                     "Editor font",
-                    SettingField::input(
-                        |cx| Settings::global(cx).mono_font.clone().into(),
-                        |value, cx| save("mono_font", value.to_string(), cx),
-                    )
-                    .default_value(""),
+                    SettingField::render(move |options, _, _| font_field(&editor_font, options)),
                 )
-                .description(format!(
-                    "Editor and terminal. Empty: JetBrains Mono when it is installed, else the system's monospace font. In use: {mono_font}."
-                )),
+                .description(
+                    "Editor and terminal, monospace fonts first. Default: JetBrains Mono when it is installed, else the system's monospace font.",
+                ),
                 SettingItem::new(
                     "Editor font size",
                     SettingField::number_input(
@@ -1442,6 +1786,20 @@ fn servers_page(workspace: &WeakEntity<Workspace>, cx: &App) -> SettingPage {
                 }),
             )
             .description("After installing a server, or when one is stuck. Servers are defined in languages.toml; extensions can add more."),
+        ).item(
+            SettingItem::new(
+                "Stop in idle windows after (minutes)",
+                SettingField::number_input(
+                    NumberFieldOptions { min: 0., max: 1440., step: 5. },
+                    |cx| Settings::global(cx).idle_servers_minutes as f64,
+                    |value, cx| save("idle_servers_minutes", value.round() as i64, cx),
+                )
+                .default_value(30.),
+            )
+            .description(
+                "A window left in the background this long stops its language servers, which frees their memory, \
+                 and starts them again when you come back to it. 0 never stops them.",
+            ),
         ))
 }
 
@@ -1816,4 +2174,182 @@ fn footer(workspace: &WeakEntity<Workspace>, cx: &App) -> impl IntoElement {
             "settings-file",
             workspace,
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::SharedString;
+    use gpui_kit::component::IndexPath;
+    use gpui_kit::component::searchable_list::SearchableListDelegate as _;
+
+    use super::{FontList, FontSetting};
+    use crate::fonts::Lists;
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    /// The list as rows of text, a heading as `[title]`.
+    fn rows(list: &FontList) -> Vec<String> {
+        let mut rows = Vec::new();
+        for (section, (group, _)) in list.shown.iter().enumerate() {
+            let title = &list.groups[*group].0;
+            if !title.is_empty() {
+                rows.push(format!("[{title}]"));
+            }
+            for row in 0..list.items_count(section) {
+                let font = list.item(IndexPath::default().section(section).row(row));
+                let font = font.unwrap();
+                rows.push(match &font.note {
+                    Some(note) => format!("{} ({note})", font.title),
+                    None => font.title.to_string(),
+                });
+            }
+        }
+        rows
+    }
+
+    fn fonts() -> (Lists, Vec<String>) {
+        let lists = Lists {
+            all: names(&["Cantarell", "Fira Code", "Inter Variable", "Noto Sans Mono"]),
+            monospace: names(&["Fira Code", "Noto Sans Mono"]),
+        };
+        let mut installed = lists.all.clone();
+        installed.push("Noto Color Emoji".into());
+        (lists, installed)
+    }
+
+    fn no_bold(family: &str) -> Option<bool> {
+        Some(family != "Inter Variable")
+    }
+
+    #[test]
+    fn the_interface_font_list() {
+        let (lists, installed) = fonts();
+        let list = FontList::build(
+            FontSetting::Interface,
+            &lists,
+            &installed,
+            "Cantarell",
+            SharedString::default(),
+            no_bold,
+        );
+        assert_eq!(
+            rows(&list),
+            [
+                "Default (Cantarell)",
+                "Cantarell",
+                "Fira Code",
+                "Inter Variable (no bold)",
+                "Noto Sans Mono"
+            ]
+        );
+        // The default is the empty setting.
+        let empty = SharedString::default();
+        assert_eq!(list.position(&empty), Some(IndexPath::default()));
+    }
+
+    #[test]
+    fn the_editor_font_list_has_monospace_fonts_first() {
+        let (lists, installed) = fonts();
+        let build = |lists: &Lists, current: &str| {
+            FontList::build(
+                FontSetting::Editor,
+                lists,
+                &installed,
+                "Noto Sans Mono",
+                current.to_string().into(),
+                no_bold,
+            )
+        };
+        assert_eq!(
+            rows(&build(&lists, "Fira Code")),
+            [
+                "[Monospace]",
+                "Default (Noto Sans Mono)",
+                "Fira Code",
+                "Noto Sans Mono",
+                "[Other fonts]",
+                "Cantarell",
+                "Inter Variable"
+            ]
+        );
+        // Until the font files are read, one list.
+        let unread = Lists {
+            all: lists.all.clone(),
+            monospace: Vec::new(),
+        };
+        assert_eq!(
+            rows(&build(&unread, "")),
+            [
+                "Default (Noto Sans Mono)",
+                "Cantarell",
+                "Fira Code",
+                "Inter Variable",
+                "Noto Sans Mono"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_font_that_is_set_but_not_listed_stays_in_the_list() {
+        let (lists, installed) = fonts();
+        let build = |current: &str| {
+            FontList::build(
+                FontSetting::Editor,
+                &lists,
+                &installed,
+                "Noto Sans Mono",
+                current.to_string().into(),
+                no_bold,
+            )
+        };
+        assert_eq!(
+            rows(&build("Menlo"))[..3],
+            [
+                "[Monospace]",
+                "Default (Noto Sans Mono)",
+                "Menlo (not installed)"
+            ]
+        );
+        assert_eq!(
+            rows(&build("Noto Color Emoji"))[2],
+            "Noto Color Emoji (has no letters)"
+        );
+        let menlo: SharedString = "Menlo".into();
+        assert_eq!(
+            build("Menlo").position(&menlo),
+            Some(IndexPath::default().row(1))
+        );
+    }
+
+    #[test]
+    fn searching_the_font_list() {
+        let (lists, installed) = fonts();
+        let mut list = FontList::build(
+            FontSetting::Editor,
+            &lists,
+            &installed,
+            "Noto Sans Mono",
+            SharedString::default(),
+            no_bold,
+        );
+        list.search(" NOTO ");
+        assert_eq!(
+            rows(&list),
+            ["[Monospace]", "Default (Noto Sans Mono)", "Noto Sans Mono"]
+        );
+        // Positions are those of the rows that are left.
+        let noto: SharedString = "Noto Sans Mono".into();
+        assert_eq!(list.position(&noto), Some(IndexPath::default().row(1)));
+        list.search("inter");
+        assert_eq!(rows(&list), ["[Other fonts]", "Inter Variable"]);
+        let inter: SharedString = "Inter Variable".into();
+        assert_eq!(list.position(&inter), Some(IndexPath::default()));
+        assert_eq!(list.position(&noto), None);
+        list.search("nothing like it");
+        assert!(rows(&list).is_empty());
+        list.search("");
+        assert_eq!(rows(&list).len(), 7);
+    }
 }

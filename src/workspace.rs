@@ -186,6 +186,9 @@ pub struct Workspace {
     /// file: those record at most every few minutes.
     idle_history: std::collections::HashMap<PathBuf, Instant>,
     lsp: Entity<LspStore>,
+    /// Runs out when the window has been in the background for long enough
+    /// to stop its language servers.
+    idle_servers: Task<()>,
     git_panel: Entity<GitPanel>,
     debugger: Entity<Debugger>,
     /// Local and remote branches, for the branch menu.
@@ -221,6 +224,11 @@ pub struct Workspace {
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
+
+/// The Rollback dialog's list of files: a row's height, and how many rows
+/// show before it scrolls.
+const ROLLBACK_ROW: f32 = 26.;
+const ROLLBACK_ROWS: usize = 10;
 
 impl Focusable for Workspace {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -385,6 +393,7 @@ impl Workspace {
                 if window.is_window_active() {
                     this.refresh_git(cx);
                 }
+                this.watch_idle_servers(window, cx);
             }),
             cx.on_app_quit(|this, cx| {
                 this.save_session(cx);
@@ -438,6 +447,7 @@ impl Workspace {
             frameworks: Vec::new(),
             idle_history: Default::default(),
             lsp,
+            idle_servers: Task::ready(()),
             git_panel,
             debugger,
             tree_search,
@@ -465,6 +475,11 @@ impl Workspace {
             active_observer: None,
             _subscriptions: subscriptions,
         };
+
+        // A window that opens behind others is idle from the start.
+        cx.defer_in(window, |this, window, cx| {
+            this.watch_idle_servers(window, cx)
+        });
 
         // Restore the open files.
         for file in &saved.open_files {
@@ -615,42 +630,128 @@ impl Workspace {
             .unwrap_or_default();
         let this = cx.entity().downgrade();
         let targets = Rc::new(targets);
+        // A folder's or the repository's changes are a list to pick from,
+        // all chosen to begin with.
+        let chosen = Rc::new(std::cell::RefCell::new(vec![true; targets.len()]));
+        let scroll = UniformListScrollHandle::new();
         window.open_alert_dialog(cx, move |alert, _, cx| {
+            use gpui_kit::component::checkbox::Checkbox;
             let theme = cx.theme();
-            let shown: Vec<AnyElement> = targets
-                .iter()
-                .take(12)
-                .map(|c| {
-                    let what = match c.code {
-                        'A' => "added",
-                        'D' => "deleted",
-                        'R' => "renamed",
-                        'C' => "copied",
-                        _ => "modified",
-                    };
+            let muted = theme.muted_foreground;
+            let total = targets.len();
+            let count = chosen.borrow().iter().filter(|c| **c).count();
+            let what = |c: &git::Change| match c.code {
+                'A' => "added",
+                'D' => "deleted",
+                'R' => "renamed",
+                'C' => "copied",
+                _ => "modified",
+            };
+            let mut body = v_flex().gap_1();
+            if total == 1 {
+                body = body.children(targets.iter().map(|c| {
                     h_flex()
                         .gap_2()
                         .text_sm()
-                        .child(div().w(px(70.)).text_color(theme.muted_foreground).child(what))
+                        .child(div().w(px(70.)).text_color(muted).child(what(c)))
                         .child(div().truncate().child(c.path.clone()))
-                        .into_any_element()
+                }));
+            } else {
+                let set_all = |to: bool| {
+                    let chosen = chosen.clone();
+                    move |_: &ClickEvent, window: &mut Window, _: &mut App| {
+                        chosen.borrow_mut().fill(to);
+                        window.refresh();
+                    }
+                };
+                let rows = uniform_list("rollback-files", total, {
+                    let (targets, chosen) = (targets.clone(), chosen.clone());
+                    move |range: std::ops::Range<usize>, _, cx| {
+                        let muted = cx.theme().muted_foreground;
+                        range
+                            .filter_map(|ix| {
+                                let change = targets.get(ix)?;
+                                let (folder, file) = match change.path.rsplit_once('/') {
+                                    Some((folder, file)) => (folder, file),
+                                    None => ("", change.path.as_str()),
+                                };
+                                let ticked = chosen.borrow().get(ix).copied().unwrap_or(false);
+                                let chosen = chosen.clone();
+                                Some(
+                                    h_flex().h(px(ROLLBACK_ROW)).w_full().px_0p5().child(
+                                        Checkbox::new(("rollback-file", ix))
+                                            .w_full()
+                                            .small()
+                                            .checked(ticked)
+                                            .on_click(move |checked, window, _| {
+                                                if let Some(one) = chosen.borrow_mut().get_mut(ix) {
+                                                    *one = *checked;
+                                                }
+                                                window.refresh();
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .gap_2()
+                                                    .text_sm()
+                                                    .child(div().flex_none().child(file.to_string()))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_color(muted)
+                                                            .child(folder.to_string()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .pr_3()
+                                                            .text_color(muted)
+                                                            .child(what(change)),
+                                                    ),
+                                            ),
+                                    ),
+                                )
+                            })
+                            .collect()
+                    }
                 })
-                .collect();
-            let more = targets.len().saturating_sub(12);
-            let mut body = v_flex().gap_1().children(shown);
-            if more > 0 {
-                body = body.child(div().text_sm().text_color(theme.muted_foreground).child(format!("and {more} more")));
+                .track_scroll(&scroll)
+                .size_full();
+                // The list first: the keyboard starts on its first file
+                // (Tab moves on, Space ticks), not on a button.
+                body = body
+                    .child(
+                        div()
+                            .h(px(ROLLBACK_ROW * total.min(ROLLBACK_ROWS) as f32))
+                            .child(crate::scrollbar::list(rows, &scroll)),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(format!("{count} of {total} selected"))
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(Button::new("rollback-all").ghost().xsmall().label("All").on_click(set_all(true)))
+                                    .child(Button::new("rollback-none").ghost().xsmall().label("None").on_click(set_all(false))),
+                            ),
+                    );
             }
             if untracked > 0 {
-                body = body.child(div().pt_1().text_xs().text_color(theme.muted_foreground).child(format!(
-                    "{untracked} untracked file{} stay as they are.",
-                    if untracked == 1 { "" } else { "s" }
-                )));
+                body = body.child(div().pt_1().text_xs().text_color(muted).child(if untracked == 1 {
+                    "1 untracked file stays as it is.".to_string()
+                } else {
+                    format!("{untracked} untracked files stay as they are.")
+                }));
             }
             if added {
                 let flag = delete_added.clone();
                 body = body.child(
-                    gpui_kit::component::checkbox::Checkbox::new("rollback-delete-added")
+                    Checkbox::new("rollback-delete-added")
                         .label("Also delete files added since the last commit")
                         .checked(flag.get())
                         .small()
@@ -660,16 +761,28 @@ impl Workspace {
                         }),
                 );
             }
-            let (targets, delete_added, this, top) = (targets.clone(), delete_added.clone(), this.clone(), top.clone());
+            let title = if count == total {
+                format!("Roll back {total} change{} in “{name}”?", if total == 1 { "" } else { "s" })
+            } else {
+                format!("Roll back {count} of {total} changes in “{name}”?")
+            };
+            let (targets, chosen, delete_added, this, top) =
+                (targets.clone(), chosen.clone(), delete_added.clone(), this.clone(), top.clone());
             alert
-                .title(format!("Roll back {} change{} in “{name}”?", targets.len(), if targets.len() == 1 { "" } else { "s" }))
+                .width(px(if total == 1 { 420. } else { 560. }))
+                .title(title)
                 .description("Files go back to how they are in the last commit, staged changes too. Their current content is kept in Local History.")
                 .child(body)
                 .confirm()
                 .ok_text("Rollback")
                 .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
                 .on_ok(move |_, window, cx| {
-                    let (targets, delete, top) = (targets.to_vec(), delete_added.get(), top.clone());
+                    let targets = git::chosen(&targets, &chosen.borrow());
+                    if targets.is_empty() {
+                        window.push_notification("No file is selected.", cx);
+                        return false;
+                    }
+                    let (delete, top) = (delete_added.get(), top.clone());
                     _ = this.update(cx, |ws, cx| {
                         let files: Vec<PathBuf> = targets.iter().map(|c| top.join(&c.path)).filter(|p| p.is_file()).collect();
                         let days = Settings::global(cx).local_history_days.max(1);
@@ -2780,6 +2893,7 @@ impl Workspace {
                     window.push_notification(format!("Could not write the theme: {err}"), cx)
                 }
             },
+            "git-rollback-all" => self.on_git_rollback(self.root.clone(), window, cx),
             "git-blame" | "git-rollback" | "git-get-from-branch" => {
                 let Some(path) = self.editor.read(cx).active_path().map(Path::to_path_buf) else {
                     window.push_notification("Open a file first.", cx);
@@ -2901,16 +3015,61 @@ impl Workspace {
                 self.open_file(&path, window, cx);
             }
             "lsp-restart" => {
-                self.lsp.update(cx, |lsp, cx| lsp.restart_all(cx));
-                let editor = self.editor.clone();
-                let ids: Vec<u64> = editor.read(cx).tabs().iter().map(|t| t.id).collect();
-                for id in ids {
-                    self.lsp
-                        .update(cx, |lsp, cx| lsp.did_open(&editor, id, window, cx));
+                // An idle window's servers stay stopped (Restart from the
+                // memory window reaches every window).
+                if self.lsp.read(cx).is_asleep() && !window.is_window_active() {
+                    return;
                 }
+                self.lsp.update(cx, |lsp, cx| {
+                    lsp.restart_all(cx);
+                    lsp.wake(cx);
+                });
+                self.open_documents_on_servers(window, cx);
             }
             _ => {}
         }
+    }
+
+    /// Opens every tab's file on its language server, starting the servers
+    /// that are needed.
+    fn open_documents_on_servers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = self.editor.clone();
+        let ids: Vec<u64> = editor.read(cx).tabs().iter().map(|t| t.id).collect();
+        for id in ids {
+            self.lsp
+                .update(cx, |lsp, cx| lsp.did_open(&editor, id, window, cx));
+        }
+    }
+
+    /// A window left in the background stops its language servers after
+    /// `idle_servers_minutes`, for the memory they hold: rust-analyzer alone
+    /// takes gigabytes on a large project. They start again when the window
+    /// is back in front.
+    fn watch_idle_servers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active() {
+            self.idle_servers = Task::ready(());
+            if self.lsp.read(cx).is_asleep() {
+                self.lsp.update(cx, |lsp, cx| lsp.wake(cx));
+                self.open_documents_on_servers(window, cx);
+            }
+            return;
+        }
+        let minutes = Settings::global(cx).idle_servers_minutes;
+        if minutes == 0 {
+            self.idle_servers = Task::ready(());
+            return;
+        }
+        self.idle_servers = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(minutes.saturating_mul(60)))
+                .await;
+            _ = this.update_in(cx, |this, window, cx| {
+                // Still in the background, and not turned off meanwhile.
+                if !window.is_window_active() && Settings::global(cx).idle_servers_minutes > 0 {
+                    this.lsp.update(cx, |lsp, cx| lsp.sleep(cx));
+                }
+            });
+        });
     }
 
     // ------------------------------------------------------------ panels
@@ -4542,6 +4701,7 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("appearance-settings", "Settings: Appearance", ""),
     ("git-blame", "Git: Annotate with Git Blame", ""),
     ("git-rollback", "Git: Rollback Current File…", ""),
+    ("git-rollback-all", "Git: Rollback Changes in Project…", ""),
     (
         "git-get-from-branch",
         "Git: Get Current File from Branch…",

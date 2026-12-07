@@ -99,6 +99,10 @@ pub struct Settings {
     /// The memory Devixar and the programs it started use, in the status
     /// bar; a click lists language servers, terminals and the rest.
     pub memory_indicator: bool,
+    /// A window left in the background for this many minutes stops its
+    /// language servers, and starts them again when you come back to it;
+    /// 0 never stops them.
+    pub idle_servers_minutes: u64,
     /// The port to listen on for Xdebug (PHP debugging).
     pub xdebug_port: u16,
     /// Delve, for Go debugging. Empty: dlv on PATH or in ~/go/bin.
@@ -159,6 +163,7 @@ impl Default for Settings {
             schema_store: true,
             line_blame: true,
             memory_indicator: true,
+            idle_servers_minutes: 30,
             xdebug_port: 9003,
             dlv_path: String::new(),
             agents: Default::default(),

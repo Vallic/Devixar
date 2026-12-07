@@ -40,6 +40,7 @@ docsets = ["javascript", "dom", "node"]
 run_file = "node ${file}"
 servers = [
     { command = "typescript-language-server", args = ["--stdio"], install = "npm install -g typescript-language-server typescript" },
+    { command = "tsc", args = ["--lsp", "--stdio"], optional = true },
 ]
 
 [[language]]
@@ -54,6 +55,7 @@ docsets = ["typescript", "javascript", "dom", "node"]
 run_file = "npx tsx ${file}"
 servers = [
     { command = "typescript-language-server", args = ["--stdio"], install = "npm install -g typescript-language-server typescript" },
+    { command = "tsc", args = ["--lsp", "--stdio"], optional = true },
 ]
 
 [[language]]
@@ -67,6 +69,7 @@ lsp_language_id = "typescriptreact"
 docsets = ["typescript", "javascript", "dom", "react"]
 servers = [
     { command = "typescript-language-server", args = ["--stdio"], install = "npm install -g typescript-language-server typescript" },
+    { command = "tsc", args = ["--lsp", "--stdio"], optional = true },
 ]
 
 [[language]]

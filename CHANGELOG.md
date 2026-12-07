@@ -7,6 +7,44 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
+## [Unreleased]
+
+### Added
+
+- Rollback of a folder or the project lists the changed files with a
+  checkbox each, all ticked: untick the ones to keep. Find Action has
+  "Git: Rollback Changes in Project…".
+- JavaScript and TypeScript work with TypeScript 7: it has its own language
+  server (`tsc --lsp`), which Devixar uses when typescript-language-server
+  cannot start. For any language, when the first server will not start,
+  the next installed one is tried.
+- Settings → Appearance: the interface font and the editor font are chosen
+  from a list of the fonts installed on the computer, with a search field.
+  The editor's list has the monospace fonts first, and Default goes back to
+  Devixar's own choice. On Linux the interface list marks fonts that have
+  no bold of their own.
+- A window left in the background for 30 minutes stops its language
+  servers and starts them again when you come back to it, which frees their
+  memory (several gigabytes for rust-analyzer on a large project).
+  Settings → Language Servers sets the time (`idle_servers_minutes`); 0
+  never stops them.
+
+### Fixed
+
+- While the memory window was open in one window, the dialogs and
+  notifications of the other windows' projects opened in that window:
+  Rollback on a file seemed to do nothing, and its confirmation was in
+  another project's window.
+- A language server that will not start is ended. It used to stay running
+  for as long as its file was open, and the memory window listed it under
+  Other programs.
+- bash-language-server reads shell files only. In a PHP project it also
+  read up to 500 `.inc` files as shell scripts, which took about 200 MB
+  more memory.
+- A font setting that is emptied goes back to the default font at once.
+  Without JetBrains Mono (editor font) or, on macOS and Windows, Inter
+  (interface font) installed, it took a restart.
+
 ## [0.1.2] - 2026-12-07
 
 ### Added
