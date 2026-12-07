@@ -72,7 +72,8 @@ globset = "0.4"
 roxmltree = "0.21"
 # Grammars GPUI Kit does not bundle; registered in src/grammars.rs.
 tree-sitter-xml = "0.7"
-tree-sitter-scss = "1"
+# Vendored: the published crate's build script passes a flag MSVC rejects.
+tree-sitter-scss = { path = "crates/tree-sitter-scss" }
 tree-sitter-hcl = "1.1"
 # Not on crates.io; pinned to a commit.
 tree-sitter-twig = { git = "https://github.com/gbprod/tree-sitter-twig", rev = "2208d2a3c3ee7ef378e97df2e51c18feb7ee9dfc" }

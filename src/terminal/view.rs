@@ -451,10 +451,7 @@ impl TerminalView {
                 cx.notify();
             }
             MouseButton::Middle => {
-                if let (Some(session), Some(text)) = (
-                    &self.session,
-                    cx.read_from_primary().and_then(|item| item.text()),
-                ) {
+                if let (Some(session), Some(text)) = (&self.session, read_primary(cx)) {
                     session.paste(&text);
                 }
             }
@@ -503,7 +500,7 @@ impl TerminalView {
         if self.selecting {
             self.selecting = false;
             if let Some(text) = self.selection_text() {
-                cx.write_to_primary(ClipboardItem::new_string(text));
+                write_primary(text, cx);
             }
         }
     }
@@ -985,3 +982,23 @@ fn hsla_to_rgb(color: Hsla) -> Rgb {
         b: (rgba.b * 255.) as u8,
     }
 }
+
+/// The primary selection of X11 and Wayland: what is selected pastes with the middle button.
+/// Other systems have none.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn read_primary(cx: &mut App) -> Option<String> {
+    cx.read_from_primary().and_then(|item| item.text())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn read_primary(_: &mut App) -> Option<String> {
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn write_primary(text: String, cx: &mut App) {
+    cx.write_to_primary(ClipboardItem::new_string(text));
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn write_primary(_: String, _: &mut App) {}
