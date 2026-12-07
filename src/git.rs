@@ -753,7 +753,10 @@ mod tests {
             return;
         }
         let branches = branches(root).unwrap();
-        assert!(branches.iter().any(|b| b.current));
+        // No branch is current with a commit checked out by itself, as CI
+        // does for a pull request.
+        let on_branch = git(root, &["symbolic-ref", "--quiet", "HEAD"]).is_ok();
+        assert_eq!(branches.iter().any(|b| b.current), on_branch);
         // Before the first commit there is no log.
         if git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok() {
             assert!(!log(root, 5).unwrap().is_empty());
