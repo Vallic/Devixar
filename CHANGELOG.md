@@ -7,7 +7,7 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
-## [Unreleased]
+## [0.1.3] - 2026-12-08
 
 ### Added
 
@@ -177,7 +177,8 @@ The first release.
   app or the terminal, before tasks and git operations, and on closing a
   tab; it never overwrites a file changed on disk.
 
-[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/Vallic/Devixar/releases/tag/v0.1.3
 [0.1.2]: https://github.com/Vallic/Devixar/releases/tag/v0.1.2
 [0.1.1]: https://github.com/Vallic/Devixar/releases/tag/v0.1.1
 [0.1.0]: https://github.com/Vallic/Devixar/releases/tag/v0.1.0
