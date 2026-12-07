@@ -39,6 +39,7 @@ mod licenses;
 mod local_history;
 mod local_history_view;
 mod lsp;
+mod memory;
 mod notifications;
 mod outline;
 mod php_imports;
@@ -122,7 +123,7 @@ fn main() {
             return;
         }
         Some("--version" | "-V") => {
-            println!("{APP_TITLE} {}", env!("CARGO_PKG_VERSION"));
+            println!("{APP_TITLE} {VERSION}");
             return;
         }
         Some("--install-server") => {
@@ -228,6 +229,7 @@ fn main() {
         structure_panel::init(cx);
         licenses::init(cx);
         update::init(cx);
+        memory::init(cx);
         terminal::init(cx);
         workspace::init(cx);
         lsp::init(cx);

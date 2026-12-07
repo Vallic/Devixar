@@ -5,7 +5,7 @@
 | Page | What it covers |
 | --- | --- |
 | [Getting started](getting-started.md) | Installing a release or building from source, opening projects, windows, the start screen, the app launcher entry |
-| [The editor](editor.md) | The window and its tool windows, search, Structure, Markdown preview, terminal, saving and reloading |
+| [The editor](editor.md) | The window and its tool windows, search, Structure, Markdown preview, terminal, saving and reloading, the status bar and its memory indicator |
 | [Keymap](keymap.md) | The default shortcuts and your own `keymap.toml` |
 | [Languages](languages.md) | Supported languages, file associations, language servers and how to install them |
 | [Offline documentation](documentation.md) | DevDocs docsets in the Documentation tool window |
@@ -23,7 +23,7 @@
 | [Settings](settings.md) | The Settings window, `settings.toml`, and where files are kept |
 | [Themes](themes.md) | Light and dark, syntax color schemes, fonts, your own themes |
 | [Code style](code-style.md) | Indentation, formatters and presets, `.editorconfig`, Reformat |
-| [Importing settings](import.md) | Bringing settings over from JetBrains IDEs and VS Code |
+| [Importing projects and settings](import.md) | Bringing projects, settings, code style and shortcuts over from JetBrains IDEs and VS Code |
 | [Extensions](extensions.md) | Languages, language servers, docsets and tasks from TOML files |
 
 ## Contributing

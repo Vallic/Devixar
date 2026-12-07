@@ -2856,6 +2856,7 @@ impl Workspace {
             "editor-settings" => self.open_settings_at(Page::Editor, window, cx),
             "appearance-settings" => self.open_settings_at(Page::Appearance, window, cx),
             "import-settings" => self.open_settings_at(Page::Import, window, cx),
+            "import-projects" => crate::settings_view::import_projects(window, cx),
             "keymap-file" => {
                 let path = crate::keymap::keymap_path();
                 if !path.exists() {
@@ -2978,6 +2979,26 @@ impl Workspace {
 
     pub(crate) fn lsp(&self) -> &Entity<LspStore> {
         &self.lsp
+    }
+
+    /// The programs this window started and what each is, for the memory
+    /// indicator.
+    pub(crate) fn known_programs(&self, cx: &App) -> crate::memory::Known {
+        use crate::memory::Role;
+        let servers = self.lsp.read(cx).server_processes();
+        let terminals = self.terminal.read(cx).processes(cx);
+        crate::memory::Known {
+            project: self.project_name.to_string(),
+            programs: servers
+                .into_iter()
+                .map(|(pid, name)| (pid, Role::Server(name)))
+                .chain(
+                    terminals
+                        .into_iter()
+                        .map(|(pid, name)| (pid, Role::Terminal(name))),
+                )
+                .collect(),
+        }
     }
 
     pub(crate) fn docs(&self) -> &Entity<DocsPanel> {
@@ -3917,6 +3938,29 @@ impl Workspace {
                     })),
             );
         }
+        // Last on the right: the memory in use, and the zoom while it is not 100%.
+        right = right
+            .when_some(crate::memory::indicator(cx), |this, memory| {
+                this.child(memory)
+            })
+            .when(Settings::global(cx).zoom != 100, |this| {
+                this.child(
+                    div()
+                        .id("status-zoom")
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme.foreground))
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(
+                                "Zoom: click for 100% (Ctrl+0)",
+                            )
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.on_reset_zoom(&ResetZoom, window, cx)
+                        }))
+                        .child(format!("{}%", Settings::global(cx).zoom)),
+                )
+            });
         h_flex()
             .h(px(24.))
             .flex_none()
@@ -3957,25 +4001,6 @@ impl Workspace {
                     }),
             )
             .child(right)
-            .when(Settings::global(cx).zoom != 100, |this| {
-                this.child(
-                    div()
-                        .id("status-zoom")
-                        .ml_3()
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(theme.foreground))
-                        .tooltip(|window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(
-                                "Zoom: click for 100% (Ctrl+0)",
-                            )
-                            .build(window, cx)
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.on_reset_zoom(&ResetZoom, window, cx)
-                        }))
-                        .child(format!("{}%", Settings::global(cx).zoom)),
-                )
-            })
     }
 }
 
@@ -4380,7 +4405,6 @@ fn filtered_source(items: Vec<PickerItem>) -> search::Source {
     })
 }
 
-/// (id, label, shortcut) for Find Action.
 /// A new project's `.devixar/debug.toml`.
 const DEBUG_TEMPLATE: &str = "# Debugging settings for this project.\n\
 \n\
@@ -4390,6 +4414,7 @@ const DEBUG_TEMPLATE: &str = "# Debugging settings for this project.\n\
 # without this.\n\
 # path_mappings = { \"/var/www/html\" = \".\" }\n";
 
+/// (id, label, shortcut) for Find Action.
 pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("go-to-file", "Go to File…", "Ctrl+Shift+N"),
     ("recent-files", "Recent Files", "Ctrl+E"),
@@ -4397,9 +4422,10 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("search-tree", "Search in Project Tree", ""),
     ("code-style-settings", "Settings: Code Style", ""),
     ("editor-settings", "Settings: Editor (File Types)", ""),
+    ("import-settings", "Import from JetBrains or VS Code…", ""),
     (
-        "import-settings",
-        "Import Settings from JetBrains or VS Code…",
+        "import-projects",
+        "Import Projects from JetBrains or VS Code…",
         "",
     ),
     ("keymap-file", "Edit keymap.toml", ""),

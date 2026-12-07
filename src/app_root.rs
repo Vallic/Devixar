@@ -194,6 +194,37 @@ pub fn first_workspace(cx: &App) -> Option<(AnyWindowHandle, Entity<Workspace>)>
     })
 }
 
+/// The workspace of every window that shows a project, the oldest first.
+pub fn workspaces(cx: &App) -> Vec<Entity<Workspace>> {
+    entries(cx)
+        .into_iter()
+        .filter_map(|e| e.app.upgrade()?.read(cx).workspace())
+        .collect()
+}
+
+/// Runs `f` on the workspace of every window that shows a project, each in
+/// its own window. `current` is the window this is called from: a window is
+/// lent out while it is in use, so it can't be looked up again by its handle.
+pub fn update_workspaces(
+    current: &mut Window,
+    cx: &mut App,
+    mut f: impl FnMut(&mut Workspace, &mut Window, &mut Context<Workspace>),
+) {
+    let here = current.window_handle().window_id();
+    for entry in entries(cx) {
+        let Some(workspace) = entry.app.upgrade().and_then(|app| app.read(cx).workspace()) else {
+            continue;
+        };
+        if entry.window.window_id() == here {
+            workspace.update(cx, |workspace, cx| f(workspace, current, cx));
+        } else {
+            _ = entry.window.update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| f(workspace, window, cx));
+            });
+        }
+    }
+}
+
 /// Devixar's frontmost window, else its newest.
 fn front_window(cx: &App) -> Option<AnyWindowHandle> {
     let ours = entries(cx);

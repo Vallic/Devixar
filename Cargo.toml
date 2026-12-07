@@ -1,6 +1,6 @@
 [package]
 name = "devixar"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "A fast, native code editor: project tree, code editor, multi-tab terminal, structure view, debugger, LSP and offline docs."
 license = "GPL-3.0-or-later"
@@ -84,6 +84,8 @@ tree-sitter-ini = "1.4"
 tree-sitter-dockerfile = { path = "crates/tree-sitter-dockerfile" }
 ureq = "3"
 minisign-verify = "0.3"
+# Memory of Devixar and the programs it started (src/memory.rs).
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 
 [build-dependencies]

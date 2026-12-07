@@ -54,6 +54,15 @@ impl Dimensions for GridSize {
     }
 }
 
+fn term_config() -> Config {
+    Config {
+        scrolling_history: 10_000,
+        // Programs may turn on the kitty keyboard protocol (keys.rs).
+        kitty_keyboard: true,
+        ..Config::default()
+    }
+}
+
 /// Forwards alacritty's events to the UI thread.
 #[derive(Clone)]
 pub struct EventProxy(smol::channel::Sender<Event>);
@@ -104,6 +113,8 @@ pub struct Session {
     pty_fd: i32,
     #[cfg(unix)]
     child_pid: i32,
+    /// The shell's process, where the system tells.
+    pid: Option<u32>,
 }
 
 /// Removes the variables that describe the terminal Devixar was started
@@ -156,11 +167,11 @@ impl Session {
         let (tx, rx) = smol::channel::unbounded();
         let proxy = EventProxy(tx);
 
-        let config = Config {
-            scrolling_history: 10_000,
-            ..Config::default()
-        };
-        let term = Arc::new(FairMutex::new(Term::new(config, &size, proxy.clone())));
+        let term = Arc::new(FairMutex::new(Term::new(
+            term_config(),
+            &size,
+            proxy.clone(),
+        )));
 
         let mut env = HashMap::new();
         env.insert("TERM".to_string(), "xterm-256color".to_string());
@@ -213,6 +224,12 @@ impl Session {
         let pty = tty::new(&options, size.window_size(), id).context("could not open a PTY")?;
         #[cfg(unix)]
         let (pty_fd, child_pid) = (pty.file().as_raw_fd(), pty.child().id() as i32);
+        #[cfg(unix)]
+        let pid = Some(pty.child().id());
+        #[cfg(windows)]
+        let pid = pty.child_watcher().pid().map(|pid| pid.get());
+        #[cfg(not(any(unix, windows)))]
+        let pid = None;
 
         let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)
             .context("could not start the PTY reader")?;
@@ -228,6 +245,7 @@ impl Session {
             pty_fd,
             #[cfg(unix)]
             child_pid,
+            pid,
         };
         if let Some(command) = launch.command.as_ref().filter(|_| !wrapped) {
             session.run_command(command);
@@ -291,6 +309,11 @@ impl Session {
         *self.term.lock().mode()
     }
 
+    /// The shell's process id, for the memory indicator.
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
     /// Whether a program other than the shell runs in the foreground, such as
     /// a dev server or `npm install`.
     #[cfg(unix)]
@@ -319,6 +342,41 @@ pub fn default_shell() -> String {
 
 #[cfg(all(test, unix))]
 mod tests {
+    /// What Claude Code does at its start: ask, then turn the protocol on.
+    #[test]
+    fn programs_can_turn_on_the_kitty_keyboard_protocol() {
+        use alacritty_terminal::vte::ansi::Processor;
+
+        let (tx, events) = smol::channel::unbounded();
+        let size = super::GridSize {
+            columns: 80,
+            lines: 24,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let mut term = super::Term::new(super::term_config(), &size, super::EventProxy(tx));
+        let mut parser: Processor = Processor::new();
+
+        parser.advance(&mut term, b"\x1b[?u");
+        let answer = std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+            super::Event::PtyWrite(text) => Some(text),
+            _ => None,
+        });
+        assert_eq!(answer.as_deref(), Some("\x1b[?0u"));
+
+        parser.advance(&mut term, b"\x1b[>1u");
+        assert!(
+            term.mode()
+                .contains(super::TermMode::DISAMBIGUATE_ESC_CODES)
+        );
+        parser.advance(&mut term, b"\x1b[<u");
+        assert!(
+            !term
+                .mode()
+                .intersects(super::TermMode::KITTY_KEYBOARD_PROTOCOL)
+        );
+    }
+
     #[test]
     fn forgets_the_parent_terminal_only() {
         for name in [

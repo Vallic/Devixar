@@ -24,6 +24,18 @@ jobs:
       - uses: actions/checkout@v7
       - run: packaging/check-update-key.sh
 
+  # packaging/release.py prepares a release: the version, the changelog's section and links, the
+  # release list. This checks that they agree. Where the change is headed for main (a pull request
+  # into it, or main itself) it also checks that the release is prepared: notes for the version
+  # in Cargo.toml, and none left under "Unreleased" that would be in no release.
+  release-files:
+    name: Version and changelog
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 packaging/release_test.py
+      - run: python3 packaging/release.py --check ${{ (github.base_ref == 'main' || github.ref_name == 'main') && '--release' || '' }}
+
   test:
     name: Test (${{ matrix.os }})
     # Every platform Devixar ships for, so a change that breaks one shows up here, not at release.

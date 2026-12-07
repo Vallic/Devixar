@@ -171,15 +171,21 @@ pub struct Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Server {
+    /// Ends the server's process now, whoever still holds the server: its
+    /// project is closing, or its servers restart.
+    fn stop(&self) {
         let _ = self.send_raw(&json!({"jsonrpc": "2.0", "method": "exit"}));
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
             let _ = child.wait();
         }
     }
-}
 
-impl Server {
     fn spawn(
         def: &ServerDef,
         program: &Path,
@@ -264,6 +270,10 @@ impl Server {
             }),
             in_rx,
         ))
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.child.lock().ok().map(|child| child.id())
     }
 
     fn send_raw(&self, message: &Value) -> Result<()> {
@@ -723,6 +733,13 @@ pub struct LspStore {
     _tasks: Vec<Task<()>>,
 }
 
+/// Closing the project (or its window) ends its language servers.
+impl Drop for LspStore {
+    fn drop(&mut self) {
+        self.stop_servers();
+    }
+}
+
 impl LspStore {
     pub fn new(root: PathBuf, _: &mut Context<Self>) -> Self {
         Self {
@@ -737,6 +754,19 @@ impl LspStore {
             window: None,
             _tasks: Vec::new(),
         }
+    }
+
+    /// Each server's process and command, for the memory indicator.
+    pub fn server_processes(&self) -> Vec<(u32, String)> {
+        self.servers
+            .iter()
+            .filter_map(|(command, state)| match state {
+                ServerState::Starting(server) | ServerState::Running(server) => {
+                    Some((server.pid()?, command.clone()))
+                }
+                ServerState::Failed(_) => None,
+            })
+            .collect()
     }
 
     /// Short text for the status bar.
@@ -839,8 +869,18 @@ impl LspStore {
         })
     }
 
+    /// Ends every server's process. An editor tab's providers hold their
+    /// server too, so letting go of it here would not be enough.
+    fn stop_servers(&mut self) {
+        for (_, state) in self.servers.drain() {
+            if let ServerState::Starting(server) | ServerState::Running(server) = state {
+                server.stop();
+            }
+        }
+    }
+
     pub fn restart_all(&mut self, cx: &mut Context<Self>) {
-        self.servers.clear();
+        self.stop_servers();
         self.by_language.clear();
         self.docs.clear();
         self.progress.clear();
@@ -2919,6 +2959,26 @@ mod tests {
         Incoming, Server, apply_text_edits, from_server_col, lsp, path_to_uri, ranged_changes,
         to_server_col, uri_to_path,
     };
+
+    /// A project that closes ends its servers even while an editor tab's
+    /// providers still hold them.
+    #[cfg(unix)]
+    #[test]
+    fn stopping_a_server_ends_its_process_whoever_holds_it() {
+        let def = crate::languages::ServerDef {
+            command: "cat".into(),
+            ..Default::default()
+        };
+        let (server, _incoming) =
+            Server::spawn(&def, std::path::Path::new("cat"), &std::env::temp_dir()).unwrap();
+        let held_elsewhere = server.clone();
+        assert!(server.child.lock().unwrap().try_wait().unwrap().is_none());
+        server.stop();
+        assert!(server.child.lock().unwrap().try_wait().unwrap().is_some());
+        // Stopping twice, as dropping the last holder does, is harmless.
+        drop(server);
+        drop(held_elsewhere);
+    }
 
     fn text_edit(sl: u32, sc: u32, el: u32, ec: u32, text: &str) -> lsp::TextEdit {
         lsp::TextEdit {

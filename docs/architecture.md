@@ -11,7 +11,7 @@ Highlighting uses tree-sitter; the terminal uses alacritty's terminal engine.
 | `src/workspace.rs` | Main window: layout, tool windows, actions, keymap, file watching |
 | `src/editor/` | Editor tabs, loading and saving, line operations |
 | `src/project_panel.rs` | Project tree |
-| `src/terminal/` | Terminal emulator view, PTY backend, tabs |
+| `src/terminal/` | Terminal emulator view, PTY backend, tabs; keys as xterm and kitty keyboard protocol codes (`keys.rs`) |
 | `src/lsp.rs` | Language server client: completion, hover, definition, usages, rename, code actions, workspace edits |
 | `src/server_download.rs` | `devixar --install-server`: downloads single-binary language servers into Devixar's own folder |
 | `src/notifications.rs` | The Notifications tool window |
@@ -50,12 +50,13 @@ Highlighting uses tree-sitter; the terminal uses alacritty's terminal engine.
 | `crates/tree-sitter-dockerfile/` | The Dockerfile grammar, vendored (its crate needs an older tree-sitter) |
 | `site/` | The website builder: landing page, docs and changelog as static files ([Releasing](releasing.md#the-website)) |
 | `src/frameworks.rs` | Drupal, Laravel, Symfony, WordPress and Next.js detection |
-| `src/import.rs`, `src/keymap.rs` | Import from JetBrains IDEs and VS Code; `keymap.toml` |
+| `src/import.rs`, `src/keymap.rs` | Import of projects, settings, code style and shortcuts from JetBrains IDEs and VS Code; `keymap.toml` |
+| `src/memory.rs` | The status bar's memory indicator: Devixar's process and the programs it started, read with `sysinfo` |
 | `src/platform.rs` | What differs between Linux, macOS and Windows: opening files and links, the default shell |
 | `src/agents.rs` | Coding agents for the terminal's menu: known agent CLIs, your own, Ollama models |
 | `src/shortcuts.rs` | The Keyboard Shortcuts popup (F1), from the live keymap |
 | `src/about.rs`, `src/licenses.rs`, `build.rs` | Settings → About, and the open-source license list `build.rs` collects with `cargo metadata` |
-| `src/update.rs`, `packaging/` | Signed updates from GitHub Releases; package files for Linux, macOS and Windows |
+| `src/update.rs`, `packaging/` | Signed updates from GitHub Releases; package files for Linux, macOS and Windows; `packaging/release.py`, which prepares a release |
 
 `crates/tree-sitter-dockerfile/` and the highlight queries in
 `assets/grammars/` are third-party code under the MIT license; the rest of

@@ -96,6 +96,9 @@ pub struct Settings {
     pub schema_store: bool,
     /// Who last changed the line at the cursor, in the status bar.
     pub line_blame: bool,
+    /// The memory Devixar and the programs it started use, in the status
+    /// bar; a click lists language servers, terminals and the rest.
+    pub memory_indicator: bool,
     /// The port to listen on for Xdebug (PHP debugging).
     pub xdebug_port: u16,
     /// Delve, for Go debugging. Empty: dlv on PATH or in ~/go/bin.
@@ -155,6 +158,7 @@ impl Default for Settings {
             schemas: Default::default(),
             schema_store: true,
             line_blame: true,
+            memory_indicator: true,
             xdebug_port: 9003,
             dlv_path: String::new(),
             agents: Default::default(),

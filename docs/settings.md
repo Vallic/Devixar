@@ -39,6 +39,7 @@ xdebug_port = 9003
 dlv_path = ""             # empty: dlv on PATH or in ~/go/bin
 check_for_updates = true  # see updates.md
 line_blame = true         # who changed the current line, in the status bar
+memory_indicator = true   # memory of Devixar and the programs it started, in the status bar
 schema_store = true       # YAML and JSON schemas from SchemaStore
 ollama_models_in_menu = true
 ollama_hosts = []         # Ollama on other computers, see ai-agents.md
