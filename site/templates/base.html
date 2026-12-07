@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}}</title>
+<meta name="description" content="{{description}}">
+<link rel="canonical" href="{{canonical}}">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Devixar">
+<meta property="og:title" content="{{title}}">
+<meta property="og:description" content="{{description}}">
+<meta property="og:url" content="{{canonical}}">
+<meta property="og:image" content="{{site_url}}/images/screenshot-dark.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="{{root}}devixar.svg" type="image/svg+xml">
+<link rel="stylesheet" href="{{root}}style.css?{{stamp}}">
+<script>try{var t=localStorage.getItem("devixar-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<script src="{{root}}site.js?{{stamp}}" defer></script>
+</head>
+<body class="{{class}}">
+<a class="skip" href="#main">Skip to content</a>
+<header class="nav">
+  <div class="nav-inner container">
+    <a class="brand" href="{{root}}index.html"><img src="{{root}}devixar.svg" alt="" width="30" height="30"><span>Devixar</span></a>
+    {{version}}
+    <nav class="nav-links" aria-label="Site">
+      <a href="{{root}}index.html#features">Features</a>
+      <a href="{{root}}index.html#download">Download</a>
+      <a href="{{root}}docs/index.html" {{docs_current}}>Docs</a>
+      <a href="{{root}}changelog.html" {{changelog_current}}>Changelog</a>
+    </nav>
+    <div class="nav-tools">
+      <div class="search" data-root="{{root}}">
+        <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input type="search" placeholder="Search the docs" aria-label="Search the documentation" autocomplete="off" spellcheck="false">
+        <kbd>/</kbd>
+        <div class="search-results" role="listbox" hidden></div>
+      </div>
+      <a class="icon-button" href="https://github.com/{{repo}}" aria-label="Devixar on GitHub" title="Devixar on GitHub">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" stroke="none" d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.11.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.38-5.26 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.68.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg>
+      </a>
+      <button class="icon-button theme-toggle" type="button" aria-label="Switch between light and dark" title="Light or dark">
+        <svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        <svg class="moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+<main id="main">
+{{body}}
+</main>
+<footer class="footer">
+  <div class="footer-inner container">
+    <div class="footer-brand">
+      <a class="brand" href="{{root}}index.html"><img src="{{root}}devixar.svg" alt="" width="30" height="30"><span>Devixar</span></a>
+      <p id="license">A fast, native code editor. Free software under the
+        <a href="https://github.com/{{repo}}/blob/main/LICENSE">GNU General Public License, version 3 or later</a>.</p>
+    </div>
+    <div class="footer-col">
+      <h2>Devixar</h2>
+      <a href="{{root}}index.html#download">Download</a>
+      <a href="{{root}}docs/index.html">Documentation</a>
+      <a href="{{root}}changelog.html">Changelog</a>
+      <a href="https://github.com/{{repo}}/releases/tag/dev">Development build</a>
+    </div>
+    <div class="footer-col">
+      <h2>Source</h2>
+      <a href="https://github.com/{{repo}}">GitHub</a>
+      <a href="https://github.com/{{repo}}/issues">Issues</a>
+      <a href="{{root}}docs/architecture.html">Architecture</a>
+      <a href="{{root}}docs/releasing.html">Releasing</a>
+    </div>
+    <div class="footer-col">
+      <h2>Vallic</h2>
+      <a href="https://vallic.com">Vallic Cloud</a>
+      <a href="https://morphgate.com">MorphGate</a>
+      <a href="https://photos.sh">Photos.sh</a>
+    </div>
+  </div>
+  <p class="footer-note container">© {{year}} Vallic d.o.o. Devixar is built with <a href="https://www.gpui.rs/">GPUI</a> and <a href="https://gpui-kit.com">GPUI Kit</a>.</p>
+</footer>
+</body>
+</html>

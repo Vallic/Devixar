@@ -1,0 +1,154 @@
+[package]
+name = "devixar"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, native code editor: project tree, code editor, multi-tab terminal, structure view, debugger, LSP and offline docs."
+license = "GPL-3.0-or-later"
+readme = "README.md"
+repository = "https://github.com/Vallic/Devixar"
+homepage = "https://devixar.com"
+keywords = ["editor", "ide", "lsp", "terminal", "gpui"]
+categories = ["text-editors", "development-tools"]
+
+[dependencies]
+# UI: GPUI (Zed's GPU-accelerated framework) through GPUI Kit, which pins the
+# matching GPUI snapshot. Keep the version exact: the GPUI API moves fast.
+gpui-kit = { version = "=0.12.0", features = [
+    "tree-sitter-bash",
+    "tree-sitter-cmake",
+    "tree-sitter-csharp",
+    "tree-sitter-diff",
+    "tree-sitter-elixir",
+    "tree-sitter-erb",
+    "tree-sitter-graphql",
+    "tree-sitter-lua",
+    "tree-sitter-proto",
+    "tree-sitter-ruby",
+    "tree-sitter-scala",
+    "tree-sitter-svelte",
+    "tree-sitter-zig",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-css",
+    "tree-sitter-go",
+    "tree-sitter-html",
+    "tree-sitter-java",
+    "tree-sitter-javascript",
+    "tree-sitter-kotlin",
+    "tree-sitter-make",
+    "tree-sitter-markdown",
+    "tree-sitter-php",
+    "tree-sitter-python",
+    "tree-sitter-rust",
+    "tree-sitter-sql",
+    "tree-sitter-swift",
+    "tree-sitter-toml",
+    "tree-sitter-tsx",
+    "tree-sitter-typescript",
+    "tree-sitter-yaml",
+] }
+# Same minor version as GPUI Kit's, so languages and parse trees are one type.
+tree-sitter = "0.26"
+streaming-iterator = "0.1"
+lsp-types = { version = "0.97", features = ["proposed"] }
+ropey = "=2.0.0-beta.1"
+
+alacritty_terminal = "0.26"
+
+anyhow = "1"
+dirs = "6"
+ignore = "0.4"
+log = "0.4"
+env_logger = "0.11"
+notify = "8"
+nucleo-matcher = "0.3"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smol = "2"
+toml = "1"
+toml_edit = "0.25"
+globset = "0.4"
+roxmltree = "0.21"
+# Grammars GPUI Kit does not bundle; registered in src/grammars.rs.
+tree-sitter-xml = "0.7"
+tree-sitter-scss = "1"
+tree-sitter-hcl = "1.1"
+# Not on crates.io; pinned to a commit.
+tree-sitter-twig = { git = "https://github.com/gbprod/tree-sitter-twig", rev = "2208d2a3c3ee7ef378e97df2e51c18feb7ee9dfc" }
+tree-sitter-vcl = "0.4"
+tree-sitter-nginx = "1"
+tree-sitter-ini = "1.4"
+# Vendored: the published crate needs an older tree-sitter.
+tree-sitter-dockerfile = { path = "crates/tree-sitter-dockerfile" }
+ureq = "3"
+minisign-verify = "0.3"
+
+
+[build-dependencies]
+serde_json = "1"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+# Packages: cargo-deb and cargo-generate-rpm (see docs/releasing.md).
+[package.metadata.deb]
+maintainer = "Vallic d.o.o."
+copyright = "2026 Vallic d.o.o. and contributors"
+extended-description = """\
+Devixar is a fast, native code editor written in Rust on GPUI, the GPU-accelerated UI framework \
+behind Zed: project tree, editor tabs, structure view, offline documentation and terminal tabs, \
+with language servers, tasks, test runners, debugging and Git."""
+section = "devel"
+priority = "optional"
+# The GPL's text, as /usr/share/doc/devixar/copyright.
+license-file = ["LICENSE", "0"]
+# $auto: the shared libraries the binary links (dpkg-shlibdeps). GPUI loads Vulkan with dlopen,
+# which $auto can't see.
+depends = "$auto, libvulkan1"
+assets = [
+    ["target/release/devixar", "usr/bin/", "755"],
+    ["packaging/linux/devixar.desktop", "usr/share/applications/", "644"],
+    ["packaging/linux/dev.devixar.Devixar.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["assets/devixar.svg", "usr/share/icons/hicolor/scalable/apps/devixar.svg", "644"],
+    ["assets/icons/devixar-16.png", "usr/share/icons/hicolor/16x16/apps/devixar.png", "644"],
+    ["assets/icons/devixar-32.png", "usr/share/icons/hicolor/32x32/apps/devixar.png", "644"],
+    ["assets/icons/devixar-48.png", "usr/share/icons/hicolor/48x48/apps/devixar.png", "644"],
+    ["assets/icons/devixar-64.png", "usr/share/icons/hicolor/64x64/apps/devixar.png", "644"],
+    ["assets/icons/devixar-128.png", "usr/share/icons/hicolor/128x128/apps/devixar.png", "644"],
+    ["assets/icons/devixar-256.png", "usr/share/icons/hicolor/256x256/apps/devixar.png", "644"],
+    ["assets/icons/devixar-512.png", "usr/share/icons/hicolor/512x512/apps/devixar.png", "644"],
+]
+
+[package.metadata.generate-rpm]
+url = "https://github.com/Vallic/Devixar"
+# Unlike cargo-deb, cargo-generate-rpm doesn't strip: the release workflow strips the binary first.
+assets = [
+    { source = "target/release/devixar", dest = "/usr/bin/devixar", mode = "755" },
+    { source = "LICENSE", dest = "/usr/share/licenses/devixar/LICENSE", mode = "644", doc = true },
+    { source = "packaging/linux/devixar.desktop", dest = "/usr/share/applications/devixar.desktop", mode = "644" },
+    { source = "packaging/linux/dev.devixar.Devixar.metainfo.xml", dest = "/usr/share/metainfo/dev.devixar.Devixar.metainfo.xml", mode = "644" },
+    { source = "assets/devixar.svg", dest = "/usr/share/icons/hicolor/scalable/apps/devixar.svg", mode = "644" },
+    { source = "assets/icons/devixar-16.png", dest = "/usr/share/icons/hicolor/16x16/apps/devixar.png", mode = "644" },
+    { source = "assets/icons/devixar-32.png", dest = "/usr/share/icons/hicolor/32x32/apps/devixar.png", mode = "644" },
+    { source = "assets/icons/devixar-48.png", dest = "/usr/share/icons/hicolor/48x48/apps/devixar.png", mode = "644" },
+    { source = "assets/icons/devixar-64.png", dest = "/usr/share/icons/hicolor/64x64/apps/devixar.png", mode = "644" },
+    { source = "assets/icons/devixar-128.png", dest = "/usr/share/icons/hicolor/128x128/apps/devixar.png", mode = "644" },
+    { source = "assets/icons/devixar-256.png", dest = "/usr/share/icons/hicolor/256x256/apps/devixar.png", mode = "644" },
+    { source = "assets/icons/devixar-512.png", dest = "/usr/share/icons/hicolor/512x512/apps/devixar.png", mode = "644" },
+]
+
+# Besides the libraries found automatically (ldd or find-requires): Vulkan, loaded with dlopen.
+# The soname form matches Fedora's vulkan-loader and openSUSE's libvulkan1 alike.
+[package.metadata.generate-rpm.requires]
+"libvulkan.so.1()(64bit)" = "*"

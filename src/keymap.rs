@@ -1,0 +1,342 @@
+//! Your own shortcuts, in `keymap.toml` next to settings.toml:
+//!
+//! ```toml
+//! # "default", or "vscode": VS Code's shortcuts on top of the default ones.
+//! preset = "default"
+//!
+//! [bindings]
+//! go-to-file = "ctrl-p"
+//! format = ["ctrl-alt-l", "ctrl-shift-i"]
+//! ```
+//!
+//! Keys are GPUI keystrokes: modifiers (ctrl, alt, shift, super) and a key
+//! joined with "-", two keystrokes separated by a space for a chord. They
+//! are added to the built-in shortcuts; a later binding wins.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate};
+use serde::Deserialize;
+
+use crate::editor;
+use crate::workspace as ws;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct KeymapFile {
+    pub preset: String,
+    pub bindings: BTreeMap<String, Keys>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Keys {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Keys {
+    fn list(&self) -> Vec<&str> {
+        match self {
+            Keys::One(key) => vec![key.as_str()],
+            Keys::Many(keys) => keys.iter().map(String::as_str).collect(),
+        }
+    }
+}
+
+pub fn keymap_path() -> PathBuf {
+    crate::settings::config_dir().join("keymap.toml")
+}
+
+pub fn load() -> Result<KeymapFile, String> {
+    match std::fs::read_to_string(keymap_path()) {
+        Ok(text) => toml::from_str(&text).map_err(|err| format!("keymap.toml: {}", err.message())),
+        Err(_) => Ok(KeymapFile::default()),
+    }
+}
+
+/// Every command id `command` knows, for the Keymap page.
+pub const COMMANDS: &[&str] = &[
+    "go-to-file",
+    "recent-files",
+    "find-in-files",
+    "file-structure",
+    "find-action",
+    "run-task",
+    "rerun",
+    "rerun-last",
+    "run-context",
+    "build",
+    "toggle-project",
+    "toggle-structure",
+    "toggle-docs",
+    "toggle-terminal",
+    "toggle-git",
+    "new-terminal",
+    "settings",
+    "select-in-project",
+    "format",
+    "optimize-imports",
+    "auto-indent",
+    "comment-line",
+    "comment-block",
+    "duplicate-line",
+    "delete-line",
+    "move-line-up",
+    "move-line-down",
+    "go-to-line",
+    "go-to-definition",
+    "completion",
+    "quick-docs",
+    "find",
+    "replace",
+    "save",
+    "save-all",
+    "close-tab",
+    "next-tab",
+    "previous-tab",
+    "debug",
+    "debug-resume",
+    "step-over",
+    "step-into",
+    "step-out",
+    "debug-stop",
+    "toggle-breakpoint",
+    "toggle-debug",
+    "shortcuts",
+    "new-terminal-or-agent",
+    "toggle-search",
+    "toggle-notifications",
+    "toggle-agent-sessions",
+    "toggle-databases",
+    "run-sql",
+    "toggle-containers",
+    "find-usages",
+    "rename-symbol",
+    "code-actions",
+    "go-to-implementation",
+    "go-to-type-declaration",
+    "zoom-in",
+    "zoom-out",
+    "reset-zoom",
+    "preview-in-browser",
+    "open-in-browser",
+    "parameter-info",
+];
+
+const WORKSPACE: &str = "Workspace";
+const NOT_TERMINAL: &str = "Workspace && !Terminal";
+const IN_EDITOR: &str = "CodeEditor > Input";
+
+/// The action a command id runs, and where its shortcut applies.
+pub fn command(id: &str) -> Option<(Box<dyn Action>, &'static str)> {
+    use gpui_kit::component::input::{
+        GoToDefinition, Replace, Search, ShowCompletions, ShowHover, ToggleCodeActions,
+    };
+    let (action, context): (Box<dyn Action>, &str) = match id {
+        "go-to-file" => (Box::new(ws::GoToFile), WORKSPACE),
+        "recent-files" => (Box::new(ws::RecentFiles), NOT_TERMINAL),
+        "find-in-files" => (Box::new(ws::FindInFiles), NOT_TERMINAL),
+        "file-structure" => (Box::new(ws::FileStructure), WORKSPACE),
+        "find-action" => (Box::new(ws::FindAction), WORKSPACE),
+        "run-task" => (Box::new(ws::RunTask), WORKSPACE),
+        "rerun" => (Box::new(ws::RerunTask), WORKSPACE),
+        "rerun-last" => (Box::new(ws::RerunLast), WORKSPACE),
+        "run-context" => (Box::new(ws::RunContext), WORKSPACE),
+        "build" => (Box::new(ws::Build), WORKSPACE),
+        "toggle-project" => (Box::new(ws::ToggleProject), WORKSPACE),
+        "toggle-structure" => (Box::new(ws::ToggleStructure), WORKSPACE),
+        "toggle-docs" => (Box::new(ws::ToggleDocs), WORKSPACE),
+        "toggle-terminal" => (Box::new(ws::ToggleTerminal), WORKSPACE),
+        "toggle-git" => (Box::new(ws::ToggleGit), WORKSPACE),
+        "new-terminal" => (Box::new(ws::NewTerminal), WORKSPACE),
+        "settings" => (Box::new(ws::OpenSettings), WORKSPACE),
+        "select-in-project" => (Box::new(ws::SelectInProject), WORKSPACE),
+        "format" => (Box::new(crate::lsp::FormatDocument), NOT_TERMINAL),
+        "optimize-imports" => (Box::new(editor::OptimizeImports), IN_EDITOR),
+        "auto-indent" => (Box::new(editor::AutoIndentLines), IN_EDITOR),
+        "comment-line" => (Box::new(editor::ToggleLineComment), IN_EDITOR),
+        "comment-block" => (Box::new(editor::ToggleBlockComment), IN_EDITOR),
+        "duplicate-line" => (Box::new(editor::DuplicateLine), IN_EDITOR),
+        "delete-line" => (Box::new(editor::DeleteLine), IN_EDITOR),
+        "move-line-up" => (Box::new(editor::MoveLineUp), IN_EDITOR),
+        "move-line-down" => (Box::new(editor::MoveLineDown), IN_EDITOR),
+        "go-to-line" => (Box::new(editor::GoToLine), IN_EDITOR),
+        "go-to-definition" => (Box::new(GoToDefinition), IN_EDITOR),
+        "completion" => (Box::new(ShowCompletions), IN_EDITOR),
+        "quick-docs" => (Box::new(ShowHover), IN_EDITOR),
+        "parameter-info" => (Box::new(editor::ParameterInfo), IN_EDITOR),
+        "find" => (Box::new(Search), IN_EDITOR),
+        "replace" => (Box::new(Replace), IN_EDITOR),
+        "save" => (Box::new(editor::Save), NOT_TERMINAL),
+        "save-all" => (Box::new(editor::SaveAll), NOT_TERMINAL),
+        "close-tab" => (Box::new(editor::CloseTab), WORKSPACE),
+        "next-tab" => (Box::new(editor::NextTab), NOT_TERMINAL),
+        "previous-tab" => (Box::new(editor::PreviousTab), NOT_TERMINAL),
+        "debug" => (Box::new(crate::debugger::Debug), WORKSPACE),
+        "debug-resume" => (Box::new(crate::debugger::Resume), NOT_TERMINAL),
+        "step-over" => (Box::new(crate::debugger::StepOver), NOT_TERMINAL),
+        "step-into" => (Box::new(crate::debugger::StepInto), NOT_TERMINAL),
+        "step-out" => (Box::new(crate::debugger::StepOut), NOT_TERMINAL),
+        "debug-stop" => (Box::new(crate::debugger::StopDebug), WORKSPACE),
+        "toggle-breakpoint" => (Box::new(crate::debugger::ToggleBreakpoint), WORKSPACE),
+        "toggle-debug" => (Box::new(crate::debugger::ToggleDebugWindow), WORKSPACE),
+        "shortcuts" => (Box::new(ws::ShowShortcuts), WORKSPACE),
+        "new-terminal-or-agent" => (Box::new(ws::NewTerminalOrAgent), WORKSPACE),
+        "toggle-search" => (Box::new(ws::ToggleSearch), WORKSPACE),
+        "toggle-notifications" => (Box::new(ws::ToggleNotifications), WORKSPACE),
+        "toggle-agent-sessions" => (Box::new(ws::ToggleAgentSessions), WORKSPACE),
+        "toggle-databases" => (Box::new(ws::ToggleDatabases), WORKSPACE),
+        "run-sql" => (Box::new(ws::RunSql), "SqlFile > Input"),
+        "toggle-containers" => (Box::new(ws::ToggleContainers), WORKSPACE),
+        "zoom-in" => (Box::new(ws::ZoomIn), WORKSPACE),
+        "preview-in-browser" => (Box::new(ws::PreviewInBrowser), WORKSPACE),
+        "open-in-browser" => (Box::new(ws::OpenInBrowser), WORKSPACE),
+        "zoom-out" => (Box::new(ws::ZoomOut), WORKSPACE),
+        "reset-zoom" => (Box::new(ws::ResetZoom), WORKSPACE),
+        "find-usages" => (Box::new(editor::FindUsages), IN_EDITOR),
+        "rename-symbol" => (Box::new(editor::RenameSymbol), IN_EDITOR),
+        "code-actions" => (Box::new(ToggleCodeActions), IN_EDITOR),
+        "go-to-implementation" => (Box::new(editor::GoToImplementation), IN_EDITOR),
+        "go-to-type-declaration" => (Box::new(editor::GoToTypeDeclaration), IN_EDITOR),
+        _ => return None,
+    };
+    Some((action, context))
+}
+
+/// Binds `keys` to command `id`. Errors name what is wrong.
+fn bind(id: &str, keys: &str, cx: &mut App) -> Result<(), String> {
+    let (action, context) = command(id).ok_or_else(|| format!("unknown command “{id}”"))?;
+    let predicate = KeyBindingContextPredicate::parse(context).ok().map(Rc::new);
+    let binding = KeyBinding::load(keys, action, predicate, false, None, cx)
+        .map_err(|err| format!("{id} = “{keys}”: {err}"))?;
+    cx.bind_keys([binding]);
+    Ok(())
+}
+
+/// Adds the preset's and the file's shortcuts. Returns the problems found.
+pub fn apply(cx: &mut App) -> Vec<String> {
+    let file = match load() {
+        Ok(file) => file,
+        Err(err) => return vec![err],
+    };
+    let mut problems = Vec::new();
+    if file.preset.eq_ignore_ascii_case("vscode") {
+        for (id, keys) in crate::import::vscode_default_keymap() {
+            if let Err(err) = bind(&id, &keys, cx) {
+                problems.push(err);
+            }
+        }
+    } else {
+        // Here, not with the editor's keys: VS Code's Ctrl+P is Go to File.
+        problems.extend(bind("parameter-info", "ctrl-p", cx).err());
+    }
+    for (id, keys) in &file.bindings {
+        for keys in keys.list() {
+            if let Err(err) = bind(id, keys, cx) {
+                problems.push(err);
+            }
+        }
+    }
+    problems
+}
+
+/// Writes the preset, keeping the rest of the file.
+pub fn set_preset(preset: &str) -> Result<(), String> {
+    edit(|doc| {
+        doc["preset"] = toml_edit::value(preset);
+    })
+}
+
+/// Adds shortcuts to `[bindings]`; a command bound already gets the new
+/// keys after its own.
+pub fn add_bindings(bindings: &[(String, String)]) -> Result<(), String> {
+    edit(|doc| {
+        if !doc.contains_table("bindings") {
+            doc["bindings"] = toml_edit::table();
+        }
+        let table = doc["bindings"].as_table_mut().expect("bindings is a table");
+        for (id, keys) in bindings {
+            let mut list: Vec<String> = match table.get(id) {
+                Some(item) if item.is_str() => vec![item.as_str().unwrap_or_default().to_string()],
+                Some(item) => item
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            if !list.contains(keys) {
+                list.push(keys.clone());
+            }
+            table[id.as_str()] = if list.len() == 1 {
+                toml_edit::value(list[0].clone())
+            } else {
+                toml_edit::value(toml_edit::Array::from_iter(list))
+            };
+        }
+    })
+}
+
+fn edit(f: impl FnOnce(&mut toml_edit::DocumentMut)) -> Result<(), String> {
+    let path = keymap_path();
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| TEMPLATE.to_string());
+    let mut doc: toml_edit::DocumentMut =
+        text.parse().map_err(|err| format!("keymap.toml: {err}"))?;
+    f(&mut doc);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::fs::write(&path, doc.to_string()).map_err(|err| format!("{}: {err}", path.display()))
+}
+
+pub const TEMPLATE: &str = "# Your own shortcuts, added to the built-in ones.\n\
+# preset = \"vscode\" adds VS Code's shortcuts as well.\n\
+#\n\
+# [bindings]\n\
+# go-to-file = \"ctrl-p\"\n\
+# format = [\"ctrl-alt-l\", \"ctrl-shift-i\"]\n\
+#\n\
+# Command ids are listed in Settings → Keymap. Changes apply when you save\n\
+# this file; removing a shortcut takes a restart.\n\
+\n\
+preset = \"default\"\n\
+\n\
+[bindings]\n";
+
+#[cfg(test)]
+mod tests {
+    use super::{KeymapFile, command};
+
+    #[test]
+    fn reads_single_and_many_keys() {
+        let file: KeymapFile = toml::from_str(
+            "preset = \"vscode\"\n[bindings]\ngo-to-file = \"ctrl-p\"\nformat = [\"a\", \"b\"]\n",
+        )
+        .unwrap();
+        assert_eq!(file.preset, "vscode");
+        assert_eq!(file.bindings["format"].list(), ["a", "b"]);
+    }
+
+    #[test]
+    fn importer_commands_are_known() {
+        let missing: Vec<String> = crate::import::vscode_default_keymap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| command(id).is_none())
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn every_listed_command_exists() {
+        for id in super::COMMANDS {
+            assert!(command(id).is_some(), "{id}");
+        }
+    }
+}

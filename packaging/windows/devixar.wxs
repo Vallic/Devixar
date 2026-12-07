@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Devixar's Windows installer, for the WiX Toolset v4/v5 (the `wix` .NET tool; docs/releasing.md).
+  Built by .github/workflows/release.yml; by hand, from the repository root after a release build
+  (cmd.exe; the paths absolute):
+
+    wix build packaging\windows\devixar.wxs -arch x64 -d Version=0.1.0 ^
+      -d ExePath=%CD%\target\release\devixar.exe -d IconPath=%CD%\assets\icons\devixar.ico ^
+      -d LicensePath=%CD%\LICENSE -o Devixar-0.1.0-windows-x86_64.msi
+
+  Per user: it installs to %LOCALAPPDATA%\Programs\Devixar and writes only to the user's profile and
+  HKCU, so it needs no administrator rights, and the in-app updater can run
+  `msiexec /i Devixar-X.Y.Z-windows-x86_64.msi /passive` without elevation.
+
+  UpgradeCode identifies Devixar across versions: never change it. MajorUpgrade removes the installed
+  version when a newer (or the same, for rebuilt dev builds) is installed, and refuses a downgrade.
+  Version must be X.Y.Z with X and Y below 256 (Windows Installer only compares those three).
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Devixar"
+           Manufacturer="Devixar"
+           Version="$(var.Version)"
+           UpgradeCode="1FD45A35-FC18-4DC9-A41F-AEA27C6F8705"
+           Scope="perUser"
+           Language="1033">
+
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Devixar is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="DevixarIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="DevixarIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Vallic/Devixar" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/Vallic/Devixar/issues" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="LocalProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Devixar">
+          <!-- Files in the user's profile take an HKCU value as key path (ICE38), and each folder made
+               there is removed on uninstall (ICE64). The app tells an MSI install from the portable
+               zip by this folder (src/update.rs): keep the path. -->
+          <Component Id="DevixarExe" Guid="F0E61EA0-F63D-4AF9-BE3A-3607B48E02AD">
+            <File Id="DevixarExe" Name="devixar.exe" Source="$(var.ExePath)" />
+            <File Id="License" Name="LICENSE.txt" Source="$(var.LicensePath)" />
+            <RegistryValue Root="HKCU" Key="Software\Devixar" Name="InstallDir" Type="string"
+                           Value="[INSTALLFOLDER]" KeyPath="yes" />
+            <!-- `devixar <folder>` from a new terminal. -->
+            <Environment Id="UserPath" Name="PATH" Value="[INSTALLFOLDER]" Part="last" Action="set"
+                         System="no" Permanent="no" />
+            <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+            <RemoveFolder Id="RemoveLocalProgramsFolder" Directory="LocalProgramsFolder" On="uninstall" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut" Guid="D5DE373D-599C-46F9-8479-BE0193FFA07B">
+        <Shortcut Id="DevixarStartMenu" Name="Devixar" Description="Fast native code editor"
+                  Target="[#DevixarExe]" WorkingDirectory="INSTALLFOLDER" Icon="DevixarIcon.ico" />
+        <RegistryValue Root="HKCU" Key="Software\Devixar" Name="StartMenuShortcut" Type="integer"
+                       Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="Main">
+      <ComponentRef Id="DevixarExe" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

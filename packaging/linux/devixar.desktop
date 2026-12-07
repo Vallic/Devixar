@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Devixar
+GenericName=Code Editor
+Comment=Fast native code editor
+Exec=devixar %F
+Icon=devixar
+Terminal=false
+StartupNotify=true
+StartupWMClass=devixar
+Categories=Development;IDE;TextEditor;
+Keywords=editor;code;ide;programming;
+MimeType=text/plain;text/x-rust;text/x-go;text/x-python;text/x-csrc;text/x-chdr;text/x-c++src;text/x-c++hdr;text/x-shellscript;application/x-shellscript;application/x-php;text/javascript;application/javascript;application/x-typescript;application/json;text/css;text/html;application/sql;text/x-sql;text/markdown;application/toml;application/x-yaml;text/x-makefile;

@@ -1,0 +1,1617 @@
+//! The Settings dialog (Ctrl+Alt+S, or the gear in the title bar): every
+//! option in settings.toml, plus language servers, documentation, extensions,
+//! the keymap and the project's tasks, in one place.
+//!
+//! A change is written to settings.toml at once (its comments are kept) and
+//! applied without a restart.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::setting::{
+    NumberFieldOptions, SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage,
+    SettingSection, Settings as SettingsPanel, SettingsState,
+};
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, Theme, WindowExt as _, h_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::lsp::Health;
+use crate::settings::Settings;
+use crate::workspace::Workspace;
+
+/// The pages, in the order they are listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    About,
+    Appearance,
+    Editor,
+    CodeStyle,
+    VersionControl,
+    Debugger,
+    Agents,
+    LanguageServers,
+    Documentation,
+    Extensions,
+    Keymap,
+    Import,
+    Tasks,
+}
+
+pub fn open(page: Page, workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
+    let state = cx.new(|cx| SettingsState::new(window, cx));
+    let association = cx.new(|cx| InputState::new(window, cx).placeholder("*.install = php"));
+    let add_association = association.clone();
+    let subscription = window.subscribe(
+        &association,
+        cx,
+        move |_, event: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                add_file_association(&add_association, window, cx);
+            }
+        },
+    );
+    let agent = cx.new(|cx| InputState::new(window, cx).placeholder("Name = command"));
+    let add_agent_input = agent.clone();
+    let agent_subscription =
+        window.subscribe(&agent, cx, move |_, event: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                add_agent(&add_agent_input, window, cx);
+            }
+        });
+    let ollama =
+        cx.new(|cx| InputState::new(window, cx).placeholder("gpu-box or http://10.0.0.5:11434"));
+    let add_ollama_input = ollama.clone();
+    let ollama_subscription =
+        window.subscribe(&ollama, cx, move |_, event: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                add_ollama_host(&add_ollama_input, window, cx);
+            }
+        });
+    let docs_language = cx.new(|cx| InputState::new(window, cx).placeholder("php = php, symfony"));
+    let add_docs_input = docs_language.clone();
+    let docs_subscription = window.subscribe(
+        &docs_language,
+        cx,
+        move |_, event: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                add_language_docsets(&add_docs_input, window, cx);
+            }
+        },
+    );
+    let subscription = std::rc::Rc::new((
+        subscription,
+        agent_subscription,
+        ollama_subscription,
+        docs_subscription,
+    ));
+    let inputs = Inputs {
+        association,
+        agent,
+        ollama,
+        docs_language,
+    };
+    state.update(cx, |state, cx| {
+        state.set_selected_index(
+            SelectIndex {
+                page_ix: page as usize,
+                group_ix: None,
+            },
+            cx,
+        );
+    });
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let _keep = subscription.clone();
+        let height = (window.viewport_size().height - px(220.)).clamp(px(300.), px(680.));
+        let panel = SettingsPanel::new("devixar-settings")
+            .state(&state)
+            .sidebar_width(px(210.))
+            .section(
+                SettingSection::new(crate::APP_TITLE).pages(general_pages(&workspace, &inputs, cx)),
+            )
+            .when(workspace.upgrade().is_some(), |panel| {
+                panel.section(
+                    SettingSection::new(project_heading(&workspace, cx))
+                        .page(tasks_page(&workspace, cx)),
+                )
+            });
+        dialog
+            .title("Settings")
+            .w(px(1000.))
+            .child(div().h(height).child(panel))
+            .footer(footer(&workspace, cx))
+    });
+}
+
+fn project_heading(workspace: &WeakEntity<Workspace>, cx: &App) -> SharedString {
+    workspace
+        .upgrade()
+        .map(|ws| format!("Project: {}", ws.read(cx).project_name()).into())
+        .unwrap_or_else(|| "Project".into())
+}
+
+/// Writes one option and applies the new settings.
+/// A settings group whose title is bold, with a line above it to set it
+/// apart from the group before. (GPUI Kit draws group titles small and
+/// muted, so the title is the group's first item.) The title hides while
+/// searching, when only matching settings show.
+pub(crate) fn section(title: impl Into<SharedString>) -> SettingGroup {
+    let title: SharedString = title.into();
+    SettingGroup::new().item(SettingItem::render(move |options, _, cx| {
+        let theme = cx.theme();
+        div()
+            .w_full()
+            .when(options.group_ix() > 0, |this| {
+                this.border_t_1().border_color(theme.border).pt_4()
+            })
+            .text_lg()
+            .font_weight(FontWeight::BOLD)
+            .text_color(theme.foreground)
+            .child(title.clone())
+    }))
+}
+
+fn save(key: &str, value: impl Into<toml_edit::Value>, cx: &mut App) {
+    match Settings::set(key, value) {
+        Ok(()) => cx.set_global(Settings::load()),
+        Err(err) => log::warn!("{err}"),
+    }
+}
+
+/// Runs a Find Action id on the workspace, after closing the dialog.
+fn action_button(
+    id: &'static str,
+    label: &'static str,
+    action: &'static str,
+    workspace: &WeakEntity<Workspace>,
+) -> Button {
+    let workspace = workspace.clone();
+    Button::new(id)
+        .label(label)
+        .outline()
+        .small()
+        .on_click(move |_, window, cx| {
+            window.close_dialog(cx);
+            _ = workspace.update(cx, |ws, cx| ws.run_action(action, window, cx));
+        })
+}
+
+fn folder_button(id: &'static str, dir: std::path::PathBuf) -> Button {
+    Button::new(id)
+        .label("Open Folder")
+        .outline()
+        .small()
+        .on_click(move |_, _, _| {
+            let _ = std::fs::create_dir_all(&dir);
+            crate::platform::open(&dir);
+        })
+}
+
+/// The settings' text inputs, which live as long as the dialog.
+#[derive(Clone)]
+struct Inputs {
+    association: Entity<InputState>,
+    agent: Entity<InputState>,
+    ollama: Entity<InputState>,
+    docs_language: Entity<InputState>,
+}
+
+fn general_pages(workspace: &WeakEntity<Workspace>, inputs: &Inputs, cx: &App) -> Vec<SettingPage> {
+    // Same order as `Page`.
+    vec![
+        crate::about::page(cx),
+        appearance_page(workspace, cx),
+        editor_page(&inputs.association),
+        code_style_page(workspace, cx),
+        version_control_page(),
+        debugger_page(),
+        agents_page(&inputs.agent, &inputs.ollama),
+        servers_page(workspace, cx),
+        docs_page(workspace, &inputs.docs_language, cx),
+        extensions_page(cx),
+        keymap_page(workspace),
+        import_page(),
+    ]
+}
+
+/// Adds the input's Ollama server to `ollama_hosts`.
+fn add_ollama_host(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+    let host = crate::agents::normalize_host(&input.read(cx).value());
+    if host.is_empty() {
+        return;
+    }
+    let mut hosts = Settings::global(cx).ollama_hosts.clone();
+    if !hosts
+        .iter()
+        .any(|h| crate::agents::normalize_host(h) == host)
+    {
+        hosts.push(host.clone());
+    }
+    match Settings::set(
+        "ollama_hosts",
+        hosts
+            .iter()
+            .map(String::as_str)
+            .collect::<toml_edit::Array>(),
+    ) {
+        Ok(()) => {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+            cx.set_global(Settings::load());
+            // Tell at once whether the server answers.
+            let check = host.clone();
+            let task = cx.background_spawn(async move { crate::agents::remote_models(&check) });
+            window
+                .spawn(cx, async move |cx| {
+                    let message = match task.await {
+                        Ok(models) => format!(
+                            "Ollama at {host}: {} model{}.",
+                            models.len(),
+                            if models.len() == 1 { "" } else { "s" }
+                        ),
+                        Err(err) => format!("Ollama at {host} does not answer: {err}"),
+                    };
+                    _ = cx.update(|window, cx| window.push_notification(message, cx));
+                })
+                .detach();
+        }
+        Err(err) => window.push_notification(err, cx),
+    }
+}
+
+/// Adds "Name = command" from the input to `[agents]`.
+fn add_agent(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+    let text = input.read(cx).value().to_string();
+    let Some((name, command)) = crate::agents::parse_entry(&text) else {
+        window.push_notification(
+            "Write it as Name = command, e.g. Aider (local) = aider --model ollama_chat/qwen3",
+            cx,
+        );
+        return;
+    };
+    match Settings::set_in(&["agents", &name], command) {
+        Ok(()) => {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+            cx.set_global(Settings::load());
+        }
+        Err(err) => window.push_notification(err, cx),
+    }
+}
+
+fn agents_page(input: &Entity<InputState>, ollama: &Entity<InputState>) -> SettingPage {
+    let found = crate::agents::known_statuses().into_iter().map(|status| {
+        let installed = status.path.is_some();
+        let detail = match &status.path {
+            Some(path) => format!("{} · {}", status.executable, crate::projects::tilde(path)),
+            None => format!(
+                "`{}` not found on PATH or in your user folders.",
+                status.executable
+            ),
+        };
+        SettingItem::new(
+            status.name,
+            SettingField::render(move |_, _, _| {
+                if installed {
+                    Tag::success().outline().small().child("Found")
+                } else {
+                    Tag::secondary().outline().small().child("Not installed")
+                }
+            }),
+        )
+        .description(detail)
+    });
+    let input = input.clone();
+    let custom = SettingItem::new(
+        "Your agents",
+        SettingField::render(move |_, _, cx| {
+            let theme = cx.theme().clone();
+            let mut list = gpui_kit::component::v_flex().gap_1().w(px(520.));
+            for (name, command) in &Settings::global(cx).agents {
+                let remove = name.clone();
+                list = list.child(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(div().w(px(160.)).overflow_hidden().child(name.clone()))
+                        .child(div().flex_1().overflow_hidden().font_family(theme.mono_font_family.clone()).child(command.clone()))
+                        .child(
+                            Button::new(SharedString::from(format!("agent-remove-{name}")))
+                                .icon(IconName::Close)
+                                .ghost()
+                                .xsmall()
+                                .tooltip("Remove")
+                                .on_click(move |_, _, cx| {
+                                    if let Err(err) = Settings::unset_in(&["agents", &remove]) {
+                                        log::warn!("{err}");
+                                    }
+                                    cx.set_global(Settings::load());
+                                }),
+                        ),
+                );
+            }
+            let add = input.clone();
+            list.child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&input).small()))
+                    .child(Button::new("agent-add").label("Add").outline().small().on_click(move |_, window, cx| add_agent(&add, window, cx))),
+            )
+        }),
+    )
+    .layout(Axis::Vertical)
+    .description(
+        "Any command that runs in a terminal: an agent with a local model, a wrapper script, an agent with extra flags. \
+         For example: Aider (local) = aider --model ollama_chat/qwen3 · Codex on Ollama = codex --oss -m gpt-oss:20b · \
+         Claude (Opus) = claude --model opus",
+    );
+    SettingPage::new("Coding Agents")
+        .icon(IconName::Bot)
+        .description(
+            "Agents start in a new terminal tab in the project folder, from the ⌄ next to the terminal’s + or Find Action → Start Coding Agent. \
+             They edit files there; open files reload as they change.",
+        )
+        .group(SettingGroup::new().item(custom))
+        .group(
+            section("Ollama")
+                .item(
+                    SettingItem::new(
+                        "List local models",
+                        SettingField::switch(|cx| Settings::global(cx).ollama_models_in_menu, |value, cx| save("ollama_models_in_menu", value, cx)),
+                    )
+                    .description(if crate::languages::which("ollama").is_some() {
+                        "Each model from `ollama list` starts a chat with `ollama run <model>`. Embedding models are left out."
+                    } else {
+                        "Ollama is not installed. With it, each local model gets an entry that runs `ollama run <model>`."
+                    }),
+                )
+                .item(ollama_hosts_item(ollama)),
+        )
+        .group(section("Found on this computer").items(found))
+}
+
+/// Ollama on other computers: a list with Remove, and an input to add one.
+fn ollama_hosts_item(input: &Entity<InputState>) -> SettingItem {
+    let input = input.clone();
+    SettingItem::new(
+        "Ollama servers",
+        SettingField::render(move |_, _, cx| {
+            let theme = cx.theme().clone();
+            let mut list = gpui_kit::component::v_flex().gap_1().w(px(520.));
+            for host in Settings::global(cx).ollama_hosts.clone() {
+                let remove = host.clone();
+                list = list.child(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(div().flex_1().overflow_hidden().font_family(theme.mono_font_family.clone()).child(host.clone()))
+                        .child(
+                            Button::new(SharedString::from(format!("ollama-remove-{host}")))
+                                .icon(IconName::Close)
+                                .ghost()
+                                .xsmall()
+                                .tooltip("Remove")
+                                .on_click(move |_, window, cx| {
+                                    let hosts: toml_edit::Array = Settings::global(cx)
+                                        .ollama_hosts
+                                        .iter()
+                                        .filter(|h| **h != remove)
+                                        .map(String::as_str)
+                                        .collect();
+                                    match Settings::set("ollama_hosts", hosts) {
+                                        Ok(()) => cx.set_global(Settings::load()),
+                                        Err(err) => window.push_notification(err, cx),
+                                    }
+                                }),
+                        ),
+                );
+            }
+            let add = input.clone();
+            list.child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&input).small()))
+                    .child(Button::new("ollama-add").label("Add").outline().small().on_click(move |_, window, cx| add_ollama_host(&add, window, cx))),
+            )
+        }),
+    )
+    .layout(Axis::Vertical)
+    .description(
+        "Ollama running on another computer (start it there with OLLAMA_HOST=0.0.0.0). Its models are listed as “model @ host” \
+         and run with this computer’s `ollama run`, pointed at the server. Port 11434 when none is given.",
+    )
+}
+
+fn appearance_page(workspace: &WeakEntity<Workspace>, cx: &App) -> SettingPage {
+    let ui_themes: Vec<(SharedString, SharedString)> =
+        crate::themes::ui_choices(&crate::themes::ui_themes())
+            .into_iter()
+            .map(|n| (n.clone().into(), n.into()))
+            .collect();
+    let workspace = workspace.clone();
+    let syntax: Vec<(SharedString, SharedString)> =
+        crate::themes::choices(&crate::themes::syntax_themes())
+            .into_iter()
+            .map(|(name, _)| (name.clone().into(), name.into()))
+            .collect();
+    let theme = Theme::global(cx);
+    let ui_font = theme.font_family.clone();
+    let mono_font = theme.mono_font_family.clone();
+    SettingPage::new("Appearance")
+        .icon(IconName::Palette)
+        .group(
+            section("Theme").items([
+                SettingItem::new(
+                    "Theme",
+                    SettingField::dropdown(
+                        vec![
+                            ("system".into(), "Follow system".into()),
+                            ("light".into(), "Light".into()),
+                            ("dark".into(), "Dark".into()),
+                        ],
+                        |cx| Settings::global(cx).theme.clone().into(),
+                        |value, cx| save("theme", value.to_string(), cx),
+                    )
+                    .default_value("system"),
+                )
+                .description("Light, dark, or the same as the desktop."),
+                SettingItem::new(
+                    "Interface theme",
+                    SettingField::scrollable_dropdown(
+                        ui_themes,
+                        |cx| Settings::global(cx).ui_theme.clone().into(),
+                        |value, cx| save("ui_theme", value.to_string(), cx),
+                    )
+                    .default_value(crate::themes::DEFAULT_UI),
+                )
+                .description("Panels, tabs, tree, terminal and git colors. Yours come from theme JSON files in the themes folder; a theme with only a dark or only a light variant is used in both modes."),
+                SettingItem::new(
+                    "Syntax colors",
+                    SettingField::scrollable_dropdown(
+                        syntax,
+                        |cx| Settings::global(cx).syntax_theme.clone().into(),
+                        |value, cx| save("syntax_theme", value.to_string(), cx),
+                    )
+                    .default_value(crate::themes::DEFAULT_SYNTAX),
+                )
+                .description("A family such as Gruvbox follows the light or dark mode; a full name such as Gruvbox Dark stays fixed."),
+                SettingItem::new(
+                    "Your own themes",
+                    SettingField::render(move |_, _, _| {
+                        h_flex()
+                            .gap_2()
+                            .child(action_button("new-theme", "Create Theme…", "new-theme", &workspace))
+                            .child(folder_button("themes-folder", crate::themes::themes_dir()))
+                    }),
+                )
+                .description(format!(
+                    "{}: syntax schemes as .toml in the format of the built-in ones, and themes as GPUI Kit theme JSON. Create Theme writes one with every color Devixar uses, to change as you like; it applies when you save it.",
+                    crate::themes::themes_dir().display()
+                )),
+            ]),
+        )
+        .group(
+            section("Fonts").items([
+                SettingItem::new(
+                    "Interface font",
+                    SettingField::input(
+                        |cx| Settings::global(cx).ui_font.clone().into(),
+                        |value, cx| save("ui_font", value.to_string(), cx),
+                    )
+                    .default_value(""),
+                )
+                .description(format!(
+                    "Empty: Inter when it is installed, else the system font. On Linux it has to have a bold of its own (not a variable font's), or bold text looks regular: else Cantarell, Open Sans or another such font. In use: {ui_font}."
+                )),
+                SettingItem::new(
+                    "Editor font",
+                    SettingField::input(
+                        |cx| Settings::global(cx).mono_font.clone().into(),
+                        |value, cx| save("mono_font", value.to_string(), cx),
+                    )
+                    .default_value(""),
+                )
+                .description(format!(
+                    "Editor and terminal. Empty: JetBrains Mono when it is installed, else the system's monospace font. In use: {mono_font}."
+                )),
+                SettingItem::new(
+                    "Editor font size",
+                    SettingField::number_input(
+                        NumberFieldOptions { min: 8., max: 36., step: 1. },
+                        |cx| Settings::global(cx).editor_font_size as f64,
+                        |value, cx| save("editor_font_size", value.round(), cx),
+                    )
+                    .default_value(14.),
+                ),
+                SettingItem::new(
+                    "Terminal font size",
+                    SettingField::number_input(
+                        NumberFieldOptions { min: 0., max: 36., step: 1. },
+                        |cx| Settings::global(cx).terminal_font_size as f64,
+                        |value, cx| save("terminal_font_size", value.round(), cx),
+                    )
+                    .default_value(0.),
+                )
+                .description("0: the editor's size."),
+            ]),
+        )
+        .group(
+            section("Size").items([
+                SettingItem::new(
+                    "Scrollbars",
+                    SettingField::dropdown(
+                        vec![
+                            ("always".into(), "Always shown".into()),
+                            ("hover".into(), "On hover".into()),
+                            ("scrolling".into(), "While scrolling".into()),
+                            ("system".into(), "As the system does".into()),
+                        ],
+                        |cx| Settings::global(cx).scrollbars.clone().into(),
+                        |value, cx| save("scrollbars", value.to_string(), cx),
+                    )
+                    .default_value("always"),
+                )
+                .description("When the scrollbars of the editor, the project tree and other lists show."),
+                SettingItem::new(
+                    "Zoom (%)",
+                    SettingField::number_input(
+                        NumberFieldOptions { min: 50., max: 300., step: 10. },
+                        |cx| Settings::global(cx).zoom as f64,
+                        |value, cx| save("zoom", value.round() as i64, cx),
+                    )
+                    .default_value(100.),
+                )
+                .description("The whole window: interface, editor and terminal. Ctrl+= and Ctrl+- zoom in and out, Ctrl+0 goes back to 100%."),
+                SettingItem::new(
+                    "Interface size",
+                    SettingField::number_input(
+                        NumberFieldOptions { min: 12., max: 24., step: 1. },
+                        |cx| Settings::global(cx).ui_font_size as f64,
+                        |value, cx| save("ui_font_size", value.round(), cx),
+                    )
+                    .default_value(crate::themes::DEFAULT_UI_SIZE as f64),
+                )
+                .description("The base size of the interface's text and spacing, before zoom; 16 is the default. The editor and terminal keep their own font sizes."),
+            ]),
+        )
+        .group(
+            section("Start Screen").items([
+                SettingItem::new(
+                    "Group projects by",
+                    SettingField::dropdown(
+                        vec![("language".into(), "Language".into()), ("location".into(), "Location (folder)".into())],
+                        |cx| Settings::global(cx).project_grouping.clone().into(),
+                        |value, cx| save("project_grouping", value.to_string(), cx),
+                    )
+                    .default_value("language"),
+                ),
+                SettingItem::new(
+                    "Reopen the last project at startup",
+                    SettingField::switch(
+                        |cx| Settings::global(cx).reopen_last_project,
+                        |value, cx| save("reopen_last_project", value, cx),
+                    )
+                    .default_value(false),
+                )
+                .description("Off: start with the list of projects. Starting with a folder or file argument always opens it."),
+            ]),
+        )
+}
+
+/// Adds "pattern = language" from the input to `file_associations`.
+fn add_file_association(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+    let text = input.read(cx).value().to_string();
+    let Some((pattern, language)) = text
+        .split_once('=')
+        .map(|(p, l)| (p.trim().trim_matches('"'), l.trim().trim_matches('"')))
+    else {
+        window.push_notification("Write it as pattern = language, e.g. *.install = php", cx);
+        return;
+    };
+    let languages = crate::languages::Languages::global(cx);
+    // Accept the language's name too ("PHP", "Terraform / HCL").
+    let id = languages
+        .all()
+        .iter()
+        .find(|l| {
+            l.id.eq_ignore_ascii_case(language) || l.display_name().eq_ignore_ascii_case(language)
+        })
+        .map(|l| l.id.clone());
+    let Some(id) = id.filter(|_| !pattern.is_empty()) else {
+        window.push_notification(format!("No language “{language}”."), cx);
+        return;
+    };
+    match Settings::set_in(&["file_associations", pattern], id) {
+        Ok(()) => {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+            cx.set_global(Settings::load());
+        }
+        Err(err) => window.push_notification(err, cx),
+    }
+}
+
+fn file_types_group(association: &Entity<InputState>) -> SettingGroup {
+    let input = association.clone();
+    section("File Types").items([SettingItem::new(
+        "File associations",
+        SettingField::render(move |_, _, cx| {
+            let theme = cx.theme().clone();
+            let languages = crate::languages::Languages::global(cx);
+            let mut list = gpui_kit::component::v_flex().gap_1().w(px(420.));
+            for (pattern, id) in &Settings::global(cx).file_associations {
+                let name = languages.get(id).map(|l| l.display_name().to_string()).unwrap_or_else(|| format!("{id} (unknown)"));
+                let remove = pattern.clone();
+                list = list.child(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(div().w(px(180.)).font_family(theme.mono_font_family.clone()).child(pattern.clone()))
+                        .child(div().flex_1().child(format!("→ {name}")))
+                        .child(
+                            Button::new(SharedString::from(format!("assoc-remove-{pattern}")))
+                                .icon(IconName::Close)
+                                .ghost()
+                                .xsmall()
+                                .tooltip("Remove")
+                                .on_click(move |_, _, cx| {
+                                    if let Err(err) = Settings::unset_in(&["file_associations", &remove]) {
+                                        log::warn!("{err}");
+                                    }
+                                    cx.set_global(Settings::load());
+                                }),
+                        ),
+                );
+            }
+            let add = input.clone();
+            list.child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&input).small()))
+                    .child(Button::new("assoc-add").label("Add").outline().small().on_click(move |_, window, cx| {
+                        add_file_association(&add, window, cx)
+                    })),
+            )
+        }),
+    )
+    .layout(Axis::Vertical)
+    .description(
+        "Which language a file is, by name, like VS Code’s files.associations: *.install = php, Jenkinsfile = kotlin, \
+         templates/*.html = php. They win over the built-in file types and apply to open files at once. \
+         Drupal’s .module, .install, .inc, .theme and .profile are PHP already.",
+    )])
+}
+
+fn editor_page(association: &Entity<InputState>) -> SettingPage {
+    SettingPage::new("Editor").icon(IconName::SquarePen).group(
+        SettingGroup::new().items([
+            SettingItem::new(
+                "Tab size",
+                SettingField::number_input(
+                    NumberFieldOptions { min: 1., max: 16., step: 1. },
+                    |cx| Settings::global(cx).tab_size as f64,
+                    |value, cx| save("tab_size", value.round() as i64, cx),
+                )
+                .default_value(4.),
+            )
+            .description("Spaces per indent level. Files indented with tabs keep tabs. Applies to files opened afterwards."),
+            SettingItem::new(
+                "Show whitespace",
+                SettingField::switch(
+                    |cx| Settings::global(cx).show_whitespace,
+                    |value, cx| save("show_whitespace", value, cx),
+                )
+                .default_value(false),
+            ),
+            SettingItem::new(
+                "Save when switching to another app or the terminal",
+                SettingField::switch(|cx| Settings::global(cx).autosave, |value, cx| save("autosave", value, cx))
+                    .default_value(true),
+            )
+            .description("Also before tasks and git operations. Files are always saved when the window closes."),
+            SettingItem::new(
+                "Save after typing stops (seconds)",
+                SettingField::number_input(
+                    NumberFieldOptions { min: 0., max: 600., step: 1. },
+                    |cx| Settings::global(cx).autosave_delay as f64,
+                    |value, cx| save("autosave_delay", value.round().max(0.) as i64, cx),
+                )
+                .default_value(3.),
+            )
+            .description("0 turns it off. A file that changed on disk while you edited it is never saved automatically: its banner asks."),
+        ]),
+    )
+    .group(file_types_group(association))
+}
+
+/// Coding standards per language. The project's own file overrides them.
+fn code_style_page(workspace: &WeakEntity<Workspace>, cx: &App) -> SettingPage {
+    let languages: Vec<(String, String)> = [
+        "php",
+        "javascript",
+        "typescript",
+        "python",
+        "go",
+        "rust",
+        "c",
+        "cpp",
+        "java",
+        "kotlin",
+        "swift",
+        "bash",
+        "sql",
+        "css",
+        "html",
+        "yaml",
+        "markdown",
+    ]
+    .iter()
+    .filter_map(|id| {
+        crate::languages::Languages::global(cx)
+            .get(id)
+            .map(|l| (id.to_string(), l.display_name().to_string()))
+    })
+    .collect();
+    let defaults = section("All languages").items([
+        SettingItem::new(
+            "Trim trailing whitespace on save",
+            SettingField::switch(
+                |cx| style_of(cx, "default").trim_trailing_whitespace.unwrap_or(false),
+                |value, cx| save("code_style.default.trim_trailing_whitespace", value, cx),
+            )
+            .default_value(false),
+        )
+        .description("The line with the cursor keeps its spaces."),
+        SettingItem::new(
+            "Add a final newline on save",
+            SettingField::switch(
+                |cx| style_of(cx, "default").insert_final_newline.unwrap_or(false),
+                |value, cx| save("code_style.default.insert_final_newline", value, cx),
+            )
+            .default_value(false),
+        ),
+        SettingItem::new(
+            "Project code style",
+            SettingField::render({
+                let workspace = workspace.clone();
+                move |_, _, _| {
+                    let workspace = workspace.clone();
+                    h_flex().gap_2().child(
+                        Button::new("project-code-style")
+                            .label("Edit Project Code Style")
+                            .outline()
+                            .small()
+                            .disabled(workspace.upgrade().is_none())
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                _ = workspace.update(cx, |ws, cx| ws.edit_project_code_style(window, cx));
+                            }),
+                    )
+                }
+            }),
+        )
+        .description(".devixar/code_style.toml in the project, shared through the repository. It overrides these settings and .editorconfig."),
+    ]);
+    let mut items = Vec::new();
+    for (id, name) in languages {
+        let mut presets: Vec<(SharedString, SharedString)> =
+            vec![("".into(), "Language server".into())];
+        presets.extend(
+            crate::code_style::PRESETS
+                .iter()
+                .filter(|p| p.languages.contains(&id.as_str()))
+                .map(|p| (p.id.into(), p.name.into())),
+        );
+        let (get_id, set_id) = (id.clone(), id.clone());
+        items.push(
+            SettingItem::new(
+                name.clone(),
+                SettingField::dropdown(
+                    presets,
+                    move |cx| style_of(cx, &get_id).preset.unwrap_or_default().into(),
+                    move |value, cx| {
+                        let key = format!("code_style.{set_id}.preset");
+                        if value.is_empty() {
+                            if let Err(err) = Settings::unset(&key) {
+                                log::warn!("{err}");
+                            }
+                            cx.set_global(Settings::load());
+                        } else {
+                            save(&key, value.to_string(), cx);
+                        }
+                    },
+                )
+                .default_value(""),
+            )
+            .description(preset_description(&id, cx)),
+        );
+        let (get_id, set_id) = (id.clone(), id.clone());
+        items.push(
+            SettingItem::new(
+                format!("{name} indent"),
+                SettingField::number_input(
+                    NumberFieldOptions {
+                        min: 0.,
+                        max: 16.,
+                        step: 1.,
+                    },
+                    move |cx| style_of(cx, &get_id).indent_size.unwrap_or(0) as f64,
+                    move |value, cx| {
+                        let key = format!("code_style.{set_id}.indent_size");
+                        if value < 1. {
+                            if let Err(err) = Settings::unset(&key) {
+                                log::warn!("{err}");
+                            }
+                            cx.set_global(Settings::load());
+                        } else {
+                            save(&key, value.round() as i64, cx);
+                        }
+                    },
+                )
+                .default_value(0.),
+            )
+            .description("Spaces per level; 0 uses the preset or the Editor tab size."),
+        );
+    }
+    SettingPage::new("Code Style")
+        .icon(IconName::Wrench)
+        .description("Indentation and the formatter Reformat (Ctrl+Alt+L) runs. A preset’s formatter is used from the project’s vendor/bin or node_modules/.bin when it has one, or inside DDEV.")
+        .group(defaults)
+        .group(section("Languages").items(items))
+}
+
+/// The global style set for `key` ("default" or a language id), with its
+/// preset expanded.
+fn style_of(cx: &App, key: &str) -> crate::code_style::Style {
+    Settings::global(cx)
+        .code_style
+        .get(key)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn preset_description(id: &str, cx: &App) -> String {
+    let style = style_of(cx, id);
+    let mut resolved = crate::code_style::Style::default();
+    resolved.merge(&style);
+    match resolved.formatter {
+        Some(formatter) => format!("Runs: {formatter}"),
+        None => "Reformat asks the language server.".into(),
+    }
+}
+
+fn version_control_page() -> SettingPage {
+    SettingPage::new("Version Control").icon(IconName::GitGraph).group(
+        section("Local History").items([SettingItem::new(
+            "Keep versions for (days)",
+            SettingField::number_input(
+                NumberFieldOptions { min: 0., max: 365., step: 1. },
+                |cx| Settings::global(cx).local_history_days as f64,
+                |value, cx| save("local_history_days", value.round() as i64, cx),
+            )
+            .default_value(3.),
+        )
+        .description(
+            "A copy of each file is kept when you save it or a tool changes it, separate from git. \
+             Right-click a file or folder → Local History… to compare or restore. 0 turns it off.",
+        )]),
+    )
+}
+
+fn debugger_page() -> SettingPage {
+    let dlv = crate::debugger::find_dlv(&Settings::load())
+        .map(|p| format!("In use: {}.", crate::projects::tilde(&p)))
+        .unwrap_or_else(|| "Not found: go install github.com/go-delve/delve/cmd/dlv@latest".into());
+    SettingPage::new("Debugger").icon(IconName::Bug).group(
+        SettingGroup::new().items([
+            SettingItem::new(
+                "Xdebug port",
+                SettingField::number_input(
+                    NumberFieldOptions { min: 1., max: 65535., step: 1. },
+                    |cx| Settings::global(cx).xdebug_port as f64,
+                    |value, cx| save("xdebug_port", value.round() as i64, cx),
+                )
+                .default_value(9003.),
+            )
+            .description(
+                "Where PHP's Xdebug connects (xdebug.client_port). DDEV uses 9003. For DDEV and Docker Compose \
+                 projects Devixar also listens on the Docker bridges, so PHP in a container reaches it at \
+                 host.docker.internal. Path mappings go in .devixar/debug.toml (DDEV's are automatic).",
+            ),
+            SettingItem::new(
+                "Delve (dlv)",
+                SettingField::input(
+                    |cx| Settings::global(cx).dlv_path.clone().into(),
+                    |value, cx| save("dlv_path", value.to_string(), cx),
+                )
+                .default_value(""),
+            )
+            .description(format!("For Go. Empty: dlv on PATH or in ~/go/bin. {dlv}")),
+        ]),
+    )
+}
+
+/// Import from JetBrains IDEs and VS Code: one row per installation found.
+fn import_page() -> SettingPage {
+    let mut sources: Vec<(String, bool, std::path::PathBuf)> = Vec::new();
+    // One per product: the newest version is listed first.
+    let mut seen = Vec::new();
+    for found in crate::import::jetbrains_installations() {
+        let product: String = found
+            .name
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        if !seen.contains(&product) {
+            seen.push(product);
+            sources.push((found.name, true, found.dir));
+        }
+    }
+    for found in crate::import::vscode_installations() {
+        sources.push((found.name, false, found.dir));
+    }
+    let items: Vec<SettingItem> = if sources.is_empty() {
+        vec![
+            SettingItem::new("Nothing to import", SettingField::render(|_, _, _| div()))
+                .description(
+                    "No JetBrains IDE (~/.config/JetBrains) or VS Code settings were found.",
+                ),
+        ]
+    } else {
+        sources
+            .into_iter()
+            .enumerate()
+            .map(|(ix, (name, jetbrains, dir))| {
+                let label = name.clone();
+                let what = if jetbrains {
+                    "Settings, code style and keymap"
+                } else {
+                    "settings.json and keybindings.json"
+                };
+                let description = format!("{what}, from {}", crate::projects::tilde(&dir));
+                SettingItem::new(
+                    name.clone(),
+                    SettingField::render(move |_, _, _| {
+                        let (name, dir) = (label.clone(), dir.clone());
+                        Button::new(("import", ix))
+                            .label("Import…")
+                            .outline()
+                            .small()
+                            .on_click(move |_, window, cx| {
+                                let imported = if jetbrains {
+                                    crate::import::from_jetbrains(&dir)
+                                } else {
+                                    crate::import::from_vscode(&dir)
+                                };
+                                preview_import(name.clone(), imported, window, cx);
+                            })
+                    }),
+                )
+                .description(description)
+            })
+            .collect()
+    };
+    SettingPage::new("Import")
+        .icon(IconName::ArrowDown)
+        .description("Theme, fonts, editor options, code style, file associations and your own shortcuts. You see what will change before anything is written.")
+        .group(section("From other editors").items(items))
+}
+
+/// Shows what an import would change, with a button to do it.
+fn preview_import(
+    name: String,
+    imported: crate::import::Imported,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use crate::import::Value;
+    let mut lines: Vec<String> = Vec::new();
+    for (key, value) in &imported.settings {
+        let value = match value {
+            Value::Str(s) => format!("“{s}”"),
+            Value::Int(n) => n.to_string(),
+            Value::Float(f) => f.to_string(),
+            Value::Bool(b) => b.to_string(),
+        };
+        lines.push(format!("Setting  {key} = {value}"));
+    }
+    for (language, style) in &imported.code_style {
+        let mut parts = Vec::new();
+        if let Some(n) = style.indent_size {
+            parts.push(format!("indent {n}"));
+        }
+        if let Some(t) = style.hard_tabs {
+            parts.push(if t { "tabs".into() } else { "spaces".into() });
+        }
+        if let Some(n) = style.max_line_length {
+            parts.push(format!("line length {n}"));
+        }
+        if style.trim_trailing_whitespace == Some(true) {
+            parts.push("trim trailing spaces".into());
+        }
+        if style.insert_final_newline == Some(true) {
+            parts.push("final newline".into());
+        }
+        lines.push(format!("Code style  {language}: {}", parts.join(", ")));
+    }
+    for (pattern, language) in &imported.file_associations {
+        lines.push(format!("File type  {pattern} → {language}"));
+    }
+    for (command, keys) in &imported.keymap {
+        lines.push(format!("Shortcut  {command} = {keys}"));
+    }
+    let notes = imported.skipped.clone();
+    let nothing = lines.is_empty();
+    let imported = std::rc::Rc::new(imported);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let theme = cx.theme().clone();
+        let height = (window.viewport_size().height - px(300.)).max(px(200.));
+        let mut body = gpui_kit::component::v_flex().gap_1().text_sm();
+        if nothing {
+            body = body.child(
+                div()
+                    .text_color(theme.muted_foreground)
+                    .child("Nothing to import: the settings there are the defaults."),
+            );
+        }
+        for line in &lines {
+            body = body.child(
+                div()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_xs()
+                    .child(line.clone()),
+            );
+        }
+        if !notes.is_empty() {
+            body = body.child(
+                div()
+                    .pt_3()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Not imported"),
+            );
+            for note in &notes {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(note.clone()),
+                );
+            }
+        }
+        let imported = imported.clone();
+        dialog
+            .title(format!("Import from {name}"))
+            .w(px(720.))
+            .child(
+                div()
+                    .id("import-preview")
+                    .max_h(height)
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .footer(
+                h_flex().justify_end().gap_2().child(
+                    Button::new("import-now")
+                        .label("Import")
+                        .primary()
+                        .small()
+                        .disabled(nothing)
+                        .on_click(move |_, window, cx| {
+                            let result = apply_import(&imported, cx);
+                            window.close_dialog(cx);
+                            window.push_notification(result, cx);
+                        }),
+                ),
+            )
+    });
+}
+
+/// Writes an import into settings.toml and keymap.toml; returns a summary.
+fn apply_import(imported: &crate::import::Imported, cx: &mut App) -> String {
+    use crate::import::Value;
+    let mut errors = Vec::new();
+    let mut check = |result: Result<(), String>| {
+        if let Err(err) = result {
+            errors.push(err);
+        }
+    };
+    for (key, value) in &imported.settings {
+        check(match value {
+            Value::Str(s) => Settings::set(key, s.clone()),
+            Value::Int(n) => Settings::set(key, *n),
+            Value::Float(f) => Settings::set(key, *f),
+            Value::Bool(b) => Settings::set(key, *b),
+        });
+    }
+    for (language, style) in &imported.code_style {
+        let base = ["code_style", language.as_str()];
+        let set = |field: &str, value: toml_edit::Value| {
+            Settings::set_in(&[base[0], base[1], field], value)
+        };
+        if let Some(n) = style.indent_size {
+            check(set("indent_size", (n as i64).into()));
+        }
+        if let Some(t) = style.hard_tabs {
+            check(set("hard_tabs", t.into()));
+        }
+        if let Some(n) = style.max_line_length {
+            check(set("max_line_length", (n as i64).into()));
+        }
+        if let Some(t) = style.trim_trailing_whitespace {
+            check(set("trim_trailing_whitespace", t.into()));
+        }
+        if let Some(t) = style.insert_final_newline {
+            check(set("insert_final_newline", t.into()));
+        }
+    }
+    for (pattern, language) in &imported.file_associations {
+        check(Settings::set_in(
+            &["file_associations", pattern],
+            language.clone(),
+        ));
+    }
+    if !imported.keymap.is_empty() {
+        check(crate::keymap::add_bindings(&imported.keymap));
+        for problem in crate::keymap::apply(cx) {
+            log::warn!("{problem}");
+        }
+    }
+    cx.set_global(Settings::load());
+    if errors.is_empty() {
+        format!(
+            "Imported from {}: {} settings, {} code styles, {} file types, {} shortcuts.",
+            imported.source,
+            imported.settings.len(),
+            imported.code_style.len(),
+            imported.file_associations.len(),
+            imported.keymap.len()
+        )
+    } else {
+        format!("Import finished with problems: {}", errors.join("; "))
+    }
+}
+
+fn health_tag(health: Health) -> Tag {
+    let (tag, label) = match health {
+        Health::Running => (Tag::success(), "Running"),
+        Health::Starting => (Tag::info(), "Starting"),
+        Health::Idle => (Tag::secondary(), "Installed"),
+        Health::Failed => (Tag::danger(), "Failed"),
+        Health::Missing => (Tag::warning(), "Not installed"),
+    };
+    tag.outline().small().child(label)
+}
+
+fn servers_page(workspace: &WeakEntity<Workspace>, cx: &App) -> SettingPage {
+    let statuses = workspace
+        .upgrade()
+        .map(|ws| ws.read(cx).lsp().read(cx).statuses(cx))
+        .unwrap_or_default();
+    let items = statuses.into_iter().map(|status| {
+        let health = status.health;
+        let install = status.install.clone();
+        let workspace = workspace.clone();
+        let id = format!("lsp-install-{}", status.language);
+        SettingItem::new(
+            status.language,
+            SettingField::render(move |_, _, _| {
+                let mut row = gpui_kit::component::h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(health_tag(health));
+                if let Some((server, command)) = install.clone() {
+                    let workspace = workspace.clone();
+                    row = row.child(
+                        Button::new(SharedString::from(id.clone()))
+                            .label("Install")
+                            .outline()
+                            .small()
+                            .on_click(move |_, window, cx| {
+                                let action = crate::notifications::NoticeAction::Run {
+                                    name: format!("Install {server}"),
+                                    command: command.clone(),
+                                };
+                                _ = workspace
+                                    .update(cx, |ws, cx| ws.run_notice_action(action, window, cx));
+                            }),
+                    );
+                }
+                row
+            }),
+        )
+        .description(status.detail)
+    });
+    SettingPage::new("Language Servers")
+        .icon(IconName::Blocks)
+        .description("Autocomplete, hover help, go to definition and formatting come from these. A server starts when you open a file in its language.")
+        .group(SettingGroup::new().items(items))
+        .group(SettingGroup::new().item(
+            SettingItem::new(
+                "Restart all servers",
+                SettingField::render({
+                    let workspace = workspace.clone();
+                    move |_, _, _| {
+                        let workspace = workspace.clone();
+                        Button::new("lsp-restart").label("Restart").outline().small().on_click(move |_, window, cx| {
+                            _ = workspace.update(cx, |ws, cx| ws.run_action("lsp-restart", window, cx));
+                        })
+                    }
+                }),
+            )
+            .description("After installing a server, or when one is stuck. Servers are defined in languages.toml; extensions can add more."),
+        ))
+}
+
+/// "language = docset, docset" from the input to `[docs.languages]`.
+fn add_language_docsets(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+    let text = input.read(cx).value().to_string();
+    let Some((language, docsets)) = text.split_once('=') else {
+        window.push_notification(
+            "Write it as language = docset, docset, e.g. php = php, symfony",
+            cx,
+        );
+        return;
+    };
+    let language = language.trim();
+    let Some(id) = crate::languages::Languages::global(cx)
+        .get(language)
+        .map(|l| l.id.clone())
+    else {
+        window.push_notification(format!("“{language}” is not a language Devixar knows."), cx);
+        return;
+    };
+    let docsets: toml_edit::Array = docsets
+        .split(',')
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .collect();
+    match Settings::set_in(&["docs", "languages", &id], docsets) {
+        Ok(()) => {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+            cx.set_global(Settings::load());
+        }
+        Err(err) => window.push_notification(err, cx),
+    }
+}
+
+fn language_docs_item(input: &Entity<InputState>) -> SettingItem {
+    let input = input.clone();
+    SettingItem::new(
+        "Docsets per language",
+        SettingField::render(move |_, _, cx| {
+            let theme = cx.theme().clone();
+            let mut list = gpui_kit::component::v_flex().gap_1().w(px(520.));
+            let mine = Settings::global(cx).docs.languages.clone();
+            for language in crate::languages::Languages::global(cx).all().iter().filter(|l| !l.docsets.is_empty() || mine.contains_key(&l.id)) {
+                let custom = mine.get(&language.id);
+                let docsets = custom.unwrap_or(&language.docsets).join(", ");
+                let id = language.id.clone();
+                list = list.child(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(div().w(px(140.)).child(language.display_name().to_string()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .font_family(theme.mono_font_family.clone())
+                                .when(custom.is_none(), |d| d.text_color(theme.muted_foreground))
+                                .child(if docsets.is_empty() { "none".to_string() } else { docsets }),
+                        )
+                        .when(custom.is_some(), |row| {
+                            row.child(
+                                Button::new(SharedString::from(format!("docs-lang-reset-{id}")))
+                                    .icon(IconName::Undo2)
+                                    .ghost()
+                                    .xsmall()
+                                    .tooltip("Back to the built-in docsets")
+                                    .on_click(move |_, _, cx| {
+                                        if let Err(err) = Settings::unset_in(&["docs", "languages", &id]) {
+                                            log::warn!("{err}");
+                                        }
+                                        cx.set_global(Settings::load());
+                                    }),
+                            )
+                        }),
+                );
+            }
+            let add = input.clone();
+            list.child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&input).small()))
+                    .child(Button::new("docs-lang-add").label("Set").outline().small().on_click(move |_, window, cx| add_language_docsets(&add, window, cx))),
+            )
+        }),
+    )
+    .layout(Axis::Vertical)
+    .description(
+        "Ranked first in search results for files of the language, and offered in Download recommended. \
+         Grey: built in. DevDocs slugs as on devdocs.io; “symfony” means the newest symfony~X.Y.",
+    )
+}
+
+fn docs_page(
+    workspace: &WeakEntity<Workspace>,
+    docs_language: &Entity<InputState>,
+    cx: &App,
+) -> SettingPage {
+    let installed = workspace
+        .upgrade()
+        .map(|ws| ws.read(cx).docs().read(cx).installed_names())
+        .unwrap_or_default();
+    let installed = if installed.is_empty() {
+        "None yet.".to_string()
+    } else {
+        installed.join(", ")
+    };
+    let manage = workspace.clone();
+    let update = workspace.clone();
+    let page = SettingPage::new("Documentation")
+        .icon(IconName::BookOpen)
+        .description("Offline documentation from DevDocs, shown in the Documentation tool window (Alt+8) and on Ctrl+Q.")
+        .group(
+            section("Docsets").items([
+                SettingItem::new(
+                    "Installed",
+                    SettingField::render(move |_, _, _| action_button("docs-manage", "Manage…", "docs-manage", &manage)),
+                )
+                .description(installed),
+                SettingItem::new(
+                    "Update now",
+                    SettingField::render(move |_, _, _| action_button("docs-update", "Update All", "docs-update", &update)),
+                )
+                .description("Downloads newer versions of the installed docsets."),
+            ]),
+        )
+        .group(
+            section("Updates").items([
+                SettingItem::new(
+                    "Update automatically",
+                    SettingField::switch(
+                        |cx| Settings::global(cx).docs.auto_update,
+                        |value, cx| save("docs.auto_update", value, cx),
+                    )
+                    .default_value(true),
+                ),
+                SettingItem::new(
+                    "Check every (days)",
+                    SettingField::number_input(
+                        NumberFieldOptions { min: 1., max: 365., step: 1. },
+                        |cx| Settings::global(cx).docs.update_interval_days as f64,
+                        |value, cx| save("docs.update_interval_days", value.round() as i64, cx),
+                    )
+                    .default_value(7.),
+                ),
+            ]),
+        )
+        .group(
+            section("Source").items([
+                SettingItem::new(
+                    "Catalog URL",
+                    SettingField::input(
+                        |cx| Settings::global(cx).docs.catalog_url.clone().into(),
+                        |value, cx| save("docs.catalog_url", value.to_string(), cx),
+                    )
+                    .default_value("https://devdocs.io/docs.json"),
+                )
+                .layout(Axis::Vertical),
+                SettingItem::new(
+                    "Documents URL",
+                    SettingField::input(
+                        |cx| Settings::global(cx).docs.documents_url.clone().into(),
+                        |value, cx| save("docs.documents_url", value.to_string(), cx),
+                    )
+                    .default_value("https://documents.devdocs.io"),
+                )
+                .layout(Axis::Vertical)
+                .description("A DevDocs-compatible mirror works too."),
+            ]),
+        )
+        .group(section("Languages").item(language_docs_item(docs_language)));
+    if workspace.upgrade().is_none() {
+        return page;
+    }
+    let project = workspace.clone();
+    page.group(
+                section("This project").item(
+                    SettingItem::new(
+                        "Project documentation",
+                        SettingField::render(move |_, _, _| action_button("docs-project", "Edit docs.toml", "docs-project", &project)),
+                    )
+                    .description(
+                        "`.devixar/docs.toml`: docsets ranked first in this project, and web searches shown next to the results \
+                         (an internal wiki, a vendor's API). Frameworks add theirs: Drupal API, Symfony, WordPress, Laravel API.",
+                    ),
+                ),
+            )
+}
+
+fn extensions_page(cx: &App) -> SettingPage {
+    let loaded = crate::extensions::Extensions::global(cx).loaded.clone();
+    let dir = crate::settings::extensions_dir();
+    let mut group = SettingGroup::new();
+    if loaded.is_empty() {
+        group = group.item(
+            SettingItem::new("No extensions", SettingField::render(|_, _, _| div())).description(
+                "Add a folder with an extension.toml to the extensions folder, then restart.",
+            ),
+        );
+    }
+    for ext in loaded {
+        let failed = ext.error.is_some();
+        let mut description = ext.description.clone();
+        if let Some(err) = &ext.error {
+            description = format!("{description} Error: {err}");
+        }
+        group = group.item(
+            SettingItem::new(
+                ext.name.clone(),
+                SettingField::render(move |_, _, _| {
+                    if failed {
+                        Tag::danger().outline().small().child("Error")
+                    } else {
+                        Tag::success().outline().small().child("Loaded")
+                    }
+                }),
+            )
+            .description(format!("{description} ({})", ext.path.display())),
+        );
+    }
+    SettingPage::new("Extensions")
+        .icon(IconName::Package)
+        .description("Extensions add languages, language servers, docsets and tasks.")
+        .group(group)
+        .group(
+            SettingGroup::new().item(
+                SettingItem::new(
+                    "Extensions folder",
+                    SettingField::render({
+                        let dir = dir.clone();
+                        move |_, _, _| folder_button("extensions-folder", dir.clone())
+                    }),
+                )
+                .description(dir.display().to_string()),
+            ),
+        )
+}
+
+fn keymap_page(workspace: &WeakEntity<Workspace>) -> SettingPage {
+    let items = crate::workspace::ACTIONS
+        .iter()
+        .filter(|(_, _, keys)| !keys.is_empty())
+        .map(|(_, label, keys)| {
+            let keys: SharedString = (*keys).into();
+            SettingItem::new(
+                *label,
+                SettingField::render(move |_, _, cx| {
+                    let theme = cx.theme();
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .child(keys.clone())
+                }),
+            )
+        });
+    let own = section("Your shortcuts").items([
+        SettingItem::new(
+            "Keymap",
+            SettingField::dropdown(
+                vec![("default".into(), "Default".into()), ("vscode".into(), "Default + VS Code".into())],
+                |_| {
+                    let preset = crate::keymap::load().map(|k| k.preset.to_lowercase()).unwrap_or_default();
+                    if preset == "vscode" { "vscode".into() } else { "default".into() }
+                },
+                |value, cx| {
+                    if let Err(err) = crate::keymap::set_preset(&value) {
+                        log::warn!("{err}");
+                    }
+                    for problem in crate::keymap::apply(cx) {
+                        log::warn!("{problem}");
+                    }
+                },
+            )
+            .default_value("default"),
+        )
+        .description("Default + VS Code adds VS Code’s shortcuts (Ctrl+P, Ctrl+Shift+P, …) where they don’t clash."),
+        SettingItem::new(
+            "keymap.toml",
+            SettingField::render({
+                let workspace = workspace.clone();
+                move |_, _, _| action_button("edit-keymap", "Edit keymap.toml", "keymap-file", &workspace)
+            }),
+        )
+        .description(format!(
+            "{}: command = \"keys\", for example go-to-file = \"ctrl-p\". Command ids: {}.",
+            crate::keymap::keymap_path().display(),
+            crate::keymap::COMMANDS.join(", ")
+        )),
+    ]);
+    SettingPage::new("Keymap")
+        .icon(IconName::Keyboard)
+        .description("The built-in shortcuts, plus your own from keymap.toml. Find Action (Ctrl+Shift+A) lists every command.")
+        .group(own)
+        .group(section("Built-in").items(items))
+}
+
+fn tasks_page(workspace: &WeakEntity<Workspace>, cx: &App) -> SettingPage {
+    let mut groups: Vec<(String, usize)> = Vec::new();
+    if let Some(ws) = workspace.upgrade() {
+        for task in ws.read(cx).tasks().iter() {
+            match groups.iter_mut().find(|(g, _)| *g == task.group) {
+                Some((_, n)) => *n += 1,
+                None => groups.push((task.group.clone(), 1)),
+            }
+        }
+    }
+    let total: usize = groups.iter().map(|(_, n)| n).sum();
+    let detected = if groups.is_empty() {
+        "None found in this project.".to_string()
+    } else {
+        format!(
+            "{total} tasks: {}.",
+            groups
+                .iter()
+                .map(|(g, n)| format!("{g} {n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let edit = workspace.clone();
+    let run = workspace.clone();
+    SettingPage::new("Tasks").icon(IconName::SquarePlay).group(SettingGroup::new().items([
+        SettingItem::new(
+            "Project tasks file",
+            SettingField::render(move |_, _, _| action_button("edit-tasks", "Edit", "edit-tasks", &edit)),
+        )
+        .description(".devixar/tasks.toml in the project: your own tasks, listed before the detected ones."),
+        SettingItem::new(
+            "Detected tasks",
+            SettingField::render(move |_, _, _| action_button("run-task", "Run Task…", "run-task", &run)),
+        )
+        .description(detected),
+    ]))
+}
+
+fn footer(workspace: &WeakEntity<Workspace>, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let (note, color) = match Settings::file_error() {
+        Some(err) => (
+            format!("settings.toml has an error, so changes are not saved: {err}"),
+            theme.danger,
+        ),
+        None => (
+            format!(
+                "Changes are saved to {} as you make them.",
+                crate::settings::settings_path().display()
+            ),
+            theme.muted_foreground,
+        ),
+    };
+    h_flex()
+        .w_full()
+        .gap_3()
+        .justify_between()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(color)
+                .child(note),
+        )
+        .child(action_button(
+            "settings-file",
+            "Edit settings.toml",
+            "settings-file",
+            workspace,
+        ))
+}

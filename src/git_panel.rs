@@ -1,0 +1,614 @@
+//! The Git tool window (Alt+9), in the bottom area:
+//! changed files on the left, the commit log with its branch graph on the
+//! right. Click a changed file for its diff, a commit for its message and
+//! files. It can also show the history of one file or folder.
+
+use std::ops::Range;
+use std::path::PathBuf;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::git::{self, Area, Change, LogLine};
+
+/// How many commits the log shows.
+const LOG_LIMIT: usize = 1000;
+
+pub enum GitPanelEvent {
+    OpenFile(PathBuf),
+    Hide,
+}
+
+enum Row {
+    Header(Area, usize),
+    File(usize),
+}
+
+pub struct GitPanel {
+    root: PathBuf,
+    changes: Vec<Change>,
+    rows: Vec<Row>,
+    log: Vec<LogLine>,
+    error: Option<SharedString>,
+    loaded: bool,
+    /// A refresh was asked for while one was running.
+    pending: bool,
+    selected: Option<usize>,
+    /// Show only the commits that touched this path (relative), and whether
+    /// it is a file.
+    filter: Option<(String, bool)>,
+    changes_scroll: UniformListScrollHandle,
+    log_scroll: UniformListScrollHandle,
+    focus_handle: FocusHandle,
+    refresh: Option<Task<()>>,
+}
+
+impl EventEmitter<GitPanelEvent> for GitPanel {}
+
+impl Focusable for GitPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl GitPanel {
+    pub fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
+        Self {
+            root,
+            changes: Vec::new(),
+            rows: Vec::new(),
+            log: Vec::new(),
+            error: None,
+            loaded: false,
+            pending: false,
+            selected: None,
+            filter: None,
+            changes_scroll: UniformListScrollHandle::new(),
+            log_scroll: UniformListScrollHandle::new(),
+            focus_handle: cx.focus_handle(),
+            refresh: None,
+        }
+    }
+
+    /// Reads status and log again, in the background.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.refresh.is_some() {
+            self.pending = true;
+            return;
+        }
+        let root = self.root.clone();
+        let filter = self.filter.clone();
+        let work = cx.background_spawn(async move {
+            if !git::is_repo(&root) {
+                return Err("This project is not a git repository.".to_string());
+            }
+            let log = match &filter {
+                Some((path, is_file)) => git::path_log(&root, path, *is_file, LOG_LIMIT)?,
+                None => git::log(&root, LOG_LIMIT)?,
+            };
+            Ok((git::status(&root)?, log))
+        });
+        self.refresh = Some(cx.spawn(async move |this, cx| {
+            let result = work.await;
+            _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok((changes, log)) => {
+                        this.set_changes(changes);
+                        this.log = log;
+                        this.error = None;
+                    }
+                    Err(err) => this.error = Some(err.into()),
+                }
+                this.loaded = true;
+                this.refresh = None;
+                if std::mem::take(&mut this.pending) {
+                    this.refresh(cx);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn set_changes(&mut self, changes: Vec<Change>) {
+        self.rows.clear();
+        let mut area = None;
+        for (ix, change) in changes.iter().enumerate() {
+            if area != Some(change.area) {
+                area = Some(change.area);
+                let count = changes.iter().filter(|c| c.area == change.area).count();
+                self.rows.push(Row::Header(change.area, count));
+            }
+            self.rows.push(Row::File(ix));
+        }
+        self.changes = changes;
+    }
+
+    /// Shows only the commits that touched `path` (relative to the root);
+    /// `None` shows them all again.
+    pub fn set_filter(&mut self, filter: Option<(String, bool)>, cx: &mut Context<Self>) {
+        self.filter = filter;
+        self.selected = None;
+        self.log.clear();
+        self.loaded = false;
+        self.refresh(cx);
+        cx.notify();
+    }
+
+    fn show_change_diff(&mut self, change_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(change) = self.changes.get(change_ix) else {
+            return;
+        };
+        let untracked = change.area == Area::Untracked;
+        match git::worktree_patch(&self.root, &change.path, untracked) {
+            Ok(patch) => crate::diff_view::open(
+                format!("{}: changes since the last commit", change.path),
+                &patch,
+                window,
+                cx,
+            ),
+            Err(err) => window.push_notification(err, cx),
+        }
+    }
+
+    fn show_commit(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(line) = self.log.get(ix) else { return };
+        if line.hash.is_empty() {
+            return;
+        }
+        self.selected = Some(ix);
+        cx.notify();
+        let title: SharedString = format!("{}  {}", line.short, line.subject).into();
+        // The history of one file opens straight on that file's change.
+        if let Some((path, true)) = &self.filter {
+            match git::commit_patch(&self.root, &line.hash, Some(path)) {
+                Ok(patch) if !patch.trim().is_empty() => {
+                    crate::diff_view::open(format!("{title}  ({path})"), &patch, window, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        open_commit(self.root.clone(), line.hash.clone(), title, window, cx);
+    }
+
+    fn render_change_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        match &self.rows[ix] {
+            Row::Header(area, count) => {
+                let label = match area {
+                    Area::Conflict => "Conflicts",
+                    Area::Staged => "Staged",
+                    Area::Unstaged => "Changes",
+                    Area::Untracked => "Unversioned Files",
+                };
+                h_flex()
+                    .id(("git-change", ix))
+                    .h(px(24.))
+                    .px_2()
+                    .gap_2()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.muted_foreground)
+                    .child(label)
+                    .child(format!("{count}"))
+                    .into_any_element()
+            }
+            Row::File(change_ix) => {
+                let change = &self.changes[*change_ix];
+                let color = match change.code {
+                    'A' => theme.success,
+                    'D' => theme.danger,
+                    'U' => theme.danger,
+                    'R' | 'C' => theme.info,
+                    '?' => theme.muted_foreground,
+                    _ => theme.primary,
+                };
+                let (dir, name) = match change.path.rsplit_once('/') {
+                    Some((dir, name)) => (dir.to_string(), name.to_string()),
+                    None => (String::new(), change.path.clone()),
+                };
+                let path = self.root.join(&change.path);
+                let deleted = change.code == 'D';
+                h_flex()
+                    .id(("git-change", ix))
+                    .w_full()
+                    .h(px(24.))
+                    .px_2()
+                    .pl_4()
+                    .gap_2()
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.list_hover))
+                    .child(
+                        div()
+                            .w(px(12.))
+                            .flex_none()
+                            .text_color(color)
+                            .font_weight(FontWeight::BOLD)
+                            .child(change.code.to_string()),
+                    )
+                    .child(
+                        gpui_kit::component::Icon::new(crate::file_icons::icon(&path))
+                            .small()
+                            .text_color(crate::file_icons::color(&path, theme))
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .when(deleted, |d| d.line_through())
+                            .text_color(color)
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(dir),
+                    )
+                    .child(div().flex_1())
+                    .on_click({
+                        let change_ix = *change_ix;
+                        cx.listener(move |this, _, window, cx| {
+                            this.show_change_diff(change_ix, window, cx)
+                        })
+                    })
+                    .when(!deleted, |row| {
+                        row.child(
+                            Button::new(("git-open", ix))
+                                .icon(IconName::ExternalLink)
+                                .ghost()
+                                .xsmall()
+                                .tooltip("Open the file")
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(GitPanelEvent::OpenFile(path.clone()))
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_log_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let line = &self.log[ix];
+        let lanes = [
+            theme.blue,
+            theme.green,
+            theme.magenta,
+            theme.yellow,
+            theme.cyan,
+            theme.red,
+        ];
+        let graph: SharedString = line.graph.clone().into();
+        let mut highlights = Vec::new();
+        for (col, (byte, ch)) in line.graph.char_indices().enumerate() {
+            let style = match ch {
+                '*' => HighlightStyle {
+                    color: Some(theme.foreground),
+                    font_weight: Some(FontWeight::BOLD),
+                    ..Default::default()
+                },
+                ' ' => continue,
+                _ => HighlightStyle {
+                    color: Some(lanes[(col / 2) % lanes.len()]),
+                    ..Default::default()
+                },
+            };
+            highlights.push((byte..byte + ch.len_utf8(), style));
+        }
+        let selected = self.selected == Some(ix);
+        h_flex()
+            .id(("git-log", ix))
+            .w_full()
+            .h(px(22.))
+            .px_2()
+            .gap_2()
+            .text_sm()
+            .when(selected, |row| row.bg(theme.list_active))
+            .when(!line.hash.is_empty(), |row| {
+                row.cursor_pointer()
+                    .hover(|s| s.bg(theme.list_hover))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.show_commit(ix, window, cx)),
+                    )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .min_w(px(28.))
+                    .font_family(theme.mono_font_family.clone())
+                    .whitespace_nowrap()
+                    .child(StyledText::new(graph).with_highlights(highlights)),
+            )
+            .children(line.refs.iter().map(|r| {
+                let tag = if r.starts_with("tag: ") {
+                    Tag::warning()
+                } else if r.contains('/') {
+                    Tag::secondary()
+                } else {
+                    Tag::primary()
+                };
+                tag.outline()
+                    .xsmall()
+                    .flex_none()
+                    .child(r.trim_start_matches("tag: ").to_string())
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(line.subject.clone()),
+            )
+            .when(!line.hash.is_empty(), |row| {
+                row.child(
+                    div()
+                        .w(px(140.))
+                        .flex_none()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(line.author.clone()),
+                )
+                .child(
+                    div()
+                        .w(px(110.))
+                        .flex_none()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(line.date.clone()),
+                )
+                .child(
+                    div()
+                        .w(px(64.))
+                        .flex_none()
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme.muted_foreground)
+                        .child(line.short.clone()),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+impl Render for GitPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let header = h_flex()
+            .h(px(32.))
+            .flex_none()
+            .px_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.tab_bar)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Git"),
+            )
+            .when_some(self.filter.clone(), |this, (path, _)| {
+                this.child(
+                    h_flex()
+                        .gap_1()
+                        .pl_2()
+                        .text_xs()
+                        .child(format!("History of {path}"))
+                        .child(
+                            Button::new("git-clear-filter")
+                                .icon(IconName::Close)
+                                .ghost()
+                                .xsmall()
+                                .tooltip("Show all commits")
+                                .on_click(cx.listener(|this, _, _, cx| this.set_filter(None, cx))),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!(
+                        "{} changed · {} commits",
+                        self.changes.len(),
+                        self.log.iter().filter(|l| !l.hash.is_empty()).count()
+                    )),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("git-refresh")
+                    .icon(IconName::RefreshCw)
+                    .ghost()
+                    .xsmall()
+                    .tooltip("Refresh")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+            )
+            .child(
+                Button::new("git-hide")
+                    .icon(IconName::Minus)
+                    .ghost()
+                    .xsmall()
+                    .tooltip("Hide")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(GitPanelEvent::Hide))),
+            );
+
+        let body = if let Some(err) = &self.error {
+            div()
+                .p_3()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(err.clone())
+                .into_any_element()
+        } else if !self.loaded {
+            div()
+                .p_3()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("Reading the repository…")
+                .into_any_element()
+        } else {
+            let changes = if self.rows.is_empty() {
+                div()
+                    .p_3()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("No changes")
+                    .into_any_element()
+            } else {
+                crate::scrollbar::list(
+                    uniform_list(
+                        "git-changes",
+                        self.rows.len(),
+                        cx.processor(|this, range: Range<usize>, _, cx| {
+                            range.map(|ix| this.render_change_row(ix, cx)).collect()
+                        }),
+                    )
+                    .track_scroll(&self.changes_scroll)
+                    .size_full(),
+                    &self.changes_scroll,
+                )
+                .into_any_element()
+            };
+            let log = crate::scrollbar::list(
+                uniform_list(
+                    "git-log",
+                    self.log.len(),
+                    cx.processor(|this, range: Range<usize>, _, cx| {
+                        range.map(|ix| this.render_log_row(ix, cx)).collect()
+                    }),
+                )
+                .track_scroll(&self.log_scroll)
+                .size_full(),
+                &self.log_scroll,
+            );
+            h_resizable("git-columns")
+                .child(
+                    resizable_panel()
+                        .size(px(360.))
+                        .size_range(px(200.)..px(800.))
+                        .child(v_flex().size_full().bg(theme.sidebar).child(changes)),
+                )
+                .child(resizable_panel().child(log))
+                .into_any_element()
+        };
+
+        v_flex()
+            .key_context("GitPanel")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(theme.background)
+            .child(header)
+            .child(div().flex_1().min_h_0().child(body))
+    }
+}
+
+/// A commit's message and changed files; click a file for its diff.
+pub fn open_commit(
+    root: PathBuf,
+    hash: String,
+    title: SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let message: SharedString = git::commit_message(&root, &hash)
+        .unwrap_or_else(|err| err)
+        .into();
+    let files = std::rc::Rc::new(git::commit_files(&root, &hash).unwrap_or_default());
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let theme = cx.theme();
+        let height = (window.viewport_size().height - px(260.)).max(px(200.));
+        let mut list = v_flex().gap_0p5();
+        for (ix, (code, path)) in files.iter().enumerate() {
+            let color = match code {
+                'A' => theme.success,
+                'D' => theme.danger,
+                'R' | 'C' => theme.info,
+                _ => theme.primary,
+            };
+            let (root, hash, path) = (root.clone(), hash.clone(), path.clone());
+            list = list.child(
+                h_flex()
+                    .id(("commit-file", ix))
+                    .gap_2()
+                    .px_1()
+                    .rounded(theme.radius)
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.list_hover))
+                    .child(
+                        div()
+                            .w(px(12.))
+                            .text_color(color)
+                            .font_weight(FontWeight::BOLD)
+                            .child(code.to_string()),
+                    )
+                    .child(path.clone())
+                    .on_click(move |_, window, cx| {
+                        match git::commit_patch(&root, &hash, Some(&path)) {
+                            Ok(patch) => crate::diff_view::open(
+                                format!("{}: {path}", &hash[..hash.len().min(9)]),
+                                &patch,
+                                window,
+                                cx,
+                            ),
+                            Err(err) => window.push_notification(err, cx),
+                        }
+                    }),
+            );
+        }
+        let all = {
+            let (root, hash, title) = (root.clone(), hash.clone(), title.clone());
+            Button::new("commit-all")
+                .label("Show All Changes")
+                .small()
+                .outline()
+                .on_click(
+                    move |_, window, cx| match git::commit_patch(&root, &hash, None) {
+                        Ok(patch) => crate::diff_view::open(title.clone(), &patch, window, cx),
+                        Err(err) => window.push_notification(err, cx),
+                    },
+                )
+        };
+        dialog.title(title.clone()).w(px(860.)).child(
+            div()
+                .id("commit-details")
+                .max_h(height)
+                .overflow_y_scroll()
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(message.clone()),
+                        )
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("{} files changed", files.len())),
+                                )
+                                .child(all),
+                        )
+                        .child(list),
+                ),
+        )
+    });
+}

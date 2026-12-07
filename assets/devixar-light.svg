@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- Devixar: a "D" with a text cursor. Light tile, for light backgrounds. -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="#EEF0FF" stroke="#C9CDF4" stroke-width="2"/>
+  <path d="M42 34H60C82 34 96 47 96 64C96 81 82 94 60 94H42Z" fill="none" stroke="#3730A3" stroke-width="12" stroke-linejoin="round"/>
+  <rect x="58" y="51" width="9" height="26" rx="2.5" fill="#0D9488"/>
+</svg>

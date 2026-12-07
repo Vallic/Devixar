@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata: what software centers (GNOME Software, Discover) show for Devixar. -->
+<component type="desktop-application">
+  <id>dev.devixar.Devixar</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+
+  <name>Devixar</name>
+  <summary>Fast native code editor</summary>
+  <developer id="io.github.vallic">
+    <name>Vallic d.o.o.</name>
+  </developer>
+
+  <description>
+    <p>
+      Devixar is a fast, native code editor written in Rust on GPUI, the GPU-accelerated UI
+      framework behind Zed. It has a project tree, editor tabs, a structure view, offline
+      documentation and terminal tabs, and is meant for working alongside AI coding tools:
+      files they change on disk reload as they change.
+    </p>
+    <ul>
+      <li>Syntax highlighting with tree-sitter for dozens of languages</li>
+      <li>Completion, hover docs, go to definition, diagnostics and formatting through language servers</li>
+      <li>Fast search: Go to File, Find in Files, File Structure and Find Action</li>
+      <li>Tasks and test runners found in the project, run in terminal tabs</li>
+      <li>Debugging Go with Delve and PHP with Xdebug</li>
+      <li>Git branches, changes, history and diffs; local history of every saved file</li>
+      <li>JetBrains-style shortcuts, with settings and keymaps importable from JetBrains IDEs and VS Code</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">devixar.desktop</launchable>
+  <provides>
+    <binary>devixar</binary>
+  </provides>
+
+  <url type="homepage">https://github.com/Vallic/Devixar</url>
+  <url type="bugtracker">https://github.com/Vallic/Devixar/issues</url>
+  <url type="vcs-browser">https://github.com/Vallic/Devixar</url>
+
+  <content_rating type="oars-1.1"/>
+
+  <releases>
+    <release version="0.1.0" date="2026-12-07"/>
+  </releases>
+</component>

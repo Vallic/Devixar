@@ -1,0 +1,11 @@
+[package]
+name = "devixar-site"
+version = "0.1.0"
+edition = "2024"
+description = "Builds the Devixar website: the landing page, the documentation from docs/ and the changelog."
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+serde_json = "1"

@@ -1,0 +1,4479 @@
+//! The main window: project tree on the left, editor tabs in the middle,
+//! Structure and Documentation on the right, terminal tabs at the bottom.
+
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState, RopeExt as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::debugger::{self, Debugger, DebuggerEvent};
+use crate::docs::DocsPanel;
+use crate::editor::{EditorPane, EditorPaneEvent};
+use crate::git::{self, Branch};
+use crate::git_panel::{GitPanel, GitPanelEvent};
+use crate::lsp::LspStore;
+use crate::outline;
+use crate::project_panel::{ProjectPanel, ProjectPanelEvent};
+use crate::run_context;
+use crate::search::{self, Pick, PickerItem};
+use crate::settings::{ProjectSession, Session, Settings};
+use crate::settings_view::Page;
+use crate::structure_panel::StructurePanel;
+use crate::tasks::{self, TaskDef, TaskKind};
+use crate::terminal::{TerminalPanel, TerminalPanelEvent};
+
+actions!(
+    workspace,
+    [
+        OpenFolder,
+        ToggleSearch,
+        ToggleNotifications,
+        ToggleAgentSessions,
+        ToggleDatabases,
+        RunSql,
+        ToggleContainers,
+        ZoomIn,
+        ZoomOut,
+        ResetZoom,
+        OpenInBrowser,
+        PreviewInBrowser,
+        NewTerminalOrAgent,
+        GoToFile,
+        RecentFiles,
+        FindInFiles,
+        FileStructure,
+        FindAction,
+        RunTask,
+        RerunTask,
+        RerunLast,
+        RunCurrentFile,
+        RunContext,
+        RunFileTests,
+        RunProjectTests,
+        Build,
+        ToggleProject,
+        ToggleStructure,
+        ToggleDocs,
+        ToggleTerminal,
+        NewTerminal,
+        SelectInProject,
+        FocusEditor,
+        OpenSettings,
+        EditTasks,
+        ToggleGit,
+        ShowShortcuts,
+    ]
+);
+
+/// Runs a task from `.devixar/tasks.toml` that has a `key`.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = workspace, no_json)]
+pub struct RunNamedTask {
+    pub name: String,
+}
+
+pub const CONTEXT: &str = "Workspace";
+
+pub fn init(cx: &mut App) {
+    let ws = Some(CONTEXT);
+    let not_term = Some("Workspace && !Terminal");
+    cx.bind_keys([
+        KeyBinding::new("ctrl-shift-n", GoToFile, ws),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            },
+            RunSql,
+            Some("SqlFile > Input"),
+        ),
+        KeyBinding::new("ctrl-e", RecentFiles, not_term),
+        KeyBinding::new("ctrl-shift-f", FindInFiles, not_term),
+        KeyBinding::new("ctrl-f12", FileStructure, ws),
+        KeyBinding::new("ctrl-shift-a", FindAction, ws),
+        KeyBinding::new("alt-shift-f10", RunTask, ws),
+        KeyBinding::new("shift-f10", RerunTask, ws),
+        KeyBinding::new("ctrl-f5", RerunLast, ws),
+        KeyBinding::new("ctrl-shift-f10", RunContext, ws),
+        KeyBinding::new("ctrl-f9", Build, ws),
+        KeyBinding::new("alt-1", ToggleProject, ws),
+        KeyBinding::new("alt-3", ToggleSearch, ws),
+        KeyBinding::new("alt-7", ToggleStructure, ws),
+        KeyBinding::new("alt-8", ToggleDocs, ws),
+        KeyBinding::new("alt-f12", ToggleTerminal, ws),
+        KeyBinding::new("alt-9", ToggleGit, ws),
+        // A picker: Terminal first (Enter), then the coding agents.
+        KeyBinding::new("ctrl-shift-t", NewTerminalOrAgent, ws),
+        KeyBinding::new("ctrl-=", ZoomIn, ws),
+        KeyBinding::new("ctrl-+", ZoomIn, ws),
+        KeyBinding::new("ctrl-shift-=", ZoomIn, ws),
+        KeyBinding::new("ctrl--", ZoomOut, ws),
+        KeyBinding::new("ctrl-0", ResetZoom, ws),
+        KeyBinding::new("alt-f2", PreviewInBrowser, ws),
+        KeyBinding::new("alt-f1", SelectInProject, ws),
+        // Escape leaves a tool window for the editor; never in the terminal,
+        // where it belongs to the shell or the agent running there.
+        KeyBinding::new("escape", FocusEditor, Some("ProjectPanel")),
+        KeyBinding::new("escape", FocusEditor, Some("GitPanel")),
+        KeyBinding::new("escape", FocusEditor, Some("DocsPanel")),
+        KeyBinding::new("escape", FocusEditor, Some("DocsPanel > Input")),
+        KeyBinding::new("escape", FocusEditor, Some("Debugger")),
+        KeyBinding::new("ctrl-alt-s", OpenSettings, ws),
+        KeyBinding::new("f1", ShowShortcuts, ws),
+    ]);
+}
+
+type MenuAction = Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
+
+/// What the bottom area shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BottomTool {
+    Terminal,
+    Git,
+    Debug,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RightTool {
+    Databases,
+    Containers,
+    Structure,
+    Docs,
+    Notifications,
+    Sessions,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeftTool {
+    Project,
+    Search,
+}
+
+pub enum WorkspaceEvent {
+    /// Back to the start screen.
+    CloseProject,
+}
+
+pub struct Workspace {
+    root: PathBuf,
+    project_name: SharedString,
+    project: Entity<ProjectPanel>,
+    tree_search: Entity<crate::tree_search::TreeSearch>,
+    editor: Entity<EditorPane>,
+    terminal: Entity<TerminalPanel>,
+    structure: Entity<StructurePanel>,
+    docs: Entity<DocsPanel>,
+    notifications: Entity<crate::notifications::NotificationsPanel>,
+    agent_sessions: Entity<crate::agent_sessions::AgentSessionsPanel>,
+    databases: Entity<crate::databases::DatabasesPanel>,
+    containers: Entity<crate::containers::ContainersPanel>,
+    /// The frameworks the project is built on.
+    frameworks: Vec<crate::frameworks::Framework>,
+    /// When saves after typing pauses last went to the local history, per
+    /// file: those record at most every few minutes.
+    idle_history: std::collections::HashMap<PathBuf, Instant>,
+    lsp: Entity<LspStore>,
+    git_panel: Entity<GitPanel>,
+    debugger: Entity<Debugger>,
+    /// Local and remote branches, for the branch menu.
+    branches: Rc<Vec<Branch>>,
+    bottom_tool: BottomTool,
+    left_open: bool,
+    left_tool: LeftTool,
+    right: Option<RightTool>,
+    bottom_open: bool,
+    files: Arc<Vec<String>>,
+    tasks: Rc<Vec<TaskDef>>,
+    last_task: Option<TaskDef>,
+    branch: Option<SharedString>,
+    message: Option<SharedString>,
+    focus_handle: FocusHandle,
+    _watcher: Option<notify::RecommendedWatcher>,
+    /// Preview in Browser's web server, started the first time.
+    preview: Option<crate::web_preview::PreviewServer>,
+    scan: Task<()>,
+    /// `git status` for the project tree's colors.
+    tree_git: Task<()>,
+    /// The language versions the project uses, by language id; `None` while
+    /// looking or when unknown.
+    runtimes: std::collections::HashMap<String, Option<crate::runtimes::Runtime>>,
+    /// SchemaStore's catalog, for the schema of the active file.
+    schemas: Option<Rc<crate::schemas::Catalog>>,
+    /// `git blame` of the active file, for the line at the cursor.
+    line_blame: Option<(PathBuf, Rc<Vec<git::BlameLine>>)>,
+    blame_task: Task<()>,
+    _background: Vec<Task<()>>,
+    active_observer: Option<Subscription>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<WorkspaceEvent> for Workspace {}
+
+impl Focusable for Workspace {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Workspace {
+    pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let root = root.canonicalize().unwrap_or(root);
+        let session = Session::load();
+        let saved = session.project(&root).cloned().unwrap_or_default();
+        let project_name: SharedString = session.display_name(&root).into();
+        window.set_window_title(&format!("{project_name} – {}", crate::APP_TITLE));
+
+        let project = cx.new(|cx| ProjectPanel::new(root.clone(), saved.expanded_dirs.clone(), cx));
+        let editor = cx.new(|cx| EditorPane::new(root.clone(), cx));
+        let terminal = cx.new(|cx| TerminalPanel::new(root.clone(), cx));
+        let structure = cx.new(|cx| StructurePanel::new(window, cx));
+        let docs = cx.new(|cx| DocsPanel::new(window, cx));
+        let notifications = cx.new(crate::notifications::NotificationsPanel::new);
+        let agent_sessions =
+            cx.new(|cx| crate::agent_sessions::AgentSessionsPanel::new(root.clone(), cx));
+        let containers = cx.new(|cx| crate::containers::ContainersPanel::new(root.clone(), cx));
+        let databases = cx.new(|cx| crate::databases::DatabasesPanel::new(root.clone(), cx));
+        let lsp = cx.new(|cx| LspStore::new(root.clone(), cx));
+        let git_panel = cx.new(|cx| GitPanel::new(root.clone(), cx));
+        let tree_search =
+            cx.new(|cx| crate::tree_search::TreeSearch::new(root.clone(), window, cx));
+        let debugger = cx.new(|cx| Debugger::new(root.clone(), window, cx));
+        debugger::load_breakpoints(&root, &saved.breakpoints, cx);
+
+        let mut subscriptions = vec![
+            cx.subscribe_in(
+                &tree_search,
+                window,
+                |this, _, event: &crate::tree_search::TreeSearchEvent, window, cx| {
+                    use crate::tree_search::TreeSearchEvent;
+                    match event {
+                        TreeSearchEvent::Open {
+                            path,
+                            line: Some((line, column)),
+                        } => this.open_at(&path.clone(), *line, *column, window, cx),
+                        TreeSearchEvent::Open { path, line: None } => {
+                            this.open_file(&path.clone(), window, cx)
+                        }
+                        TreeSearchEvent::Cleared => cx.notify(),
+                        TreeSearchEvent::GoToFile(query) => this.go_to_file(query, window, cx),
+                    }
+                },
+            ),
+            cx.subscribe_in(&project, window, Self::on_project_event),
+            cx.subscribe_in(&editor, window, Self::on_editor_event),
+            cx.subscribe_in(
+                &git_panel,
+                window,
+                |this, _, event: &GitPanelEvent, window, cx| match event {
+                    GitPanelEvent::OpenFile(path) => this.open_file(path, window, cx),
+                    GitPanelEvent::Hide => {
+                        this.bottom_open = false;
+                        this.focus_editor(window, cx);
+                        cx.notify();
+                    }
+                },
+            ),
+            // Going to the terminal, where tools and agents read the files.
+            cx.on_focus_in(
+                &terminal.read(cx).root_focus(),
+                window,
+                |this, window, cx| {
+                    if Settings::global(cx).autosave {
+                        this.editor.update(cx, |editor, cx| {
+                            editor.autosave(crate::editor::SaveKind::Auto, window, cx)
+                        });
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &terminal,
+                window,
+                |this, _, event: &TerminalPanelEvent, window, cx| match event {
+                    TerminalPanelEvent::Empty => {
+                        this.bottom_open = false;
+                        this.focus_editor(window, cx);
+                        cx.notify();
+                    }
+                    TerminalPanelEvent::ConfigureAgents => {
+                        this.open_settings_at(Page::Agents, window, cx)
+                    }
+                    TerminalPanelEvent::TaskFinished {
+                        name,
+                        command,
+                        code,
+                    } => this.task_finished(name.to_string(), command.clone(), *code, window, cx),
+                },
+            ),
+            cx.subscribe_in(
+                &databases,
+                window,
+                |this, _, event: &crate::databases::DatabasesEvent, window, cx| {
+                    let crate::databases::DatabasesEvent::Open(path) = event;
+                    this.open_file(path, window, cx);
+                },
+            ),
+            cx.subscribe_in(
+                &containers,
+                window,
+                |this, _, event: &crate::containers::ContainersEvent, window, cx| {
+                    let crate::containers::ContainersEvent::Terminal { name, command } = event;
+                    this.bottom_open = true;
+                    this.bottom_tool = BottomTool::Terminal;
+                    this.terminal.update(cx, |terminal, cx| {
+                        terminal.run_task(name, command, None, window, cx)
+                    });
+                    cx.notify();
+                },
+            ),
+            cx.subscribe_in(
+                &agent_sessions,
+                window,
+                |this, _, event: &crate::agent_sessions::AgentSessionsEvent, window, cx| {
+                    let crate::agent_sessions::AgentSessionsEvent::Resume { name, command } = event;
+                    let agent = crate::agents::Agent {
+                        name: name.clone(),
+                        command: command.clone(),
+                        source: crate::agents::Source::Settings,
+                        env: Vec::new(),
+                    };
+                    this.bottom_open = true;
+                    this.bottom_tool = BottomTool::Terminal;
+                    this.terminal
+                        .update(cx, |terminal, cx| terminal.start_agent(&agent, window, cx));
+                    cx.notify();
+                },
+            ),
+            cx.subscribe_in(
+                &notifications,
+                window,
+                |this, _, event: &crate::notifications::NotificationsEvent, window, cx| match event
+                {
+                    crate::notifications::NotificationsEvent::Run(action) => {
+                        this.run_notice_action(action.clone(), window, cx)
+                    }
+                    crate::notifications::NotificationsEvent::Changed => cx.notify(),
+                },
+            ),
+            cx.subscribe_in(
+                &lsp,
+                window,
+                |this, _, event: &crate::lsp::LspEvent, _, cx| this.lsp_event(event, cx),
+            ),
+            cx.observe_global::<crate::update::Updater>(|this, cx| this.update_notice(cx)),
+            // Save when switching to another app.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() && Settings::global(cx).autosave {
+                    this.editor.update(cx, |editor, cx| {
+                        editor.autosave(crate::editor::SaveKind::Auto, window, cx)
+                    });
+                }
+                // Back from the terminal or another app: git may have moved on.
+                if window.is_window_active() {
+                    this.refresh_git(cx);
+                }
+            }),
+            cx.on_app_quit(|this, cx| {
+                this.save_session(cx);
+                async {}
+            }),
+        ];
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |this, cx| {
+                this.editor
+                    .update(cx, |editor, cx| editor.save_all(window, cx));
+                this.save_session(cx);
+            })
+            .ok();
+            true
+        });
+        subscriptions.push(cx.observe(&lsp, |_, _, cx| cx.notify()));
+        let _ = &notifications;
+        subscriptions.push(cx.observe(&debugger, |_, _, cx| cx.notify()));
+        subscriptions.push(cx.subscribe_in(
+            &debugger,
+            window,
+            |this, _, event: &DebuggerEvent, window, cx| match event {
+                DebuggerEvent::Show(path, line) => {
+                    let (path, line) = (path.clone(), *line);
+                    this.editor
+                        .update(cx, |editor, cx| editor.open_at(&path, line, 0, window, cx));
+                }
+                DebuggerEvent::Open => {
+                    this.bottom_open = true;
+                    this.bottom_tool = BottomTool::Debug;
+                    cx.notify();
+                }
+                DebuggerEvent::Notify(message) => window.push_notification(message.clone(), cx),
+            },
+        ));
+        subscriptions.push(cx.observe_global_in::<Settings>(window, Self::apply_settings));
+
+        let mut this = Self {
+            root: root.clone(),
+            project_name,
+            project,
+            editor,
+            terminal,
+            structure,
+            docs,
+            notifications,
+            agent_sessions,
+            databases,
+            containers,
+            frameworks: Vec::new(),
+            idle_history: Default::default(),
+            lsp,
+            git_panel,
+            debugger,
+            tree_search,
+            branches: Rc::new(Vec::new()),
+            bottom_tool: BottomTool::Terminal,
+            left_open: true,
+            left_tool: LeftTool::Project,
+            right: None,
+            bottom_open: true,
+            files: Arc::new(Vec::new()),
+            tasks: Rc::new(Vec::new()),
+            last_task: None,
+            branch: read_branch(&root).map(Into::into),
+            message: None,
+            focus_handle: cx.focus_handle(),
+            _watcher: None,
+            preview: None,
+            scan: Task::ready(()),
+            tree_git: Task::ready(()),
+            runtimes: Default::default(),
+            schemas: None,
+            line_blame: None,
+            blame_task: Task::ready(()),
+            _background: Vec::new(),
+            active_observer: None,
+            _subscriptions: subscriptions,
+        };
+
+        // Restore the open files.
+        for file in &saved.open_files {
+            if file.exists() {
+                this.editor.update(cx, |editor, cx| {
+                    editor.open(file, window, cx);
+                });
+            }
+        }
+        if let Some(active) = saved.active_file.as_ref().filter(|f| f.exists()) {
+            this.editor.update(cx, |editor, cx| {
+                editor.open(active, window, cx);
+            });
+        }
+
+        this.terminal.update(cx, |terminal, cx| {
+            terminal.new_terminal(None, None, None, window, cx);
+        });
+        if this.editor.read(cx).active_tab().is_some() {
+            this.focus_editor(window, cx);
+        }
+        this._watcher = this.start_watcher(window, cx);
+        this.rescan_files(cx);
+        this.reload_tasks(cx);
+        this.active_changed(window, cx);
+        this.refresh_git(cx);
+        this.load_schemas(cx);
+        let (root, days) = (this.root.clone(), Settings::global(cx).local_history_days);
+        cx.background_spawn(async move { crate::local_history::prune(&root, days) })
+            .detach();
+        this
+    }
+
+    // ------------------------------------------------------------ git
+
+    /// Reads the branches again, and the Git tool window when it shows.
+    fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        if !git::is_repo(&root) {
+            return;
+        }
+        let work = cx.background_spawn(async move { git::branches(&root) });
+        self._background.push(cx.spawn(async move |this, cx| {
+            if let Ok(branches) = work.await {
+                _ = this.update(cx, |this, cx| {
+                    if let Some(current) = branches.iter().find(|b| b.current) {
+                        this.branch = Some(current.name.clone().into());
+                    }
+                    this.branches = Rc::new(branches);
+                    cx.notify();
+                });
+            }
+        }));
+        self._background.retain(|task| !task.is_ready());
+        if self.bottom_open && self.bottom_tool == BottomTool::Git {
+            self.git_panel.update(cx, |panel, cx| panel.refresh(cx));
+        }
+        self.refresh_tree_git(cx);
+    }
+
+    /// Colors the project tree by `git status` again, a moment after the
+    /// last change.
+    fn refresh_tree_git(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        self.tree_git = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            let states = cx
+                .background_spawn(async move {
+                    let top = git::toplevel(&root)?;
+                    let changes = git::status(&top).ok()?;
+                    Some(git::tree_states(&top, &changes))
+                })
+                .await
+                .unwrap_or_default();
+            _ = this.update(cx, |this, cx| {
+                let files = states.clone();
+                this.editor
+                    .update(cx, |editor, cx| editor.set_git_states(files, cx));
+                this.project
+                    .update(cx, |project, cx| project.set_git_states(states, cx));
+            });
+        });
+    }
+
+    /// Path of `path` in its repository, and the repository's top folder.
+    fn repo_path(path: &Path) -> Option<(PathBuf, String)> {
+        let dir = if path.is_dir() { path } else { path.parent()? };
+        let top = git::toplevel(dir)?;
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let rel = path
+            .strip_prefix(&top)
+            .ok()?
+            .to_string_lossy()
+            .replace('\\', "/");
+        Some((top, rel))
+    }
+
+    /// Rollback: asks, then undoes the uncommitted changes of a file or
+    /// folder. The current content goes to the local history first.
+    fn on_git_rollback(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            editor.autosave(crate::editor::SaveKind::Auto, window, cx)
+        });
+        let Some((top, rel)) = Self::repo_path(&path) else {
+            window.push_notification("This is not in a git repository.", cx);
+            return;
+        };
+        let changes = match git::status(&top) {
+            Ok(changes) => changes,
+            Err(err) => {
+                window.push_notification(err, cx);
+                return;
+            }
+        };
+        let targets: Vec<git::Change> = git::rollback_targets(&changes, &rel)
+            .into_iter()
+            .cloned()
+            .collect();
+        let under = |p: &str| rel.is_empty() || p == rel || p.starts_with(&format!("{rel}/"));
+        let untracked = changes
+            .iter()
+            .filter(|c| c.area == git::Area::Untracked && under(&c.path))
+            .count();
+        if targets.is_empty() {
+            let note = if untracked > 0 {
+                " Untracked files are not rolled back; delete them instead."
+            } else {
+                ""
+            };
+            window.push_notification(
+                format!(
+                    "No changes to roll back in {}.{note}",
+                    if rel.is_empty() { "the project" } else { &rel }
+                ),
+                cx,
+            );
+            return;
+        }
+        let added = targets
+            .iter()
+            .any(|c| (c.code == 'A' && c.area == git::Area::Staged) || matches!(c.code, 'R' | 'C'));
+        let delete_added = Rc::new(std::cell::Cell::new(false));
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let this = cx.entity().downgrade();
+        let targets = Rc::new(targets);
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let theme = cx.theme();
+            let shown: Vec<AnyElement> = targets
+                .iter()
+                .take(12)
+                .map(|c| {
+                    let what = match c.code {
+                        'A' => "added",
+                        'D' => "deleted",
+                        'R' => "renamed",
+                        'C' => "copied",
+                        _ => "modified",
+                    };
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(div().w(px(70.)).text_color(theme.muted_foreground).child(what))
+                        .child(div().truncate().child(c.path.clone()))
+                        .into_any_element()
+                })
+                .collect();
+            let more = targets.len().saturating_sub(12);
+            let mut body = v_flex().gap_1().children(shown);
+            if more > 0 {
+                body = body.child(div().text_sm().text_color(theme.muted_foreground).child(format!("and {more} more")));
+            }
+            if untracked > 0 {
+                body = body.child(div().pt_1().text_xs().text_color(theme.muted_foreground).child(format!(
+                    "{untracked} untracked file{} stay as they are.",
+                    if untracked == 1 { "" } else { "s" }
+                )));
+            }
+            if added {
+                let flag = delete_added.clone();
+                body = body.child(
+                    gpui_kit::component::checkbox::Checkbox::new("rollback-delete-added")
+                        .label("Also delete files added since the last commit")
+                        .checked(flag.get())
+                        .small()
+                        .on_click(move |checked, window, _| {
+                            flag.set(*checked);
+                            window.refresh();
+                        }),
+                );
+            }
+            let (targets, delete_added, this, top) = (targets.clone(), delete_added.clone(), this.clone(), top.clone());
+            alert
+                .title(format!("Roll back {} change{} in “{name}”?", targets.len(), if targets.len() == 1 { "" } else { "s" }))
+                .description("Files go back to how they are in the last commit, staged changes too. Their current content is kept in Local History.")
+                .child(body)
+                .confirm()
+                .ok_text("Rollback")
+                .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    let (targets, delete, top) = (targets.to_vec(), delete_added.get(), top.clone());
+                    _ = this.update(cx, |ws, cx| {
+                        let files: Vec<PathBuf> = targets.iter().map(|c| top.join(&c.path)).filter(|p| p.is_file()).collect();
+                        let days = Settings::global(cx).local_history_days.max(1);
+                        let root = ws.root.clone();
+                        ws.run_git(
+                            "Rolling back",
+                            move |_| {
+                                for file in &files {
+                                    crate::local_history::record(&root, file, days);
+                                }
+                                let refs: Vec<&git::Change> = targets.iter().collect();
+                                git::rollback(&top, &refs, delete)
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                    true
+                })
+        });
+    }
+
+    /// Get from Branch: pick a branch, then replace the file or folder with
+    /// its version there.
+    fn on_get_from_branch(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let items: Vec<PickerItem> = self
+            .branches
+            .iter()
+            .filter(|b| !b.current)
+            .map(|b| PickerItem {
+                label: b.name.clone().into(),
+                detail: if b.remote {
+                    "remote".into()
+                } else {
+                    "local".into()
+                },
+                highlights: Vec::new(),
+                pick: Pick::GetFromBranch {
+                    reference: b.name.clone(),
+                    path: path.clone(),
+                },
+            })
+            .collect();
+        if items.is_empty() {
+            window.push_notification("There is no other branch.", cx);
+            return;
+        }
+        search::open_picker(
+            "Get from Branch",
+            "Branch",
+            "",
+            filtered_source(items),
+            self.on_pick(cx),
+            window,
+            cx,
+        );
+    }
+
+    fn get_from_branch(
+        &mut self,
+        reference: String,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |editor, cx| {
+            editor.autosave(crate::editor::SaveKind::Auto, window, cx)
+        });
+        let Some((top, rel)) = Self::repo_path(&path) else {
+            window.push_notification("This is not in a git repository.", cx);
+            return;
+        };
+        let changed = git::status(&top)
+            .map(|c| !git::rollback_targets(&c, &rel).is_empty())
+            .unwrap_or(false);
+        let this = cx.entity().downgrade();
+        let run = move |window: &mut Window, cx: &mut App| {
+            let (top, rel, reference) = (top.clone(), rel.clone(), reference.clone());
+            _ = this.update(cx, |ws, cx| {
+                let files: Vec<PathBuf> = if path.is_dir() {
+                    Vec::new()
+                } else {
+                    vec![path.clone()]
+                };
+                let days = Settings::global(cx).local_history_days.max(1);
+                let root = ws.root.clone();
+                ws.run_git(
+                    "Getting from branch",
+                    move |_| {
+                        for file in &files {
+                            crate::local_history::record(&root, file, days);
+                        }
+                        git::checkout_path(&top, &reference, &rel)
+                    },
+                    window,
+                    cx,
+                );
+            });
+        };
+        if !changed {
+            run(window, cx);
+            return;
+        }
+        let run = Rc::new(run);
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let run = run.clone();
+            alert
+                .title("Replace your uncommitted changes?")
+                .description("The file or folder has changes that are not committed. Getting it from the branch replaces them; a changed file's current content is kept in Local History.")
+                .confirm()
+                .ok_text("Replace")
+                .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    run(window, cx);
+                    true
+                })
+        });
+    }
+
+    /// Annotate with Git Blame. `line` is the 0-based line to show first.
+    fn show_git_blame(
+        &mut self,
+        path: PathBuf,
+        line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |editor, cx| {
+            editor.autosave(crate::editor::SaveKind::Auto, window, cx)
+        });
+        let work = cx.background_spawn(async move {
+            let (top, rel) = Self::repo_path(&path)
+                .ok_or_else(|| "This file is not in a git repository.".to_string())?;
+            let lines = git::blame(&top, &rel)?;
+            Ok::<_, String>((top, rel, lines))
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let result = work.await;
+            _ = cx.update(|window, cx| match result {
+                Ok((top, rel, lines)) => crate::blame_view::open(top, rel, lines, line, window, cx),
+                Err(err) => window.push_notification(err, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Runs a git command in the background and reports how it went.
+    fn run_git(
+        &mut self,
+        what: &'static str,
+        f: impl FnOnce(&Path) -> Result<String, String> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |editor, cx| {
+            editor.autosave(crate::editor::SaveKind::Auto, window, cx)
+        });
+        self.message = Some(format!("{what}…").into());
+        cx.notify();
+        let root = self.root.clone();
+        let work = cx.background_spawn(async move { f(&root) });
+        self._background
+            .push(cx.spawn_in(window, async move |this, cx| {
+                let result = work.await;
+                _ = this.update_in(cx, |this, window, cx| {
+                    this.message = None;
+                    match result {
+                        Ok(message) => {
+                            if !message.is_empty() {
+                                window.push_notification(message, cx);
+                            }
+                        }
+                        Err(err) => window.push_notification(format!("{what} failed: {err}"), cx),
+                    }
+                    this.refresh_git(cx);
+                    this.reload_tasks(cx);
+                    this.project.update(cx, |project, cx| project.refresh(cx));
+                    cx.notify();
+                });
+            }));
+    }
+
+    fn switch_branch(&mut self, branch: Branch, window: &mut Window, cx: &mut Context<Self>) {
+        let all = self.branches.clone();
+        let all: Vec<Branch> = all.iter().cloned().collect();
+        self.run_git(
+            "Switching branch",
+            move |root| git::switch(root, &branch, &all),
+            window,
+            cx,
+        );
+    }
+
+    fn on_new_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("feature/name"));
+        input.update(cx, |state, cx| state.focus(window, cx));
+        let this = cx.entity().downgrade();
+        let submit = {
+            let input = input.clone();
+            move |window: &mut Window, cx: &mut App| -> bool {
+                let name = input.read(cx).value().trim().to_string();
+                if name.is_empty() || name.contains(char::is_whitespace) {
+                    return false;
+                }
+                _ = this.update(cx, |ws, cx| {
+                    ws.run_git(
+                        "Creating branch",
+                        move |root| git::create_branch(root, &name),
+                        window,
+                        cx,
+                    )
+                });
+                true
+            }
+        };
+        let subscription = cx.subscribe_in(&input, window, {
+            let submit = submit.clone();
+            move |_, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event
+                    && submit(window, cx)
+                {
+                    window.close_dialog(cx);
+                }
+            }
+        });
+        self._subscriptions.push(subscription);
+        let from = self.branch.clone().unwrap_or_default();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let submit = submit.clone();
+            dialog
+                .title(format!("New Branch from {from}"))
+                .w(px(420.))
+                .child(Input::new(&input))
+                .button_props(
+                    gpui_kit::component::dialog::DialogButtonProps::default()
+                        .show_cancel(true)
+                        .on_ok(move |_, window, cx| submit(window, cx)),
+                )
+        });
+    }
+
+    fn on_pick_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items: Vec<PickerItem> = self
+            .branches
+            .iter()
+            .map(|b| PickerItem {
+                label: if b.current {
+                    format!("{}  ✓", b.name).into()
+                } else {
+                    b.name.clone().into()
+                },
+                detail: match (&b.upstream, b.remote) {
+                    (_, true) => "remote".into(),
+                    (Some(up), _) if !b.track.is_empty() => format!("{up}, {}", b.track).into(),
+                    (Some(up), _) => up.clone().into(),
+                    (None, _) => "local".into(),
+                },
+                highlights: Vec::new(),
+                pick: Pick::Branch(b.name.clone()),
+            })
+            .collect();
+        let source = filtered_source(items);
+        search::open_picker(
+            "Switch Branch",
+            "Branch name",
+            "",
+            source,
+            self.on_pick(cx),
+            window,
+            cx,
+        );
+    }
+
+    /// Find Action → Start Coding Agent: the + menu's agents in a picker.
+    fn on_pick_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Look again rather than trust the + menu's list, which may still be
+        // loading right after startup.
+        let options = crate::agents::Options::from_settings(Settings::global(cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let agents = cx
+                .background_spawn(async move { crate::agents::detect(&options) })
+                .await;
+            _ = this.update_in(cx, |ws, window, cx| {
+                ws.show_agent_picker(&agents, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    fn show_agent_picker(
+        &mut self,
+        agents: &[crate::agents::Agent],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items: Vec<PickerItem> = agents
+            .iter()
+            .map(|agent| PickerItem {
+                label: agent.name.clone().into(),
+                detail: match agent.source {
+                    crate::agents::Source::Ollama => format!("Ollama · {}", agent.command).into(),
+                    _ => agent.command.clone().into(),
+                },
+                highlights: Vec::new(),
+                pick: Pick::Agent {
+                    name: agent.name.clone(),
+                    command: agent.command.clone(),
+                    env: agent.env.clone(),
+                },
+            })
+            .collect();
+        if items.is_empty() {
+            window.push_notification(
+                "No coding agents found. Add your own in Settings → Coding Agents.",
+                cx,
+            );
+            return;
+        }
+        let source = filtered_source(items);
+        search::open_picker(
+            "Start Coding Agent",
+            "Agent",
+            "",
+            source,
+            self.on_pick(cx),
+            window,
+            cx,
+        );
+    }
+
+    fn render_branch_menu(&self, this: &WeakEntity<Self>) -> Option<impl IntoElement + use<>> {
+        let branch = self.branch.clone()?;
+        let branches = self.branches.clone();
+        let this = this.clone();
+        Some(
+            Button::new("branch-menu")
+                .label(branch)
+                .icon(IconName::GitBranch)
+                .ghost()
+                .small()
+                .dropdown_caret(true)
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+                    let mut menu = menu
+                        .scrollable(true)
+                        .min_w(px(280.))
+                        .max_h(px(560.))
+                        .item(menu_item(&this, "New Branch…", |ws, w, cx| {
+                            ws.on_new_branch(w, cx)
+                        }))
+                        .item(menu_item(&this, "Search Branches…", |ws, w, cx| {
+                            ws.on_pick_branch(w, cx)
+                        }))
+                        .item(menu_item(&this, "Fetch", |ws, w, cx| {
+                            ws.run_git("Fetching", git::fetch, w, cx)
+                        }))
+                        .item(menu_item(&this, "Git Log  (Alt+9)", |ws, w, cx| {
+                            ws.on_toggle_git(&ToggleGit, w, cx)
+                        }))
+                        .separator()
+                        .item(PopupMenuItem::label("Local Branches"));
+                    for branch in branches.iter().filter(|b| !b.remote).take(40) {
+                        let label = if branch.track.is_empty() {
+                            branch.name.clone()
+                        } else {
+                            format!("{}  ({})", branch.name, branch.track)
+                        };
+                        let target = branch.clone();
+                        menu = menu.item(
+                            menu_item(&this, label, move |ws, w, cx| {
+                                ws.switch_branch(target.clone(), w, cx)
+                            })
+                            .checked(branch.current),
+                        );
+                    }
+                    let remote: Vec<Branch> =
+                        branches.iter().filter(|b| b.remote).cloned().collect();
+                    if !remote.is_empty() {
+                        let this = this.clone();
+                        menu = menu.separator().submenu(
+                            format!("Remote Branches  ({})", remote.len()),
+                            window,
+                            cx,
+                            move |sub, _, _| {
+                                let mut sub = sub.scrollable(true).min_w(px(260.)).max_h(px(560.));
+                                for branch in remote.iter().take(200) {
+                                    let target = branch.clone();
+                                    sub = sub.item(menu_item(
+                                        &this,
+                                        branch.name.clone(),
+                                        move |ws, w, cx| ws.switch_branch(target.clone(), w, cx),
+                                    ));
+                                }
+                                sub
+                            },
+                        );
+                    }
+                    menu
+                }),
+        )
+    }
+
+    /// The Git tool window, showing only the commits that touched `path`.
+    pub(crate) fn show_git_history(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let rel = path
+            .strip_prefix(&self.root)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let filter = (!rel.is_empty()).then(|| (rel, path.is_file()));
+        self.bottom_open = true;
+        self.bottom_tool = BottomTool::Git;
+        self.git_panel
+            .update(cx, |panel, cx| panel.set_filter(filter, cx));
+        cx.notify();
+    }
+
+    /// What changed in a file since the last commit.
+    pub(crate) fn show_git_diff(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |editor, cx| {
+            editor.autosave(crate::editor::SaveKind::Auto, window, cx)
+        });
+        let rel = path
+            .strip_prefix(&self.root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .to_string();
+        let untracked = git::is_untracked(&self.root, &rel);
+        match git::worktree_patch(&self.root, &rel, untracked) {
+            Ok(patch) => crate::diff_view::open(
+                format!("{rel}: changes since the last commit"),
+                &patch,
+                window,
+                cx,
+            ),
+            Err(err) => window.push_notification(err, cx),
+        }
+    }
+
+    /// Keeps the current content of these files in the local history.
+    fn record_history(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let days = Settings::global(cx).local_history_days;
+        if days == 0 || paths.is_empty() {
+            return;
+        }
+        let root = self.root.clone();
+        cx.background_spawn(async move {
+            for path in paths {
+                crate::local_history::record(&root, &path, days);
+            }
+        })
+        .detach();
+    }
+
+    fn tab_path(&self, id: u64, cx: &App) -> Option<PathBuf> {
+        self.editor
+            .read(cx)
+            .tabs()
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.path.clone())
+    }
+
+    fn on_toggle_git(&mut self, _: &ToggleGit, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.git_panel.focus_handle(cx).contains_focused(window, cx);
+        if self.bottom_open && self.bottom_tool == BottomTool::Git && focused {
+            self.bottom_open = false;
+            self.focus_editor(window, cx);
+        } else {
+            self.bottom_open = true;
+            self.bottom_tool = BottomTool::Git;
+            self.git_panel.update(cx, |panel, cx| panel.refresh(cx));
+            self.git_panel.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn save_session(&self, cx: &App) {
+        let editor = self.editor.read(cx);
+        let mut session = Session::load();
+        session.remember(ProjectSession {
+            root: self.root.clone(),
+            open_files: editor.open_paths(),
+            active_file: editor.active_path().map(Path::to_path_buf),
+            expanded_dirs: self.project.read(cx).expanded_dirs(),
+            breakpoints: debugger::saved_breakpoints(&self.root, cx),
+            ..Default::default()
+        });
+        session.save();
+    }
+
+    /// A breakpoint changed: tell the debug session and keep it.
+    fn breakpoints_changed(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.debugger.read(cx).breakpoints_changed(path, cx);
+        let breakpoints = debugger::saved_breakpoints(&self.root, cx);
+        let mut session = Session::load();
+        session.update_project(&self.root, |project| project.breakpoints = breakpoints);
+        session.save();
+    }
+
+    // ------------------------------------------------------------ debugging
+
+    /// Shift+F9: the Go test or program at the cursor with Delve, or the
+    /// PHP file or test with Xdebug.
+    fn on_debug(&mut self, _: &debugger::Debug, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((file, language, text, cursor)) = self.active_context(cx) else {
+            window.push_notification("Open a Go or PHP file to debug.", cx);
+            return;
+        };
+        match language.id.as_str() {
+            "go" => match debugger::go_target(&self.root, &file, &text, cursor, language.grammar())
+            {
+                Ok(target) => self.debugger.update(cx, |d, cx| d.debug_go(target, cx)),
+                Err(message) => window.push_notification(message, cx),
+            },
+            "php" => {
+                if !self.debugger.update(cx, |d, cx| d.listen(cx)) {
+                    return;
+                }
+                let test = self.context_test_task(run_context::Scope::Cursor, cx);
+                let port = self.debugger.read(cx).listening().unwrap_or(9003);
+                let task = debugger::php_debug_task(&self.root, &file, test, port);
+                self.run_task(task, window, cx);
+                self.bottom_open = true;
+                self.bottom_tool = BottomTool::Debug;
+            }
+            _ => window.push_notification("Debugging works for Go (Delve) and PHP (Xdebug).", cx),
+        }
+        cx.notify();
+    }
+
+    fn on_resume(&mut self, _: &debugger::Resume, _: &mut Window, cx: &mut Context<Self>) {
+        self.debugger
+            .update(cx, |d, cx| d.step(debugger::Command::Resume, cx));
+    }
+
+    fn on_step_over(&mut self, _: &debugger::StepOver, _: &mut Window, cx: &mut Context<Self>) {
+        self.debugger
+            .update(cx, |d, cx| d.step(debugger::Command::StepOver, cx));
+    }
+
+    fn on_step_into(&mut self, _: &debugger::StepInto, _: &mut Window, cx: &mut Context<Self>) {
+        self.debugger
+            .update(cx, |d, cx| d.step(debugger::Command::StepInto, cx));
+    }
+
+    fn on_step_out(&mut self, _: &debugger::StepOut, _: &mut Window, cx: &mut Context<Self>) {
+        self.debugger
+            .update(cx, |d, cx| d.step(debugger::Command::StepOut, cx));
+    }
+
+    fn on_stop_debug(&mut self, _: &debugger::StopDebug, _: &mut Window, cx: &mut Context<Self>) {
+        self.debugger.update(cx, |d, cx| d.stop(cx));
+    }
+
+    fn on_listen_xdebug(
+        &mut self,
+        _: &debugger::ListenXdebug,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.debugger.update(cx, |d, cx| d.toggle_listening(cx));
+        self.bottom_open = true;
+        self.bottom_tool = BottomTool::Debug;
+        cx.notify();
+    }
+
+    /// Ctrl+F8: a breakpoint on the cursor's line.
+    fn on_toggle_breakpoint(
+        &mut self,
+        _: &debugger::ToggleBreakpoint,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.editor.read(cx).active_tab() else {
+            return;
+        };
+        let path = tab.path.clone();
+        let row = tab.state.read(cx).cursor_position().line;
+        debugger::toggle_breakpoint(&path, row, cx);
+        self.breakpoints_changed(&path, cx);
+    }
+
+    fn on_toggle_debug_window(
+        &mut self,
+        _: &debugger::ToggleDebugWindow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.bottom_open && self.bottom_tool == BottomTool::Debug {
+            self.bottom_open = false;
+            self.focus_editor(window, cx);
+        } else {
+            self.bottom_open = true;
+            self.bottom_tool = BottomTool::Debug;
+        }
+        cx.notify();
+    }
+
+    pub fn open_project(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.save_all(window, cx));
+        self.save_session(cx);
+        *self = Self::new(root, window, cx);
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------ events
+
+    fn on_project_event(
+        &mut self,
+        _: &Entity<ProjectPanel>,
+        event: &ProjectPanelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ProjectPanelEvent::OpenFile(path) => {
+                self.open_file(path, window, cx);
+            }
+            ProjectPanelEvent::GitHistory(path) => self.show_git_history(path.clone(), cx),
+            ProjectPanelEvent::GitDiff(path) => self.show_git_diff(&path.clone(), window, cx),
+            ProjectPanelEvent::GitRollback(path) => self.on_git_rollback(path.clone(), window, cx),
+            ProjectPanelEvent::GitGetFromBranch(path) => {
+                self.on_get_from_branch(path.clone(), window, cx)
+            }
+            ProjectPanelEvent::GitBlame(path) => {
+                self.show_git_blame(path.clone(), None, window, cx)
+            }
+            ProjectPanelEvent::LocalHistory(path) => {
+                crate::local_history_view::open(self.root.clone(), path.clone(), window, cx)
+            }
+            ProjectPanelEvent::OpenInBrowser(path, serve) => {
+                self.open_in_browser(path.clone(), *serve, window, cx);
+            }
+            ProjectPanelEvent::Reformat(path) => {
+                self.open_file(&path.clone(), window, cx);
+                self.on_format(&crate::lsp::FormatDocument, window, cx);
+            }
+            ProjectPanelEvent::OpenTerminal(dir) => {
+                self.bottom_open = true;
+                self.bottom_tool = BottomTool::Terminal;
+                let dir = dir.clone();
+                self.terminal.update(cx, |terminal, cx| {
+                    terminal.new_terminal(Some(dir), None, None, window, cx);
+                });
+                cx.notify();
+            }
+            ProjectPanelEvent::FindInFolder(dir) => {
+                self.find_in(dir.clone(), String::new(), window, cx);
+            }
+            ProjectPanelEvent::FilesChanged => {
+                self.rescan_files(cx);
+            }
+        }
+    }
+
+    fn on_editor_event(
+        &mut self,
+        _: &Entity<EditorPane>,
+        event: &EditorPaneEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            EditorPaneEvent::ActiveChanged => {
+                self.active_changed(window, cx);
+                self.save_session(cx);
+            }
+            EditorPaneEvent::BreakpointsChanged(path) => {
+                self.breakpoints_changed(&path.clone(), cx)
+            }
+            EditorPaneEvent::Opened(id) => {
+                let id = *id;
+                let editor = self.editor.clone();
+                self.lsp
+                    .update(cx, |lsp, cx| lsp.did_open(&editor, id, window, cx));
+                self.save_session(cx);
+                // The version a file had when first opened, to compare later ones with.
+                if let Some(path) = self.tab_path(id, cx) {
+                    self.record_history(vec![path], cx);
+                }
+            }
+            EditorPaneEvent::Changed(id, edits) => {
+                let id = *id;
+                let editor = self.editor.clone();
+                self.lsp
+                    .update(cx, |lsp, cx| lsp.did_change(&editor, id, edits, cx));
+            }
+            EditorPaneEvent::CaretMoved(id) => {
+                let id = *id;
+                let editor = self.editor.clone();
+                self.lsp
+                    .update(cx, |lsp, cx| lsp.signature_help(&editor, id, false, cx));
+            }
+            EditorPaneEvent::Saved(id, kind) => {
+                let (id, kind) = (*id, *kind);
+                let editor = self.editor.clone();
+                self.lsp.update(cx, |lsp, cx| lsp.did_save(&editor, id, cx));
+                if let Some(path) = self.tab_path(id, cx) {
+                    // Saves while typing pauses would fill the history with
+                    // every few seconds of work: one version per 5 minutes.
+                    let recent = self
+                        .idle_history
+                        .get(&path)
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(300));
+                    if kind != crate::editor::SaveKind::Idle {
+                        self.idle_history.remove(&path);
+                        self.record_history(vec![path], cx);
+                    } else if !recent {
+                        self.idle_history.insert(path.clone(), Instant::now());
+                        self.record_history(vec![path], cx);
+                    }
+                }
+                self.load_line_blame(cx);
+                let saved = editor
+                    .read(cx)
+                    .tabs()
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.path.clone());
+                let style_file = saved.as_ref().is_some_and(|p| {
+                    p.ends_with(crate::code_style::PROJECT_FILE)
+                        || p.file_name().is_some_and(|n| n == ".editorconfig")
+                });
+                if style_file {
+                    let settings = Settings::global(cx).clone();
+                    self.editor
+                        .update(cx, |editor, cx| editor.refresh_styles(&settings, cx));
+                }
+                let theme_file = saved
+                    .as_ref()
+                    .is_some_and(|p| p.starts_with(crate::themes::themes_dir()));
+                if saved.as_deref() == Some(crate::keymap::keymap_path().as_path()) {
+                    let problems = crate::keymap::apply(cx);
+                    if !problems.is_empty() {
+                        window.push_notification(problems.join("\n"), cx);
+                    }
+                }
+                if saved.as_deref() == Some(crate::settings::settings_path().as_path())
+                    || theme_file
+                {
+                    self.reload_settings(window, cx);
+                }
+            }
+            EditorPaneEvent::Closed(path) => {
+                let path = path.clone();
+                self.lsp.update(cx, |lsp, cx| lsp.did_close(&path, cx));
+                self.save_session(cx);
+            }
+            EditorPaneEvent::RevealInProject(path) => {
+                self.left_open = true;
+                self.left_tool = LeftTool::Project;
+                let path = path.clone();
+                self.project
+                    .update(cx, |project, cx| project.reveal(&path, cx));
+                cx.notify();
+            }
+        }
+    }
+
+    /// The active editor changed: retarget the Structure view, the status
+    /// bar and the window title.
+    fn active_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self
+            .editor
+            .read(cx)
+            .active_tab()
+            .map(|tab| (tab.state.clone(), tab.language.clone(), tab.file_name()));
+        match &active {
+            Some((state, language, name)) => {
+                let grammar = language
+                    .as_ref()
+                    .map_or("text".to_string(), |l| l.grammar().to_string());
+                self.structure.update(cx, |s, cx| {
+                    s.set_target(Some((state.clone(), grammar)), window, cx)
+                });
+                self.active_observer = Some(cx.observe(state, |this, _, cx| {
+                    this.structure.update(cx, |s, cx| s.update_current(cx));
+                    cx.notify();
+                }));
+                window.set_window_title(&format!("{} – {name}", self.project_name));
+                if let Some(language) = language {
+                    let id = language.id.clone();
+                    self.docs
+                        .update(cx, |docs, cx| docs.set_language_hint(&id, cx));
+                    self.load_runtime(&id, cx);
+                }
+                self.load_line_blame(cx);
+            }
+            None => {
+                self.structure
+                    .update(cx, |s, cx| s.set_target(None, window, cx));
+                self.active_observer = None;
+                window.set_window_title(&format!("{} – {}", self.project_name, crate::APP_TITLE));
+            }
+        }
+        cx.notify();
+    }
+
+    // ------------------------------------------------------- notifications
+
+    fn notify_user(&mut self, notice: crate::notifications::Notice, cx: &mut Context<Self>) {
+        self.notifications
+            .update(cx, |panel, cx| panel.push(notice, cx));
+    }
+
+    fn lsp_event(&mut self, event: &crate::lsp::LspEvent, cx: &mut Context<Self>) {
+        use crate::notifications::{Level, Notice, NoticeAction};
+        let notice = match event {
+            crate::lsp::LspEvent::Missing {
+                language,
+                install,
+                hint,
+            } => {
+                let mut notice = Notice::new(
+                    format!("lsp-missing:{language}"),
+                    Level::Warning,
+                    format!("No language server for {language}"),
+                    format!(
+                        "Autocomplete, go to definition, find usages and rename need one. {hint}"
+                    ),
+                );
+                if let Some((server, command)) = install {
+                    notice = notice.action(
+                        format!("Install {server}"),
+                        NoticeAction::Run {
+                            name: format!("Install {server}"),
+                            command: command.clone(),
+                        },
+                    );
+                }
+                notice.action("Language Servers", NoticeAction::Action("lsp-status"))
+            }
+            crate::lsp::LspEvent::Failed { command, reason } => {
+                let reason: String = reason.chars().take(400).collect();
+                Notice::new(
+                    format!("lsp-failed:{command}"),
+                    Level::Error,
+                    format!("{command} stopped"),
+                    reason,
+                )
+                .action(
+                    "Restart Language Servers",
+                    NoticeAction::Action("lsp-restart"),
+                )
+                .action("Language Servers", NoticeAction::Action("lsp-status"))
+            }
+        };
+        self.notify_user(notice, cx);
+    }
+
+    /// A task ended: a failure stays in Notifications until it passes again.
+    fn task_finished(
+        &mut self,
+        name: String,
+        command: String,
+        code: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::notifications::{Level, Notice, NoticeAction};
+        let key = format!("task:{name}");
+        if code == 0 {
+            self.notifications
+                .update(cx, |panel, cx| panel.dismiss(&key, cx));
+            // An install from a notification: the server can start now.
+            if let Some(server) = name.strip_prefix("Install ") {
+                self.notifications.update(cx, |panel, cx| {
+                    panel.dismiss(&format!("lsp-failed:{server}"), cx);
+                });
+                let missing: Vec<String> = crate::languages::Languages::global(cx)
+                    .all()
+                    .iter()
+                    .filter(|l| l.servers.iter().any(|s| s.command == server))
+                    .map(|l| format!("lsp-missing:{}", l.display_name()))
+                    .collect();
+                self.notifications.update(cx, |panel, cx| {
+                    for key in &missing {
+                        panel.dismiss(key, cx);
+                    }
+                });
+                self.run_action("lsp-restart", window, cx);
+                window.push_notification(
+                    format!("{server} is installed; language servers restarted."),
+                    cx,
+                );
+            }
+            return;
+        }
+        let notice = Notice::new(
+            key,
+            Level::Error,
+            format!("“{name}” failed"),
+            format!("Exit code {code}: {command}"),
+        )
+        .action("Show Output", NoticeAction::ShowTask(name.clone()))
+        .action("Run Again", NoticeAction::Run { name, command });
+        self.notify_user(notice, cx);
+    }
+
+    fn update_notice(&mut self, cx: &mut Context<Self>) {
+        use crate::notifications::{Level, Notice, NoticeAction};
+        if let crate::update::Status::Available(release) = crate::update::Updater::status(cx) {
+            let key = format!("update:{}", release.version);
+            if !self.notifications.read(cx).has(&key) {
+                let notice = Notice::new(
+                    key,
+                    Level::Info,
+                    format!("Devixar {} is available", release.version),
+                    String::new(),
+                )
+                .action("Settings → About", NoticeAction::Action("about"));
+                self.notify_user(notice, cx);
+            }
+        }
+    }
+
+    pub fn run_notice_action(
+        &mut self,
+        action: crate::notifications::NoticeAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::notifications::NoticeAction;
+        match action {
+            NoticeAction::Run { name, command } => {
+                self.bottom_open = true;
+                self.bottom_tool = BottomTool::Terminal;
+                self.terminal.update(cx, |terminal, cx| {
+                    terminal.run_task(&name, &command, None, window, cx)
+                });
+                cx.notify();
+            }
+            NoticeAction::Action(id) => self.run_action(id, window, cx),
+            NoticeAction::ShowTask(name) => {
+                self.bottom_open = true;
+                self.bottom_tool = BottomTool::Terminal;
+                self.terminal
+                    .update(cx, |terminal, cx| terminal.show_tab(&name, window, cx));
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_toggle_notifications(
+        &mut self,
+        _: &ToggleNotifications,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_right(RightTool::Notifications, window, cx);
+    }
+
+    fn on_open_in_browser(
+        &mut self,
+        _: &OpenInBrowser,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = self.editor.read(cx).active_tab().map(|t| t.path.clone()) {
+            self.open_in_browser(path, false, window, cx);
+        }
+    }
+
+    fn on_preview_in_browser(
+        &mut self,
+        _: &PreviewInBrowser,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = self.editor.read(cx).active_tab().map(|t| t.path.clone()) {
+            self.open_in_browser(path, true, window, cx);
+        }
+    }
+
+    /// Opens `path` in the default browser: as a file, or (`serve`) from the
+    /// preview server, which serves the project and reloads open pages when
+    /// files change.
+    fn open_in_browser(
+        &mut self,
+        path: PathBuf,
+        serve: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |editor, cx| {
+            editor.autosave(crate::editor::SaveKind::Auto, window, cx)
+        });
+        if !serve {
+            crate::platform::open(&path);
+            return;
+        }
+        if self.preview.is_none() {
+            match crate::web_preview::PreviewServer::start(&self.root) {
+                Ok(server) => self.preview = Some(server),
+                Err(err) => {
+                    window.push_notification(format!("Preview in Browser: {err}"), cx);
+                    return;
+                }
+            }
+        }
+        match self.preview.as_ref().and_then(|server| server.url(&path)) {
+            Some(url) => crate::platform::open(url),
+            // Outside the project, or hidden: only as a file.
+            None => crate::platform::open(&path),
+        }
+    }
+
+    fn on_zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
+        let zoom = crate::themes::zoom_step(Settings::global(cx).zoom, true);
+        self.set_zoom(zoom, window, cx);
+    }
+
+    fn on_zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
+        let zoom = crate::themes::zoom_step(Settings::global(cx).zoom, false);
+        self.set_zoom(zoom, window, cx);
+    }
+
+    fn on_reset_zoom(&mut self, _: &ResetZoom, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_zoom(100, window, cx);
+    }
+
+    /// Zooms the whole window and keeps the zoom in settings.toml.
+    fn set_zoom(&mut self, zoom: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if zoom == Settings::global(cx).zoom {
+            return;
+        }
+        match Settings::set("zoom", i64::from(zoom)) {
+            Ok(()) => {
+                cx.set_global(Settings::load());
+                self.apply_settings(window, cx);
+            }
+            Err(err) => window.push_notification(format!("Zoom: {err}"), cx),
+        }
+    }
+
+    fn on_toggle_containers(
+        &mut self,
+        _: &ToggleContainers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_right(RightTool::Containers, window, cx);
+    }
+
+    fn on_toggle_databases(
+        &mut self,
+        _: &ToggleDatabases,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_right(RightTool::Databases, window, cx);
+    }
+
+    /// Ctrl+Enter in a .sql file: its selected statements, or the one at
+    /// the caret, on the console's connection or the one chosen in the
+    /// Databases tool window.
+    fn on_run_sql(&mut self, _: &RunSql, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.editor.read(cx).active_tab() else {
+            return;
+        };
+        let path = tab.path.clone();
+        let (text, selection) = {
+            let state = tab.state.read(cx);
+            (state.value().to_string(), state.selected_range())
+        };
+        let statements = crate::databases::statements_to_run(&text, selection);
+        let panel = self.databases.read(cx);
+        let conn = crate::databases::console_connection(&self.root, &path, panel.connections())
+            .or_else(|| panel.active().cloned());
+        let Some(conn) = conn else {
+            window.push_notification(
+                "No database to run on: add one in the Databases tool window.",
+                cx,
+            );
+            self.right = Some(RightTool::Databases);
+            cx.notify();
+            return;
+        };
+        let title = crate::databases::query_title(&conn);
+        self.databases.update(cx, |panel, cx| {
+            panel.run_statements(conn, statements, title, window, cx)
+        });
+    }
+
+    fn on_toggle_agent_sessions(
+        &mut self,
+        _: &ToggleAgentSessions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_right(RightTool::Sessions, window, cx);
+    }
+
+    /// Finds the version of `language` the project uses, once.
+    fn load_runtime(&mut self, language: &str, cx: &mut Context<Self>) {
+        if self.runtimes.contains_key(language) {
+            return;
+        }
+        self.runtimes.insert(language.to_string(), None);
+        let (root, id) = (self.root.clone(), language.to_string());
+        let work = cx.background_spawn(async move {
+            crate::runtimes::declared(&root, &id).or_else(|| crate::runtimes::installed(&id))
+        });
+        let id = language.to_string();
+        self._background.push(cx.spawn(async move |this, cx| {
+            let runtime = work.await;
+            _ = this.update(cx, |this, cx| {
+                this.runtimes.insert(id, runtime);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Reads `git blame` of the active file again, for the status bar.
+    fn load_line_blame(&mut self, cx: &mut Context<Self>) {
+        let path = self
+            .editor
+            .read(cx)
+            .active_tab()
+            .filter(|t| !t.image_only)
+            .map(|t| t.path.clone());
+        let Some(path) = path.filter(|_| Settings::global(cx).line_blame) else {
+            self.line_blame = None;
+            return;
+        };
+        if self.line_blame.as_ref().is_some_and(|(p, _)| *p != path) {
+            self.line_blame = None;
+        }
+        self.blame_task = cx.spawn(async move |this, cx| {
+            let work_path = path.clone();
+            let lines = cx
+                .background_spawn(async move {
+                    let (top, rel) = Self::repo_path(&work_path)?;
+                    git::blame(&top, &rel).ok()
+                })
+                .await;
+            _ = this.update(cx, |this, cx| {
+                this.line_blame = lines.map(|lines| (path, Rc::new(lines)));
+                cx.notify();
+            });
+        });
+    }
+
+    /// SchemaStore's catalog: the cached one, downloaded first when there is
+    /// none or it is a week old.
+    fn load_schemas(&mut self, cx: &mut Context<Self>) {
+        if !Settings::global(cx).schema_store {
+            self.schemas = None;
+            return;
+        }
+        let work = cx.background_spawn(async move {
+            crate::schemas::refresh_if_old();
+            crate::schemas::cached()
+        });
+        self._background.push(cx.spawn(async move |this, cx| {
+            let catalog = work.await;
+            _ = this.update(cx, |this, cx| {
+                this.schemas = catalog.map(Rc::new);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The schema SchemaStore has for a JSON or YAML file.
+    fn schema_name(&self, path: &Path, language: &str) -> Option<String> {
+        if !matches!(language, "yaml" | "json" | "jsonc") {
+            return None;
+        }
+        let rel = path
+            .strip_prefix(&self.root)
+            .unwrap_or(path)
+            .to_string_lossy();
+        self.schemas.as_ref()?.find(&rel).map(|e| e.name.clone())
+    }
+
+    pub fn open_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            editor.open(path, window, cx);
+        });
+    }
+
+    pub fn open_at(
+        &mut self,
+        path: &Path,
+        line: u32,
+        column: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |editor, cx| {
+            editor.open_at(path, line, column, window, cx)
+        });
+    }
+
+    fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = self.editor.focus_handle(cx);
+        handle.focus(window, cx);
+    }
+
+    // ------------------------------------------------------ file system
+
+    fn start_watcher(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<notify::RecommendedWatcher> {
+        use notify::{RecursiveMode, Watcher as _};
+        let (tx, rx) = smol::channel::unbounded::<notify::Event>();
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if let Ok(event) = event {
+                    let _ = tx.try_send(event);
+                }
+            })
+            .map_err(|err| log::warn!("file watcher: {err}"))
+            .ok()?;
+        if let Err(err) = watcher.watch(&self.root, RecursiveMode::Recursive) {
+            log::warn!("watching {}: {err}", self.root.display());
+            return None;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(first) = rx.recv().await {
+                let mut events = vec![first];
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                while let Ok(event) = rx.try_recv() {
+                    events.push(event);
+                }
+                if this
+                    .update_in(cx, |this, window, cx| this.on_fs_events(events, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self._background.push(task);
+        Some(watcher)
+    }
+
+    fn on_fs_events(
+        &mut self,
+        events: Vec<notify::Event>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use notify::EventKind;
+        let git_dir = self.root.join(".git");
+        let mut changed = Vec::new();
+        let mut structure_changed = false;
+        let mut branch_changed = false;
+        let mut git_changed = false;
+        for event in events {
+            if matches!(event.kind, EventKind::Access(_)) {
+                continue;
+            }
+            let created_or_removed = matches!(
+                event.kind,
+                EventKind::Create(_)
+                    | EventKind::Remove(_)
+                    | EventKind::Modify(notify::event::ModifyKind::Name(_))
+            );
+            for path in event.paths {
+                if path.starts_with(&git_dir) {
+                    branch_changed |= path.ends_with("HEAD");
+                    git_changed |= !path.starts_with(git_dir.join("objects"));
+                    continue;
+                }
+                structure_changed |= created_or_removed;
+                if !changed.contains(&path) {
+                    changed.push(path);
+                }
+            }
+        }
+        if branch_changed {
+            self.branch = read_branch(&self.root).map(Into::into);
+            self.refresh_git(cx);
+            cx.notify();
+        } else if git_changed || !changed.is_empty() {
+            if self.bottom_open && self.bottom_tool == BottomTool::Git {
+                self.git_panel.update(cx, |panel, cx| panel.refresh(cx));
+            }
+            self.refresh_tree_git(cx);
+        }
+        if changed.is_empty() {
+            return;
+        }
+        if !changed.is_empty()
+            && let Some(preview) = &self.preview
+        {
+            preview.changed();
+        }
+        // Changes from outside (a tool in the terminal) go to the local history
+        // too, for files the project tracks or has open.
+        let open = self.editor.read(cx).open_paths();
+        let history: Vec<PathBuf> = changed
+            .iter()
+            .filter(|path| {
+                let rel = path
+                    .strip_prefix(&self.root)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                self.files.binary_search(&rel).is_ok() || open.contains(path)
+            })
+            .cloned()
+            .collect();
+        self.record_history(history, cx);
+        self.editor.update(cx, |editor, cx| {
+            for path in &changed {
+                editor.file_changed_on_disk(path, window, cx);
+            }
+        });
+        if structure_changed {
+            self.project
+                .update(cx, |project, cx| project.refresh_paths(&changed, cx));
+            self.rescan_files(cx);
+        }
+        // Version files: the status bar's language version may differ now.
+        const RUNTIME_FILES: &[&str] = &[
+            "composer.json",
+            "package.json",
+            "go.mod",
+            "Cargo.toml",
+            "pyproject.toml",
+            "Gemfile",
+            "pom.xml",
+            "config.yaml",
+            ".lando.yml",
+            ".php-version",
+            ".nvmrc",
+            ".node-version",
+            ".tool-versions",
+            ".python-version",
+            ".ruby-version",
+            ".java-version",
+            "rust-toolchain.toml",
+            "Package.swift",
+        ];
+        if changed.iter().any(|p| {
+            p.file_name()
+                .is_some_and(|n| RUNTIME_FILES.contains(&n.to_string_lossy().as_ref()))
+        }) {
+            self.runtimes.clear();
+            self.active_changed(window, cx);
+        }
+        let tasks_file = tasks::project_tasks_path(&self.root);
+        let docs_file = crate::docs::project_docs_path(&self.root);
+        let task_inputs = [
+            "package.json",
+            "composer.json",
+            "Makefile",
+            "Cargo.toml",
+            "go.mod",
+            "justfile",
+        ];
+        let databases_file = self.root.join(".devixar/databases.toml");
+        if changed.iter().any(|p| {
+            *p == databases_file
+                || p.file_name()
+                    .is_some_and(|n| n == ".env" || n == ".env.local")
+        }) {
+            self.databases.update(cx, |panel, cx| panel.refresh(cx));
+        }
+        if changed.iter().any(|p| {
+            *p == tasks_file
+                || *p == docs_file
+                || p.file_name()
+                    .is_some_and(|n| task_inputs.contains(&n.to_string_lossy().as_ref()))
+        }) {
+            self.reload_tasks(cx);
+        }
+    }
+
+    fn rescan_files(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        self.scan = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let files = Arc::new(
+                cx.background_spawn(async move { search::scan_files(&root) })
+                    .await,
+            );
+            _ = this.update(cx, |this, _| {
+                this.files = files;
+            });
+        });
+    }
+
+    fn reload_tasks(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let extension_tasks = crate::extensions::Extensions::global(cx).tasks.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let (mut tasks, frameworks) = cx
+                .background_spawn(async move {
+                    (
+                        tasks::detect(&root),
+                        crate::frameworks::detect_project(&root),
+                    )
+                })
+                .await;
+            tasks.extend(extension_tasks);
+            _ = this.update(cx, |this, cx| {
+                let project = crate::docs::ProjectDocs::load(&this.root);
+                let mut docsets = project.docsets;
+                for docset in frameworks.iter().flat_map(|f| f.docsets()) {
+                    if !docsets.iter().any(|d| d == docset) {
+                        docsets.push(docset.to_string());
+                    }
+                }
+                let mut web = project.web;
+                web.extend(
+                    frameworks
+                        .iter()
+                        .flat_map(|f| crate::docs::framework_web(*f)),
+                );
+                this.docs
+                    .update(cx, |docs, cx| docs.set_project_docs(docsets, web, cx));
+                this.frameworks = frameworks;
+                this.bind_task_keys(&tasks, cx);
+                this.tasks = Rc::new(tasks);
+                cx.notify();
+            });
+        });
+        self._background.push(task);
+    }
+
+    fn bind_task_keys(&self, tasks: &[TaskDef], cx: &mut App) {
+        let predicate: Option<Rc<KeyBindingContextPredicate>> =
+            KeyBindingContextPredicate::parse(CONTEXT).ok().map(Rc::new);
+        let bindings: Vec<KeyBinding> = tasks
+            .iter()
+            .filter_map(|task| {
+                let key = task.key.as_deref()?;
+                KeyBinding::load(
+                    key,
+                    Box::new(RunNamedTask {
+                        name: task.name.clone(),
+                    }),
+                    predicate.clone(),
+                    false,
+                    None,
+                    cx,
+                )
+                .map_err(|err| log::warn!("task {}: key {key}: {err:?}", task.name))
+                .ok()
+            })
+            .collect();
+        cx.bind_keys(bindings);
+    }
+
+    // ------------------------------------------------------------ tasks
+
+    pub fn run_task(&mut self, task: TaskDef, window: &mut Window, cx: &mut Context<Self>) {
+        // Save before running.
+        self.editor.update(cx, |editor, cx| {
+            editor.autosave(crate::editor::SaveKind::Auto, window, cx)
+        });
+        self.bottom_open = true;
+        self.bottom_tool = BottomTool::Terminal;
+        let cwd = task.cwd_path(&self.root);
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.run_task(&task.name, &task.command, Some(cwd), window, cx);
+        });
+        self.message = Some(format!("Ran “{}”", task.name).into());
+        self.last_task = Some(task);
+        cx.notify();
+    }
+
+    fn current_file_task(&self, cx: &App) -> Option<TaskDef> {
+        let tab = self.editor.read(cx).active_tab()?;
+        let language = tab.language.as_ref()?;
+        let command = tasks::run_file_command(language, &tab.path, &self.root)?;
+        Some(TaskDef {
+            name: format!("Run {}", tab.file_name()),
+            command,
+            cwd: tab
+                .path
+                .parent()
+                .and_then(|d| d.strip_prefix(&self.root).ok())
+                .map(|d| d.to_string_lossy().to_string()),
+            group: language.display_name().to_string(),
+            key: None,
+            kind: TaskKind::Run,
+            languages: vec![language.id.clone()],
+        })
+    }
+
+    /// The active file, its language and the cursor, for picking tasks.
+    fn active_context(
+        &self,
+        cx: &App,
+    ) -> Option<(PathBuf, Arc<crate::languages::LanguageDef>, String, usize)> {
+        let tab = self.editor.read(cx).active_tab()?;
+        let language = tab.language.clone()?;
+        let state = tab.state.read(cx);
+        Some((
+            tab.path.clone(),
+            language,
+            state.value().to_string(),
+            state.cursor(),
+        ))
+    }
+
+    fn context_test_task(&self, scope: run_context::Scope, cx: &App) -> Option<TaskDef> {
+        let (file, language, text, cursor) = self.active_context(cx)?;
+        let ctx = run_context::FileContext {
+            root: &self.root,
+            file: &file,
+            text: &text,
+            cursor,
+            language: &language.id,
+            grammar: language.grammar(),
+        };
+        run_context::test_task(&ctx, scope)
+    }
+
+    /// The task of `kind` that fits the active file best: one in the
+    /// folder holding the file (the deepest such folder wins), then one for
+    /// the file's language. Without a file, the project root's.
+    fn best_task(&self, kind: TaskKind, cx: &App) -> Option<TaskDef> {
+        let tab = self.editor.read(cx).active_tab();
+        let active = tab.map(|t| (t.path.as_path(), t.language.as_ref().map(|l| l.id.as_str())));
+        tasks::best_task(&self.tasks, kind, &self.root, active).cloned()
+    }
+
+    /// Whether the last task still fits: it ran in a folder that holds the
+    /// active file (or the project root).
+    fn last_task_fits(&self, cx: &App) -> Option<TaskDef> {
+        let task = self.last_task.clone()?;
+        let Some(tab) = self.editor.read(cx).active_tab() else {
+            return Some(task);
+        };
+        tab.path
+            .starts_with(task.cwd_path(&self.root))
+            .then_some(task)
+    }
+
+    fn on_build(&mut self, _: &Build, window: &mut Window, cx: &mut Context<Self>) {
+        match self.best_task(TaskKind::Build, cx) {
+            Some(task) => self.run_task(task, window, cx),
+            None => self.on_run_task(&RunTask, window, cx),
+        }
+    }
+
+    /// Shift+F10: the last task again while it fits the active file, else
+    /// the run task for the file's folder and language, else the file.
+    fn on_rerun(&mut self, _: &RerunTask, window: &mut Window, cx: &mut Context<Self>) {
+        let task = self
+            .last_task_fits(cx)
+            .or_else(|| self.best_task(TaskKind::Run, cx))
+            .or_else(|| self.current_file_task(cx));
+        match task {
+            Some(task) => self.run_task(task, window, cx),
+            None => self.on_run_task(&RunTask, window, cx),
+        }
+    }
+
+    /// Ctrl+F5: exactly the last task.
+    fn on_rerun_last(&mut self, _: &RerunLast, window: &mut Window, cx: &mut Context<Self>) {
+        match self.last_task.clone() {
+            Some(task) => self.run_task(task, window, cx),
+            None => self.on_rerun(&RerunTask, window, cx),
+        }
+    }
+
+    fn on_run_current_file(
+        &mut self,
+        _: &RunCurrentFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.current_file_task(cx) {
+            Some(task) => self.run_task(task, window, cx),
+            None => window.push_notification("No run command for this file type.", cx),
+        }
+    }
+
+    /// Ctrl+Shift+F10: the test at the cursor, the file's tests, or the file.
+    fn on_run_context(&mut self, _: &RunContext, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.read(cx).active_has_preview() {
+            self.editor
+                .update(cx, |editor, cx| editor.show_preview(window, cx));
+            return;
+        }
+        match self.context_test_task(run_context::Scope::Cursor, cx) {
+            Some(task) => self.run_task(task, window, cx),
+            None => self.on_run_current_file(&RunCurrentFile, window, cx),
+        }
+    }
+
+    fn on_run_file_tests(&mut self, _: &RunFileTests, window: &mut Window, cx: &mut Context<Self>) {
+        match self.context_test_task(run_context::Scope::File, cx) {
+            Some(task) => self.run_task(task, window, cx),
+            None => window.push_notification("No tests found for this file.", cx),
+        }
+    }
+
+    fn on_run_project_tests(
+        &mut self,
+        _: &RunProjectTests,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.best_task(TaskKind::Test, cx) {
+            Some(task) => self.run_task(task, window, cx),
+            None => {
+                window.push_notification("No test task found. Add one in .devixar/tasks.toml.", cx)
+            }
+        }
+    }
+
+    fn on_run_named(&mut self, action: &RunNamedTask, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(task) = self.tasks.iter().find(|t| t.name == action.name).cloned() {
+            self.run_task(task, window, cx);
+        }
+    }
+
+    /// Opens the project's code style file, creating it from a template.
+    pub(crate) fn edit_project_code_style(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.root.join(crate::code_style::PROJECT_FILE);
+        if !path.exists() {
+            let _ = std::fs::create_dir_all(path.parent().unwrap_or(&self.root));
+            let _ = std::fs::write(&path, crate::code_style::project_template(&self.root));
+        }
+        self.open_file(&path, window, cx);
+    }
+
+    fn rename_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let root = self.root.clone();
+        crate::welcome::rename_dialog(
+            root.clone(),
+            move |window, cx| {
+                _ = this.update(cx, |ws, cx| {
+                    ws.project_name = Session::load().display_name(&root).into();
+                    window.set_window_title(&format!("{} – {}", ws.project_name, crate::APP_TITLE));
+                    cx.notify();
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Reads the project again from disk: files, tree, tasks, git, and the
+    /// language servers' indexes.
+    fn reindex_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rescan_files(cx);
+        self.project.update(cx, |project, cx| project.refresh(cx));
+        self.reload_tasks(cx);
+        self.refresh_git(cx);
+        let settings = Settings::global(cx).clone();
+        self.editor
+            .update(cx, |editor, cx| editor.refresh_styles(&settings, cx));
+        self.run_action("lsp-restart", window, cx);
+        window.push_notification("Reindexing the project…", cx);
+    }
+
+    fn close_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.save_all(window, cx));
+        self.save_session(cx);
+        cx.emit(WorkspaceEvent::CloseProject);
+    }
+
+    fn on_edit_tasks(&mut self, _: &EditTasks, window: &mut Window, cx: &mut Context<Self>) {
+        let path = tasks::project_tasks_path(&self.root);
+        if !path.exists() {
+            let _ = std::fs::create_dir_all(path.parent().unwrap_or(&self.root));
+            let _ = std::fs::write(&path, tasks::SAMPLE_TASKS_FILE);
+        }
+        self.open_file(&path, window, cx);
+    }
+
+    // ------------------------------------------------------------ pickers
+
+    fn on_pick(&self, cx: &mut Context<Self>) -> search::OnPick {
+        let this = cx.entity().downgrade();
+        Rc::new(move |pick, _secondary, window, cx| {
+            _ = this.update(cx, |this, cx| this.handle_pick(pick, window, cx));
+        })
+    }
+
+    fn handle_pick(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
+        match pick {
+            Pick::File(path) => self.open_file(&path, window, cx),
+            Pick::Location { path, line, column } => self.open_at(&path, line, column, window, cx),
+            Pick::Task { name, command, cwd } => {
+                let task = self
+                    .tasks
+                    .iter()
+                    .find(|t| t.name == name && t.command == command)
+                    .cloned();
+                let task = task.unwrap_or_else(|| TaskDef {
+                    name,
+                    command,
+                    cwd: cwd.and_then(|c| {
+                        c.strip_prefix(&self.root)
+                            .ok()
+                            .map(|p| p.to_string_lossy().to_string())
+                    }),
+                    group: String::new(),
+                    key: None,
+                    kind: tasks::TaskKind::Other,
+                    languages: Vec::new(),
+                });
+                self.run_task(task, window, cx);
+            }
+            Pick::Action(id) => self.run_action(id, window, cx),
+            Pick::Branch(name) => {
+                if let Some(branch) = self.branches.iter().find(|b| b.name == name).cloned() {
+                    self.switch_branch(branch, window, cx);
+                }
+            }
+            Pick::Terminal => self.on_new_terminal(&NewTerminal, window, cx),
+            Pick::Agent { name, command, env } => {
+                let agent = crate::agents::Agent {
+                    name,
+                    command,
+                    source: crate::agents::Source::Settings,
+                    env,
+                };
+                self.bottom_open = true;
+                self.bottom_tool = BottomTool::Terminal;
+                self.terminal
+                    .update(cx, |terminal, cx| terminal.start_agent(&agent, window, cx));
+                cx.notify();
+            }
+            Pick::GetFromBranch { reference, path } => {
+                self.get_from_branch(reference, path, window, cx)
+            }
+            Pick::SyntaxTheme(name) => {
+                if let Err(err) = Settings::set("syntax_theme", name) {
+                    window.push_notification(format!("Could not save the setting: {err}"), cx);
+                }
+                self.reload_settings(window, cx);
+            }
+        }
+    }
+
+    fn on_go_to_file(&mut self, _: &GoToFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_to_file("", window, cx);
+    }
+
+    /// Go to File, starting with `query`.
+    fn go_to_file(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let files = self.files.clone();
+        let root = self.root.clone();
+        let recent = self.recent_items(cx);
+        let source: search::Source = Rc::new(move |query: String, cx: &mut App| {
+            if query.trim().is_empty() {
+                return Task::ready(recent.clone());
+            }
+            let files = files.clone();
+            let root = root.clone();
+            cx.background_spawn(async move {
+                let (line, column) = search::parse_line_suffix(&query);
+                search::fuzzy_files(&files, &query, 100)
+                    .into_iter()
+                    .map(|(rel, hl)| search::file_item(&root, &rel, hl, line, column))
+                    .collect()
+            })
+        });
+        search::open_picker(
+            "Go to File",
+            "File name, path or file:line",
+            query,
+            source,
+            self.on_pick(cx),
+            window,
+            cx,
+        );
+    }
+
+    fn recent_items(&self, cx: &App) -> Vec<PickerItem> {
+        let editor = self.editor.read(cx);
+        let active = editor.active_path().map(Path::to_path_buf);
+        editor
+            .recent_files()
+            .iter()
+            .filter(|p| Some(*p) != active.as_ref() && p.exists())
+            .map(|path| {
+                let rel = path
+                    .strip_prefix(&self.root)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .to_string();
+                search::file_item(&self.root, &rel, Vec::new(), None, None)
+            })
+            .collect()
+    }
+
+    fn on_recent_files(&mut self, _: &RecentFiles, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.recent_items(cx);
+        let source = filtered_source(items);
+        search::open_picker(
+            "Recent Files",
+            "Filter recent files",
+            "",
+            source,
+            self.on_pick(cx),
+            window,
+            cx,
+        );
+    }
+
+    fn on_find_in_files(&mut self, _: &FindInFiles, window: &mut Window, cx: &mut Context<Self>) {
+        let selection = self
+            .editor
+            .read(cx)
+            .active_tab()
+            .map(|tab| tab.state.read(cx).selected_value().to_string())
+            .filter(|s| !s.is_empty() && !s.contains('\n'))
+            .unwrap_or_default();
+        self.find_in(self.root.clone(), selection, window, cx);
+    }
+
+    fn find_in(
+        &mut self,
+        scope: PathBuf,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let source = search::find_source(self.root.clone(), scope, search::FindOptions::default());
+        search::open_picker(
+            "Find in Files",
+            "Text to find (re: for regex, w: for whole words)",
+            &query,
+            source,
+            self.on_pick(cx),
+            window,
+            cx,
+        );
+    }
+
+    fn on_file_structure(
+        &mut self,
+        _: &FileStructure,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.editor.read(cx).active_tab() else {
+            return;
+        };
+        let grammar = tab
+            .language
+            .as_ref()
+            .map_or("text".to_string(), |l| l.grammar().to_string());
+        let text = tab.state.read(cx).value().to_string();
+        let path = tab.path.clone();
+        let symbols = Rc::new(std::cell::OnceCell::new());
+        let source: search::Source = Rc::new(move |query: String, cx: &mut App| {
+            let symbols: &Vec<outline::Symbol> =
+                symbols.get_or_init(|| outline::outline(&grammar, &text));
+            let rope = gpui_kit::component::input::Rope::from(text.as_str());
+            let query = query.to_lowercase();
+            let items = symbols
+                .iter()
+                .filter(|s| query.is_empty() || s.name.to_lowercase().contains(&query))
+                .map(|s| {
+                    let pos = rope.offset_to_position(s.name_start);
+                    PickerItem {
+                        label: format!(
+                            "{}{}",
+                            "  ".repeat(if query.is_empty() { s.depth } else { 0 }),
+                            s.name
+                        )
+                        .into(),
+                        detail: s.detail.clone().into(),
+                        highlights: Vec::new(),
+                        pick: Pick::Location {
+                            path: path.clone(),
+                            line: pos.line,
+                            column: pos.character,
+                        },
+                    }
+                })
+                .collect();
+            let _ = cx;
+            Task::ready(items)
+        });
+        search::open_picker(
+            "File Structure",
+            "Filter symbols",
+            "",
+            source,
+            self.on_pick(cx),
+            window,
+            cx,
+        );
+    }
+
+    fn on_run_task(&mut self, _: &RunTask, window: &mut Window, cx: &mut Context<Self>) {
+        let mut items: Vec<PickerItem> = Vec::new();
+        let mut all = Vec::new();
+        if let Some(task) = self.current_file_task(cx) {
+            all.push(task);
+        }
+        all.extend(self.tasks.iter().cloned());
+        for task in all {
+            items.push(PickerItem {
+                label: task.name.clone().into(),
+                detail: format!("{} · {}", task.group, task.command).into(),
+                highlights: Vec::new(),
+                pick: Pick::Task {
+                    cwd: Some(task.cwd_path(&self.root)),
+                    name: task.name,
+                    command: task.command,
+                },
+            });
+        }
+        let source = filtered_source(items);
+        search::open_picker(
+            "Run Task",
+            "Task name or command",
+            "",
+            source,
+            self.on_pick(cx),
+            window,
+            cx,
+        );
+    }
+
+    fn on_find_action(&mut self, _: &FindAction, window: &mut Window, cx: &mut Context<Self>) {
+        let mut items: Vec<PickerItem> = ACTIONS
+            .iter()
+            .map(|(id, label, keys)| PickerItem {
+                label: (*label).into(),
+                detail: (*keys).into(),
+                highlights: Vec::new(),
+                pick: Pick::Action(id),
+            })
+            .collect();
+        for task in self.tasks.iter() {
+            items.push(PickerItem {
+                label: format!("Run: {}", task.name).into(),
+                detail: task.group.clone().into(),
+                highlights: Vec::new(),
+                pick: Pick::Task {
+                    name: task.name.clone(),
+                    command: task.command.clone(),
+                    cwd: Some(task.cwd_path(&self.root)),
+                },
+            });
+        }
+        let source = filtered_source(items);
+        search::open_picker(
+            "Find Action",
+            "Action or task",
+            "",
+            source,
+            self.on_pick(cx),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn run_action(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match id {
+            "open-folder" => self.on_open_folder(&OpenFolder, window, cx),
+            "go-to-file" => self.on_go_to_file(&GoToFile, window, cx),
+            "recent-files" => self.on_recent_files(&RecentFiles, window, cx),
+            "find-in-files" => self.on_find_in_files(&FindInFiles, window, cx),
+            "file-structure" => self.on_file_structure(&FileStructure, window, cx),
+            "run-task" => self.on_run_task(&RunTask, window, cx),
+            "rerun" => self.on_rerun(&RerunTask, window, cx),
+            "run-file" => self.on_run_current_file(&RunCurrentFile, window, cx),
+            "rerun-last" => self.on_rerun_last(&RerunLast, window, cx),
+            "md-preview" => self
+                .editor
+                .update(cx, |editor, cx| editor.toggle_preview(window, cx)),
+            "run-context" => self.on_run_context(&RunContext, window, cx),
+            "run-file-tests" => self.on_run_file_tests(&RunFileTests, window, cx),
+            "run-project-tests" => self.on_run_project_tests(&RunProjectTests, window, cx),
+            "build" => self.on_build(&Build, window, cx),
+            "edit-tasks" => self.on_edit_tasks(&EditTasks, window, cx),
+            "toggle-project" => self.on_toggle_project(&ToggleProject, window, cx),
+            "toggle-structure" => self.on_toggle_structure(&ToggleStructure, window, cx),
+            "toggle-docs" => self.on_toggle_docs(&ToggleDocs, window, cx),
+            "toggle-terminal" => self.on_toggle_terminal(&ToggleTerminal, window, cx),
+            "toggle-git" => self.on_toggle_git(&ToggleGit, window, cx),
+            "debug" => self.on_debug(&debugger::Debug, window, cx),
+            "debug-resume" => self.on_resume(&debugger::Resume, window, cx),
+            "step-over" => self.on_step_over(&debugger::StepOver, window, cx),
+            "step-into" => self.on_step_into(&debugger::StepInto, window, cx),
+            "step-out" => self.on_step_out(&debugger::StepOut, window, cx),
+            "debug-stop" => self.on_stop_debug(&debugger::StopDebug, window, cx),
+            "toggle-breakpoint" => {
+                self.on_toggle_breakpoint(&debugger::ToggleBreakpoint, window, cx)
+            }
+            "toggle-debug" => self.on_toggle_debug_window(&debugger::ToggleDebugWindow, window, cx),
+            "listen-xdebug" => self.on_listen_xdebug(&debugger::ListenXdebug, window, cx),
+            "debug-config" => {
+                let path = self.root.join(debugger::DEBUG_FILE);
+                if !path.exists() {
+                    let _ = std::fs::create_dir_all(path.parent().unwrap_or(&self.root));
+                    let _ = std::fs::write(&path, DEBUG_TEMPLATE);
+                }
+                self.open_file(&path, window, cx);
+            }
+            "git-branches" => self.on_pick_branch(window, cx),
+            "git-new-branch" => self.on_new_branch(window, cx),
+            "git-fetch" => self.run_git("Fetching", git::fetch, window, cx),
+            "new-terminal" => self.on_new_terminal(&NewTerminal, window, cx),
+            "new-terminal-or-agent" => {
+                self.on_new_terminal_or_agent(&NewTerminalOrAgent, window, cx)
+            }
+            "toggle-search" => self.open_search(window, cx),
+            "toggle-notifications" => {
+                self.on_toggle_notifications(&ToggleNotifications, window, cx)
+            }
+            "toggle-agent-sessions" => {
+                self.on_toggle_agent_sessions(&ToggleAgentSessions, window, cx)
+            }
+            "toggle-databases" => self.on_toggle_databases(&ToggleDatabases, window, cx),
+            "run-sql" => self.on_run_sql(&RunSql, window, cx),
+            "toggle-containers" => self.on_toggle_containers(&ToggleContainers, window, cx),
+            "zoom-in" => self.on_zoom_in(&ZoomIn, window, cx),
+            "open-in-browser" => self.on_open_in_browser(&OpenInBrowser, window, cx),
+            "preview-in-browser" => self.on_preview_in_browser(&PreviewInBrowser, window, cx),
+            "zoom-out" => self.on_zoom_out(&ZoomOut, window, cx),
+            "reset-zoom" => self.on_reset_zoom(&ResetZoom, window, cx),
+            "find-usages" => self.show_locations(crate::lsp::LocationKind::Usages, window, cx),
+            "go-to-implementation" => {
+                self.show_locations(crate::lsp::LocationKind::Implementations, window, cx)
+            }
+            "go-to-type-declaration" => {
+                self.show_locations(crate::lsp::LocationKind::TypeDefinition, window, cx)
+            }
+            "rename-symbol" => self.on_rename_symbol(&crate::editor::RenameSymbol, window, cx),
+            "code-actions" => {
+                // The menu opens at the cursor, so the editor needs focus.
+                self.focus_editor(window, cx);
+                window.dispatch_action(Box::new(gpui_kit::component::input::ToggleCodeActions), cx);
+            }
+            "settings" => self.on_open_settings(&OpenSettings, window, cx),
+            "syntax-theme" => self.on_syntax_theme(window, cx),
+            "new-theme" => match crate::themes::write_template(cx) {
+                Ok(path) => {
+                    window.close_dialog(cx);
+                    self.open_file(&path, window, cx);
+                    window.push_notification("Change the colors and save: the theme applies right away. Pick it in Settings → Appearance → Interface theme.", cx);
+                }
+                Err(err) => {
+                    window.push_notification(format!("Could not write the theme: {err}"), cx)
+                }
+            },
+            "git-blame" | "git-rollback" | "git-get-from-branch" => {
+                let Some(path) = self.editor.read(cx).active_path().map(Path::to_path_buf) else {
+                    window.push_notification("Open a file first.", cx);
+                    return;
+                };
+                match id {
+                    "git-blame" => {
+                        let line = self
+                            .editor
+                            .read(cx)
+                            .active_tab()
+                            .map(|t| t.state.read(cx).cursor_position().line as usize);
+                        self.show_git_blame(path, line, window, cx);
+                    }
+                    "git-rollback" => self.on_git_rollback(path, window, cx),
+                    _ => self.on_get_from_branch(path, window, cx),
+                }
+            }
+            "themes-folder" => {
+                let dir = crate::themes::themes_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                crate::platform::open(&dir);
+            }
+            "format" => self.on_format(&crate::lsp::FormatDocument, window, cx),
+            "parameter-info" => {
+                let editor = self.editor.clone();
+                if let Some(id) = editor.read(cx).active_tab().map(|t| t.id) {
+                    self.lsp
+                        .update(cx, |lsp, cx| lsp.signature_help(&editor, id, true, cx));
+                }
+            }
+            "optimize-imports" => {
+                self.on_optimize_imports(&crate::editor::OptimizeImports, window, cx)
+            }
+            "auto-indent" => window.dispatch_action(Box::new(crate::editor::AutoIndentLines), cx),
+            "extensions-folder" => {
+                let dir = crate::settings::extensions_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                crate::platform::open(&dir);
+            }
+            "docs-manage" => {
+                self.right = Some(RightTool::Docs);
+                self.docs
+                    .update(cx, |docs, cx| docs.show_manager(window, cx));
+                cx.notify();
+            }
+            "docs-project" => {
+                let path = crate::docs::project_docs_path(&self.root);
+                if !path.exists() {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Err(err) = std::fs::write(&path, crate::docs::PROJECT_DOCS_TEMPLATE) {
+                        window.push_notification(format!("{}: {err}", path.display()), cx);
+                        return;
+                    }
+                }
+                self.open_file(&path, window, cx);
+            }
+            "docs-update" => {
+                self.docs.update(cx, |docs, cx| docs.update_all(window, cx));
+            }
+            "lsp-status" => self.open_settings_at(Page::LanguageServers, window, cx),
+            "agent" => self.on_pick_agent(window, cx),
+            "shortcuts" => crate::shortcuts::open(window, cx),
+            "licenses" => crate::licenses::open(window, cx),
+            "check-updates" => {
+                crate::update::check(true, cx);
+                self.open_settings_at(Page::About, window, cx);
+            }
+            "agents-settings" => self.open_settings_at(Page::Agents, window, cx),
+            "about" => self.open_settings_at(Page::About, window, cx),
+            "code-style-settings" => self.open_settings_at(Page::CodeStyle, window, cx),
+            "editor-settings" => self.open_settings_at(Page::Editor, window, cx),
+            "appearance-settings" => self.open_settings_at(Page::Appearance, window, cx),
+            "import-settings" => self.open_settings_at(Page::Import, window, cx),
+            "keymap-file" => {
+                let path = crate::keymap::keymap_path();
+                if !path.exists() {
+                    let _ = std::fs::create_dir_all(path.parent().unwrap_or(&path));
+                    let _ = std::fs::write(&path, crate::keymap::TEMPLATE);
+                }
+                self.open_file(&path, window, cx);
+            }
+            "project-code-style" => self.edit_project_code_style(window, cx),
+            "vcs-settings" => self.open_settings_at(Page::VersionControl, window, cx),
+            "debugger-settings" => self.open_settings_at(Page::Debugger, window, cx),
+            "rename-project" => self.rename_project(window, cx),
+            "reindex-project" => self.reindex_project(window, cx),
+            "close-project" => self.close_project(window, cx),
+            "refresh-tree" => self.project.update(cx, |project, cx| project.refresh(cx)),
+            "search-tree" => self.open_search(window, cx),
+            "local-history" => {
+                let path = self
+                    .editor
+                    .read(cx)
+                    .active_path()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.root.clone());
+                crate::local_history_view::open(self.root.clone(), path, window, cx);
+            }
+            "git-file-history" => {
+                if let Some(path) = self.editor.read(cx).active_path().map(Path::to_path_buf) {
+                    self.show_git_history(path, cx);
+                }
+            }
+            "git-file-diff" => {
+                if let Some(path) = self.editor.read(cx).active_path().map(Path::to_path_buf) {
+                    self.show_git_diff(&path, window, cx);
+                }
+            }
+            "extensions" => self.open_settings_at(Page::Extensions, window, cx),
+            "keymap" => self.open_settings_at(Page::Keymap, window, cx),
+            "docs-settings" => self.open_settings_at(Page::Documentation, window, cx),
+            "settings-file" => {
+                let path = Settings::ensure_file();
+                self.open_file(&path, window, cx);
+            }
+            "lsp-restart" => {
+                self.lsp.update(cx, |lsp, cx| lsp.restart_all(cx));
+                let editor = self.editor.clone();
+                let ids: Vec<u64> = editor.read(cx).tabs().iter().map(|t| t.id).collect();
+                for id in ids {
+                    self.lsp
+                        .update(cx, |lsp, cx| lsp.did_open(&editor, id, window, cx));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------ panels
+
+    fn on_open_folder(&mut self, _: &OpenFolder, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(mut paths))) = paths.await
+                && let Some(root) = paths.pop()
+            {
+                _ = this.update_in(cx, |this, window, cx| this.open_project(root, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Reads settings.toml again; the observer in `new` applies it.
+    fn reload_settings(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        cx.set_global(Settings::load());
+    }
+
+    fn on_syntax_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = Settings::global(cx).syntax_theme.clone();
+        let themes = crate::themes::syntax_themes();
+        let items: Vec<PickerItem> = crate::themes::choices(&themes)
+            .into_iter()
+            .map(|(name, detail)| PickerItem {
+                label: if name.eq_ignore_ascii_case(&current) {
+                    format!("{name}  ✓").into()
+                } else {
+                    name.clone().into()
+                },
+                detail: detail.into(),
+                highlights: Vec::new(),
+                pick: Pick::SyntaxTheme(name),
+            })
+            .collect();
+        let source = filtered_source(items);
+        search::open_picker(
+            "Syntax Theme",
+            "Scheme name",
+            "",
+            source,
+            self.on_pick(cx),
+            window,
+            cx,
+        );
+    }
+
+    fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_at(Page::About, window, cx);
+    }
+
+    fn open_settings_at(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        crate::settings_view::open(page, cx.entity().downgrade(), window, cx);
+    }
+
+    pub(crate) fn project_name(&self) -> &SharedString {
+        &self.project_name
+    }
+
+    pub(crate) fn lsp(&self) -> &Entity<LspStore> {
+        &self.lsp
+    }
+
+    pub(crate) fn docs(&self) -> &Entity<DocsPanel> {
+        &self.docs
+    }
+
+    pub(crate) fn tasks(&self) -> &Rc<Vec<TaskDef>> {
+        &self.tasks
+    }
+
+    /// Applies the settings global after it changed: theme, syntax colors,
+    /// fonts, and what open editors can change in place.
+    fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = Settings::global(cx).clone();
+        crate::themes::apply(&settings, Some(window), cx);
+        let problems = cx
+            .global_mut::<crate::languages::Languages>()
+            .set_associations(&settings.file_associations);
+        if !problems.is_empty() {
+            window.push_notification(format!("File associations: {}", problems.join("; ")), cx);
+        }
+        let retyped = self.editor.update(cx, |editor, cx| {
+            editor.apply_settings(&settings, window, cx);
+            editor.update_languages(cx)
+        });
+        // Files whose language changed go to that language's server.
+        let editor = self.editor.clone();
+        for id in retyped {
+            self.lsp
+                .update(cx, |lsp, cx| lsp.did_open(&editor, id, window, cx));
+        }
+        cx.notify();
+    }
+
+    fn on_toggle_project(
+        &mut self,
+        _: &ToggleProject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focused = self.project.focus_handle(cx).contains_focused(window, cx);
+        if self.left_open && self.left_tool == LeftTool::Project && focused {
+            self.left_open = false;
+            self.focus_editor(window, cx);
+        } else {
+            self.left_open = true;
+            self.left_tool = LeftTool::Project;
+            self.project.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Alt+3: the Search tool window, in place of the project tree.
+    fn on_toggle_search(&mut self, _: &ToggleSearch, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.tree_search.read(cx).input();
+        let focused = input.focus_handle(cx).contains_focused(window, cx);
+        if self.left_open && self.left_tool == LeftTool::Search && focused {
+            self.left_open = false;
+            self.focus_editor(window, cx);
+            cx.notify();
+        } else {
+            self.open_search(window, cx);
+        }
+    }
+
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.left_open = true;
+        self.left_tool = LeftTool::Search;
+        let input = self.tree_search.read(cx).input();
+        input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn toggle_right(&mut self, tool: RightTool, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = match tool {
+            RightTool::Structure => self.structure.focus_handle(cx).contains_focused(window, cx),
+            RightTool::Docs => self.docs.focus_handle(cx).contains_focused(window, cx),
+            RightTool::Notifications => self
+                .notifications
+                .focus_handle(cx)
+                .contains_focused(window, cx),
+            RightTool::Sessions => self
+                .agent_sessions
+                .focus_handle(cx)
+                .contains_focused(window, cx),
+            RightTool::Databases => self.databases.focus_handle(cx).contains_focused(window, cx),
+            RightTool::Containers => self
+                .containers
+                .focus_handle(cx)
+                .contains_focused(window, cx),
+        };
+        if self.right == Some(tool) && focused {
+            self.right = None;
+            self.focus_editor(window, cx);
+        } else {
+            self.right = Some(tool);
+            match tool {
+                RightTool::Structure => {
+                    let handle = self.structure.focus_handle(cx);
+                    handle.focus(window, cx);
+                }
+                RightTool::Docs => {
+                    let handle = self.docs.focus_handle(cx);
+                    handle.focus(window, cx);
+                }
+                RightTool::Notifications => {
+                    let handle = self.notifications.focus_handle(cx);
+                    handle.focus(window, cx);
+                    self.notifications
+                        .update(cx, |panel, cx| panel.mark_read(cx));
+                }
+                RightTool::Containers => {
+                    let handle = self.containers.focus_handle(cx);
+                    handle.focus(window, cx);
+                }
+                RightTool::Databases => {
+                    let handle = self.databases.focus_handle(cx);
+                    handle.focus(window, cx);
+                }
+                RightTool::Sessions => {
+                    let handle = self.agent_sessions.focus_handle(cx);
+                    handle.focus(window, cx);
+                    self.agent_sessions
+                        .update(cx, |panel, cx| panel.refresh(cx));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_toggle_structure(
+        &mut self,
+        _: &ToggleStructure,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_right(RightTool::Structure, window, cx);
+    }
+
+    fn on_toggle_docs(&mut self, _: &ToggleDocs, window: &mut Window, cx: &mut Context<Self>) {
+        // Look up the word under the cursor, like Quick Documentation.
+        let word = self.editor.read(cx).active_tab().and_then(|tab| {
+            let state = tab.state.read(cx);
+            let selected = state.selected_value().to_string();
+            if !selected.is_empty() && !selected.contains('\n') {
+                return Some(selected);
+            }
+            let word = state.text().word_at(state.cursor());
+            (!word.trim().is_empty()).then_some(word)
+        });
+        if self.right != Some(RightTool::Docs)
+            && let Some(word) = word
+        {
+            self.docs
+                .update(cx, |docs, cx| docs.search(&word, window, cx));
+        }
+        self.toggle_right(RightTool::Docs, window, cx);
+    }
+
+    fn on_toggle_terminal(
+        &mut self,
+        _: &ToggleTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focused = self.terminal.focus_handle(cx).contains_focused(window, cx);
+        if self.bottom_open && self.bottom_tool == BottomTool::Terminal && focused {
+            self.bottom_open = false;
+            self.focus_editor(window, cx);
+        } else {
+            self.bottom_open = true;
+            self.bottom_tool = BottomTool::Terminal;
+            if self.terminal.read(cx).is_empty() {
+                self.terminal.update(cx, |terminal, cx| {
+                    terminal.new_terminal(None, None, None, window, cx);
+                });
+            } else {
+                let handle = self.terminal.focus_handle(cx);
+                handle.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Ctrl+Shift+T: a picker with a plain terminal first and every coding
+    /// agent after it, so an agent starts from the keyboard.
+    fn on_new_terminal_or_agent(
+        &mut self,
+        _: &NewTerminalOrAgent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let agents = self.terminal.read(cx).agents();
+        // Right after startup the list may still be loading: look now.
+        if agents.is_empty() {
+            let options = crate::agents::Options::from_settings(Settings::global(cx));
+            cx.spawn_in(window, async move |this, cx| {
+                let agents = cx
+                    .background_spawn(async move { crate::agents::detect(&options) })
+                    .await;
+                _ = this.update_in(cx, |ws, window, cx| {
+                    ws.show_terminal_or_agent(&agents, window, cx)
+                });
+            })
+            .detach();
+            return;
+        }
+        self.show_terminal_or_agent(&agents, window, cx);
+    }
+
+    fn show_terminal_or_agent(
+        &mut self,
+        agents: &[crate::agents::Agent],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut items = vec![PickerItem {
+            label: "Terminal".into(),
+            detail: "A shell in the project folder".into(),
+            highlights: Vec::new(),
+            pick: Pick::Terminal,
+        }];
+        items.extend(agents.iter().map(|agent| PickerItem {
+            label: agent.name.clone().into(),
+            detail: match agent.source {
+                crate::agents::Source::Ollama => format!("Ollama · {}", agent.command).into(),
+                _ => agent.command.clone().into(),
+            },
+            highlights: Vec::new(),
+            pick: Pick::Agent {
+                name: agent.name.clone(),
+                command: agent.command.clone(),
+                env: agent.env.clone(),
+            },
+        }));
+        items.push(PickerItem {
+            label: "Configure Agents…".into(),
+            detail: "Settings → Coding Agents".into(),
+            highlights: Vec::new(),
+            pick: Pick::Action("agents-settings"),
+        });
+        let source = filtered_source(items);
+        search::open_picker(
+            "New Terminal or Coding Agent",
+            "Terminal or agent",
+            "",
+            source,
+            self.on_pick(cx),
+            window,
+            cx,
+        );
+    }
+
+    fn on_new_terminal(&mut self, _: &NewTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        self.bottom_open = true;
+        self.bottom_tool = BottomTool::Terminal;
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.new_terminal(None, None, None, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn on_select_in_project(
+        &mut self,
+        _: &SelectInProject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = self.editor.read(cx).active_path().map(Path::to_path_buf) {
+            self.left_open = true;
+            self.left_tool = LeftTool::Project;
+            self.project
+                .update(cx, |project, cx| project.reveal(&path, cx));
+            self.project.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Ctrl+Alt+L: the code style's formatter when it has one, else the
+    /// language server; with a selection, only the selected lines.
+    fn on_format(
+        &mut self,
+        _: &crate::lsp::FormatDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = self.editor.read(cx);
+        let Some(tab) = editor.active_tab() else {
+            return;
+        };
+        let (state, path, style) = (tab.state.clone(), tab.path.clone(), tab.style.clone());
+        let rows = editor.selected_rows(cx);
+        let options = lsp_types::FormattingOptions {
+            tab_size: style.indent_size.unwrap_or(Settings::global(cx).tab_size) as u32,
+            insert_spaces: !tab.hard_tabs,
+            trim_trailing_whitespace: style.trim_trailing_whitespace,
+            insert_final_newline: style.insert_final_newline,
+            ..Default::default()
+        };
+        if let Some(rows) = rows {
+            let done = self.lsp.update(cx, |lsp, cx| {
+                lsp.format_lines(state.clone(), &path, rows, options.clone(), window, cx)
+            });
+            if done.is_err() {
+                // No range formatting: fix the indentation at least.
+                window.dispatch_action(Box::new(crate::editor::AutoIndentLines), cx);
+            }
+            return;
+        }
+        match style.formatter.filter(|f| !f.trim().is_empty()) {
+            Some(formatter) => self.run_formatter(formatter, path, window, cx),
+            None => self
+                .lsp
+                .update(cx, |lsp, cx| lsp.format(state, &path, options, window, cx)),
+        }
+    }
+
+    fn run_formatter(
+        &mut self,
+        formatter: String,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor
+            .update(cx, |editor, cx| editor.save_active(window, cx));
+        let root = crate::code_style::project_root(&path, &self.root);
+        let tool = formatter
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        self.message = Some(format!("Formatting with {tool}…").into());
+        cx.notify();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let run_path = path.clone();
+            let result = cx
+                .background_spawn(async move {
+                    crate::code_style::run_formatter(&formatter, &run_path, &root)
+                })
+                .await;
+            _ = this.update_in(cx, |this, window, cx| {
+                this.message = None;
+                match result {
+                    Ok(()) => this
+                        .editor
+                        .update(cx, |editor, cx| editor.adopt_disk_text(&path, window, cx)),
+                    Err(err) => window.push_notification(err, cx),
+                }
+                cx.notify();
+            });
+        });
+        self._background.push(task);
+    }
+
+    fn on_optimize_imports(
+        &mut self,
+        _: &crate::editor::OptimizeImports,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.editor.read(cx).active_tab() else {
+            return;
+        };
+        let (state, path) = (tab.state.clone(), tab.path.clone());
+        self.lsp
+            .update(cx, |lsp, cx| lsp.organize_imports(state, &path, window, cx));
+    }
+
+    /// The active file, its editor, text and the cursor's byte offset.
+    fn cursor(
+        &self,
+        cx: &App,
+    ) -> Option<(
+        PathBuf,
+        Entity<gpui_kit::component::input::EditorState>,
+        gpui_kit::component::input::Rope,
+        usize,
+    )> {
+        let tab = self.editor.read(cx).active_tab()?;
+        let state = tab.state.read(cx);
+        let text = state.text().clone();
+        let offset = text.position_to_offset(&state.cursor_position());
+        Some((tab.path.clone(), tab.state.clone(), text, offset))
+    }
+
+    /// Shift+F6 in the editor: renames the symbol at the cursor in every file.
+    fn on_rename_symbol(
+        &mut self,
+        _: &crate::editor::RenameSymbol,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((path, _, text, offset)) = self.cursor(cx) else {
+            return;
+        };
+        let prepare = self.lsp.read(cx).prepare_rename(&path, &text, offset, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = prepare.await;
+            _ = this.update_in(cx, |ws, window, cx| match result {
+                Err(err) => window.push_notification(err, cx),
+                Ok(None) => window.push_notification("Nothing to rename here.", cx),
+                Ok(Some(old)) => {
+                    let this = cx.entity().downgrade();
+                    let current = old.clone();
+                    search::prompt_text(
+                        format!("Rename “{old}”"),
+                        old,
+                        window,
+                        cx,
+                        move |new_name, window, cx| {
+                            if new_name == current {
+                                return true;
+                            }
+                            let (path, text) = (path.clone(), text.clone());
+                            _ = this.update(cx, |ws, cx| {
+                                let task = ws.lsp.update(cx, |lsp, cx| {
+                                    lsp.rename(&path, &text, offset, new_name, cx)
+                                });
+                                cx.spawn_in(window, async move |_, cx| {
+                                    let result = task.await;
+                                    _ = cx.update(|window, cx| {
+                                        let message = match result {
+                                            Ok(s) => format!(
+                                                "Renamed: {} change{} in {} file{}.",
+                                                s.edits,
+                                                if s.edits == 1 { "" } else { "s" },
+                                                s.files,
+                                                if s.files == 1 { "" } else { "s" }
+                                            ),
+                                            Err(err) => format!("Rename failed: {err}"),
+                                        };
+                                        window.push_notification(message, cx);
+                                    });
+                                })
+                                .detach();
+                            });
+                            true
+                        },
+                    );
+                    let _ = ws;
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Alt+F7, Ctrl+Alt+B, Ctrl+Shift+B: usages, implementations or the type
+    /// of the symbol at the cursor; one result opens right away.
+    fn show_locations(
+        &mut self,
+        kind: crate::lsp::LocationKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::lsp::LocationKind;
+        let Some((path, _, text, offset)) = self.cursor(cx) else {
+            return;
+        };
+        let word = text
+            .word_range(offset)
+            .map(|r| text.slice(r).to_string())
+            .unwrap_or_default();
+        let task = self.lsp.read(cx).locations(kind, &path, &text, offset, cx);
+        let root = self.root.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            _ = this.update_in(cx, |ws, window, cx| {
+                let usages = match result {
+                    Ok(usages) => usages,
+                    Err(err) => {
+                        window.push_notification(err, cx);
+                        return;
+                    }
+                };
+                let what = match kind {
+                    LocationKind::Usages => "usages",
+                    LocationKind::Implementations => "implementations",
+                    LocationKind::TypeDefinition => "type declaration",
+                };
+                if usages.is_empty() {
+                    window.push_notification(format!("No {what} of “{word}” found."), cx);
+                    return;
+                }
+                if usages.len() == 1 && kind != LocationKind::Usages {
+                    let u = &usages[0];
+                    ws.open_at(&u.path.clone(), u.line, u.column, window, cx);
+                    return;
+                }
+                let mut files: Vec<&Path> = usages.iter().map(|u| u.path.as_path()).collect();
+                files.dedup();
+                let title = format!(
+                    "{} of “{word}”: {} in {} file{}",
+                    match kind {
+                        LocationKind::Usages => "Usages",
+                        LocationKind::Implementations => "Implementations",
+                        LocationKind::TypeDefinition => "Type declarations",
+                    },
+                    usages.len(),
+                    files.len(),
+                    if files.len() == 1 { "" } else { "s" }
+                );
+                let items: Vec<PickerItem> = usages
+                    .iter()
+                    .map(|u| {
+                        let rel = u
+                            .path
+                            .strip_prefix(&root)
+                            .unwrap_or(&u.path)
+                            .to_string_lossy()
+                            .to_string();
+                        PickerItem {
+                            label: format!("{rel}:{}", u.line + 1).into(),
+                            detail: u.preview.clone().into(),
+                            highlights: Vec::new(),
+                            pick: Pick::Location {
+                                path: u.path.clone(),
+                                line: u.line,
+                                column: u.column,
+                            },
+                        }
+                    })
+                    .collect();
+                search::open_picker(
+                    title,
+                    "Filter",
+                    "",
+                    filtered_source(items),
+                    ws.on_pick(cx),
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    fn on_focus_editor(&mut self, _: &FocusEditor, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_editor(window, cx);
+    }
+
+    // ------------------------------------------------------------ render
+
+    fn tool_header(
+        &self,
+        id: &'static str,
+        title: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+        on_hide: fn(&mut Self, &mut Window, &mut Context<Self>),
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .h(px(30.))
+            .flex_none()
+            .px_2()
+            .justify_between()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(title.into())
+            .child(
+                Button::new(id)
+                    .icon(IconName::Minus)
+                    .ghost()
+                    .xsmall()
+                    .tooltip("Hide")
+                    .on_click(cx.listener(move |this, _, window, cx| on_hide(this, window, cx))),
+            )
+    }
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
+        let recent: Vec<PathBuf> = Session::load()
+            .recent_projects
+            .into_iter()
+            .filter(|p| *p != self.root && p.exists())
+            .take(10)
+            .collect();
+        let project_menu = Button::new("project-menu")
+            .label(self.project_name.clone())
+            .ghost()
+            .small()
+            .dropdown_caret(true)
+            .dropdown_menu({
+                let this = this.clone();
+                move |menu, window, cx| {
+                    let item = |label: &str, f: MenuAction| {
+                        let this = this.clone();
+                        PopupMenuItem::new(label.to_string()).on_click(move |_, window, cx| {
+                            let f = f.clone();
+                            _ = this.update(cx, |ws, cx| f(ws, window, cx));
+                        })
+                    };
+                    let mut menu = menu
+                        .min_w(px(240.))
+                        .item(item(
+                            "Rename Project…",
+                            Rc::new(|ws, w, cx| ws.rename_project(w, cx)),
+                        ))
+                        .item(item(
+                            "Reindex Project",
+                            Rc::new(|ws, w, cx| ws.reindex_project(w, cx)),
+                        ))
+                        .item(item(
+                            "Project Code Style…",
+                            Rc::new(|ws, w, cx| ws.edit_project_code_style(w, cx)),
+                        ))
+                        .item(item(
+                            "Project Tasks…",
+                            Rc::new(|ws, w, cx| ws.on_edit_tasks(&EditTasks, w, cx)),
+                        ))
+                        .separator()
+                        .item(item(
+                            "Open Folder…",
+                            Rc::new(|ws, w, cx| ws.on_open_folder(&OpenFolder, w, cx)),
+                        ));
+                    if !recent.is_empty() {
+                        let this = this.clone();
+                        let recent = recent.clone();
+                        menu = menu.submenu("Recent Projects", window, cx, move |sub, _, _| {
+                            let session = Session::load();
+                            let mut sub = sub.scrollable(true).max_h(px(480.));
+                            for path in &recent {
+                                let (path, this) = (path.clone(), this.clone());
+                                let label = format!(
+                                    "{}   {}",
+                                    session.display_name(&path),
+                                    crate::projects::tilde(&path)
+                                );
+                                sub = sub.item(PopupMenuItem::new(label).on_click(
+                                    move |_, window, cx| {
+                                        _ = this.update(cx, |ws, cx| {
+                                            ws.open_project(path.clone(), window, cx)
+                                        });
+                                    },
+                                ));
+                            }
+                            sub
+                        });
+                    }
+                    menu.item(item(
+                        "Close Project",
+                        Rc::new(|ws, w, cx| ws.close_project(w, cx)),
+                    ))
+                }
+            });
+
+        let tasks = self.tasks.clone();
+        let run_label: SharedString = self
+            .last_task
+            .as_ref()
+            .map(|t| t.name.clone().into())
+            .unwrap_or_else(|| "Tasks".into());
+        let run_menu = Button::new("run-menu")
+            .label(run_label)
+            .icon(IconName::SquarePlay)
+            .ghost()
+            .small()
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(Anchor::TopRight, {
+                let this = this.clone();
+                move |menu, window, cx| {
+                    let mut menu = menu.scrollable(true).min_w(px(260.)).max_h(px(560.));
+                    let configure = this.clone();
+                    let configure =
+                        PopupMenuItem::new("Configure Tasks…").on_click(move |_, window, cx| {
+                            _ = configure
+                                .update(cx, |ws, cx| ws.open_settings_at(Page::Tasks, window, cx));
+                        });
+                    if tasks.is_empty() {
+                        return menu
+                            .item(PopupMenuItem::label("No tasks found"))
+                            .separator()
+                            .item(configure);
+                    }
+                    let search = this.clone();
+                    menu = menu
+                        .item(
+                            PopupMenuItem::new("Search Tasks…  (Alt+Shift+F10)").on_click(
+                                move |_, window, cx| {
+                                    _ = search
+                                        .update(cx, |ws, cx| ws.on_run_task(&RunTask, window, cx));
+                                },
+                            ),
+                        )
+                        .separator();
+                    let mut groups: Vec<(String, Vec<TaskDef>)> = Vec::new();
+                    for task in tasks.iter() {
+                        match groups.iter_mut().find(|(g, _)| *g == task.group) {
+                            Some((_, list)) => list.push(task.clone()),
+                            None => groups.push((task.group.clone(), vec![task.clone()])),
+                        }
+                    }
+                    // A long list gets one submenu per group, so it fits the window.
+                    let nested = tasks.len() > 20 && groups.len() > 1;
+                    for (ix, (group, list)) in groups.into_iter().enumerate() {
+                        if nested {
+                            let this = this.clone();
+                            menu = menu.submenu(
+                                format!("{group}  ({})", list.len()),
+                                window,
+                                cx,
+                                move |sub, _, _| {
+                                    let mut sub =
+                                        sub.scrollable(true).min_w(px(220.)).max_h(px(560.));
+                                    for task in &list {
+                                        sub = sub.item(task_menu_item(&this, task));
+                                    }
+                                    sub
+                                },
+                            );
+                        } else {
+                            if ix > 0 {
+                                menu = menu.separator();
+                            }
+                            menu = menu.item(PopupMenuItem::label(group));
+                            for task in &list {
+                                menu = menu.item(task_menu_item(&this, task));
+                            }
+                        }
+                    }
+                    menu.separator().item(configure)
+                }
+            });
+
+        let branch_menu = self.render_branch_menu(&this);
+        TitleBar::new().child(
+            h_flex()
+                .flex_1()
+                .h_full()
+                .justify_between()
+                .pr_2()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .pl_2()
+                                .pr_1()
+                                .child(img(crate::assets::LOGO).size(px(18.)).flex_none())
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(crate::APP_TITLE),
+                                ),
+                        )
+                        .child(project_menu),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .children(branch_menu)
+                        .child(run_menu)
+                        .child(
+                            Button::new("run-again")
+                                .icon(IconName::Play)
+                                .ghost()
+                                .small()
+                                .tooltip_with_action("Run", &RerunTask, Some(CONTEXT))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.on_rerun(&RerunTask, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("build")
+                                .icon(IconName::Hammer)
+                                .ghost()
+                                .small()
+                                .tooltip_with_action("Build", &Build, Some(CONTEXT))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.on_build(&Build, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("search")
+                                .icon(IconName::Search)
+                                .ghost()
+                                .small()
+                                .tooltip_with_action("Go to File", &GoToFile, Some(CONTEXT))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.on_go_to_file(&GoToFile, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("settings")
+                                .icon(IconName::Settings)
+                                .ghost()
+                                .small()
+                                .tooltip_with_action("Settings", &OpenSettings, Some(CONTEXT))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.on_open_settings(&OpenSettings, window, cx)
+                                })),
+                        ),
+                ),
+        )
+    }
+
+    fn stripe_button(
+        id: &'static str,
+        icon: IconName,
+        tooltip: &'static str,
+        action: &dyn Action,
+        on: bool,
+        cx: &mut Context<Self>,
+        f: fn(&mut Self, &mut Window, &mut Context<Self>),
+    ) -> Button {
+        Button::new(id)
+            .icon(icon)
+            .ghost()
+            .toggled(on)
+            .tooltip_with_action(tooltip, action, Some(CONTEXT))
+            .on_click(cx.listener(move |this, _, window, cx| f(this, window, cx)))
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let mut right = h_flex().gap_3();
+        let mut blame_note: Option<(String, String)> = None;
+        // An image's size and format are in its own toolbar.
+        if let Some(tab) = self.editor.read(cx).active_tab().filter(|t| !t.image_only) {
+            let state = tab.state.read(cx);
+            let pos = state.cursor_position();
+            if let Some((path, lines)) = &self.line_blame
+                && *path == tab.path
+                && !tab.dirty
+                && let Some(line) = lines.get(pos.line as usize)
+            {
+                blame_note = Some(if line.committed() {
+                    (
+                        format!("{}, {}", line.author, git::ago(line.time)),
+                        line.summary.clone(),
+                    )
+                } else {
+                    ("Not committed yet".to_string(), String::new())
+                });
+            }
+            let runtime = tab
+                .language
+                .as_ref()
+                .and_then(|l| self.runtimes.get(&l.id).cloned().flatten());
+            let schema = tab
+                .language
+                .as_ref()
+                .and_then(|l| self.schema_name(&tab.path, &l.id));
+            let selected = state.selected_range();
+            let mut position = format!("{}:{}", pos.line + 1, pos.character + 1);
+            if !selected.is_empty() {
+                let chars = state
+                    .text()
+                    .slice(selected.clone())
+                    .to_string()
+                    .chars()
+                    .count();
+                position.push_str(&format!(" ({chars} chars)"));
+            }
+            let indent = if tab.hard_tabs {
+                "Tab".to_string()
+            } else {
+                format!("{} spaces", Settings::global(cx).tab_size)
+            };
+            let lsp = tab
+                .language
+                .as_ref()
+                .and_then(|l| self.lsp.read(cx).server_label(&l.id));
+            right = right
+                .child(position)
+                .child(if tab.crlf { "CRLF" } else { "LF" })
+                .child("UTF-8")
+                .child(
+                    div()
+                        .id("status-indent")
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme.foreground))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_settings_at(Page::Editor, window, cx)
+                        }))
+                        .child(indent),
+                )
+                .child(
+                    tab.language
+                        .as_ref()
+                        .map_or("Plain Text", |l| l.display_name())
+                        .to_string(),
+                )
+                .when_some(runtime, |this, runtime| {
+                    let tip = format!("{}: {}", runtime.label, runtime.source);
+                    this.child(
+                        div()
+                            .id("status-runtime")
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                    .build(window, cx)
+                            })
+                            .child(runtime.label),
+                    )
+                })
+                .when_some(schema, |this, schema| {
+                    this.child(format!("Schema: {schema}"))
+                })
+                .when_some(lsp, |this, lsp| {
+                    this.child(
+                        div()
+                            .id("status-lsp")
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(theme.foreground))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_settings_at(Page::LanguageServers, window, cx)
+                            }))
+                            .child(lsp),
+                    )
+                });
+        }
+        let update = match crate::update::Updater::status(cx) {
+            crate::update::Status::Available(release) => {
+                Some(format!("Update to {}", release.version))
+            }
+            crate::update::Status::Ready(_) => Some("Restart to update".to_string()),
+            _ => None,
+        };
+        if let Some(label) = update {
+            right = right.child(
+                div()
+                    .id("status-update")
+                    .text_color(theme.primary)
+                    .cursor_pointer()
+                    .child(label)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_settings_at(Page::About, window, cx)
+                    })),
+            );
+        }
+        h_flex()
+            .h(px(24.))
+            .flex_none()
+            .px_2()
+            .justify_between()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.title_bar)
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(crate::projects::tilde(&self.root))
+                    .when(!self.frameworks.is_empty(), |this| {
+                        let names: Vec<&str> = self.frameworks.iter().map(|f| f.name()).collect();
+                        this.child(names.join(", "))
+                    })
+                    .when_some(self.message.clone(), |this, m| this.child(m))
+                    .when_some(self.docs.read(cx).status(), |this, m| this.child(m))
+                    .when_some(blame_note, |this, (who, summary)| {
+                        this.child(
+                            div()
+                                .id("status-blame")
+                                .max_w(px(420.))
+                                .truncate()
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(theme.foreground))
+                                .child(if summary.is_empty() {
+                                    who
+                                } else {
+                                    format!("{who} · {summary}")
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.run_action("git-blame", window, cx)
+                                })),
+                        )
+                    }),
+            )
+            .child(right)
+            .when(Settings::global(cx).zoom != 100, |this| {
+                this.child(
+                    div()
+                        .id("status-zoom")
+                        .ml_3()
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme.foreground))
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(
+                                "Zoom: click for 100% (Ctrl+0)",
+                            )
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.on_reset_zoom(&ResetZoom, window, cx)
+                        }))
+                        .child(format!("{}%", Settings::global(cx).zoom)),
+                )
+            })
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let left_open = self.left_open;
+        let left_tool = self.left_tool;
+        let right = self.right;
+        let bottom_open = self.bottom_open;
+
+        let left_stripe = v_flex()
+            .w(rems(2.75))
+            .h_full()
+            .flex_none()
+            .items_center()
+            .py_1()
+            .gap_1()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.title_bar)
+            .child(Self::stripe_button(
+                "stripe-project",
+                IconName::FolderTree,
+                "Project",
+                &ToggleProject,
+                left_open && left_tool == LeftTool::Project,
+                cx,
+                |this, window, cx| this.on_toggle_project(&ToggleProject, window, cx),
+            ))
+            .child(Self::stripe_button(
+                "stripe-search",
+                IconName::Search,
+                "Search",
+                &ToggleSearch,
+                left_open && left_tool == LeftTool::Search,
+                cx,
+                |this, window, cx| this.on_toggle_search(&ToggleSearch, window, cx),
+            ))
+            .child(div().flex_1())
+            .child(Self::stripe_button(
+                "stripe-git",
+                IconName::GitGraph,
+                "Git",
+                &ToggleGit,
+                bottom_open && self.bottom_tool == BottomTool::Git,
+                cx,
+                |this, window, cx| this.on_toggle_git(&ToggleGit, window, cx),
+            ))
+            .child(Self::stripe_button(
+                "stripe-debug",
+                IconName::Bug,
+                "Debug",
+                &debugger::ToggleDebugWindow,
+                bottom_open && self.bottom_tool == BottomTool::Debug,
+                cx,
+                |this, window, cx| {
+                    this.on_toggle_debug_window(&debugger::ToggleDebugWindow, window, cx)
+                },
+            ))
+            .child(Self::stripe_button(
+                "stripe-terminal",
+                IconName::SquareTerminal,
+                "Terminal",
+                &ToggleTerminal,
+                bottom_open && self.bottom_tool == BottomTool::Terminal,
+                cx,
+                |this, window, cx| this.on_toggle_terminal(&ToggleTerminal, window, cx),
+            ));
+
+        let right_stripe = v_flex()
+            .w(rems(2.75))
+            .h_full()
+            .flex_none()
+            .items_center()
+            .py_1()
+            .gap_1()
+            .border_l_1()
+            .border_color(theme.border)
+            .bg(theme.title_bar)
+            .child(Self::stripe_button(
+                "stripe-structure",
+                IconName::ListTree,
+                "Structure",
+                &ToggleStructure,
+                right == Some(RightTool::Structure),
+                cx,
+                |this, window, cx| this.on_toggle_structure(&ToggleStructure, window, cx),
+            ))
+            .child(Self::stripe_button(
+                "stripe-docs",
+                IconName::BookOpen,
+                "Documentation",
+                &ToggleDocs,
+                right == Some(RightTool::Docs),
+                cx,
+                |this, window, cx| this.on_toggle_docs(&ToggleDocs, window, cx),
+            ))
+            .child(Self::stripe_button(
+                "stripe-agent-sessions",
+                IconName::Bot,
+                "Agent Sessions",
+                &ToggleAgentSessions,
+                right == Some(RightTool::Sessions),
+                cx,
+                |this, window, cx| this.on_toggle_agent_sessions(&ToggleAgentSessions, window, cx),
+            ))
+            .child(Self::stripe_button(
+                "stripe-databases",
+                IconName::Database,
+                "Databases",
+                &ToggleDatabases,
+                right == Some(RightTool::Databases),
+                cx,
+                |this, window, cx| this.on_toggle_databases(&ToggleDatabases, window, cx),
+            ))
+            .child(Self::stripe_button(
+                "stripe-containers",
+                IconName::Container,
+                "Containers",
+                &ToggleContainers,
+                right == Some(RightTool::Containers),
+                cx,
+                |this, window, cx| this.on_toggle_containers(&ToggleContainers, window, cx),
+            ))
+            .child(div().flex_1())
+            .child({
+                let unread = self.notifications.read(cx).unread();
+                div()
+                    .relative()
+                    .child(Self::stripe_button(
+                        "stripe-notifications",
+                        IconName::Bell,
+                        "Notifications",
+                        &ToggleNotifications,
+                        right == Some(RightTool::Notifications),
+                        cx,
+                        |this, window, cx| {
+                            this.on_toggle_notifications(&ToggleNotifications, window, cx)
+                        },
+                    ))
+                    .when(unread > 0, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top(px(1.))
+                                .right(px(1.))
+                                .min_w(px(14.))
+                                .h(px(14.))
+                                .px(px(3.))
+                                .rounded_full()
+                                .bg(theme.danger)
+                                .text_color(theme.danger_foreground)
+                                .text_size(px(9.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(if unread > 9 {
+                                    "9+".to_string()
+                                } else {
+                                    unread.to_string()
+                                }),
+                        )
+                    })
+            });
+
+        let left_title = match left_tool {
+            LeftTool::Project => "Project",
+            LeftTool::Search => "Search",
+        };
+        let project_tool = v_flex()
+            .size_full()
+            .child(
+                self.tool_header("hide-project", left_title, cx, |this, window, cx| {
+                    this.left_open = false;
+                    this.focus_editor(window, cx);
+                    cx.notify();
+                }),
+            )
+            .map(|this| match left_tool {
+                LeftTool::Project => {
+                    this.child(div().flex_1().min_h_0().child(self.project.clone()))
+                }
+                LeftTool::Search => this
+                    .child(
+                        self.tree_search
+                            .update(cx, |search, cx| search.render_bar(cx).into_any_element()),
+                    )
+                    .child(div().flex_1().min_h_0().child(self.tree_search.clone())),
+            });
+
+        let right_tool = right.map(|tool| {
+            let (title, body): (&str, AnyView) = match tool {
+                RightTool::Structure => ("Structure", self.structure.clone().into()),
+                RightTool::Docs => ("Documentation", self.docs.clone().into()),
+                RightTool::Notifications => ("Notifications", self.notifications.clone().into()),
+                RightTool::Sessions => ("Agent Sessions", self.agent_sessions.clone().into()),
+                RightTool::Databases => ("Databases", self.databases.clone().into()),
+                RightTool::Containers => ("Containers", self.containers.clone().into()),
+            };
+            v_flex()
+                .size_full()
+                .child(
+                    self.tool_header("hide-right", title, cx, |this, window, cx| {
+                        this.right = None;
+                        this.focus_editor(window, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(div().flex_1().min_h_0().child(body))
+        });
+
+        let center = h_resizable("workspace-columns")
+            .when(left_open, |this| {
+                this.child(
+                    resizable_panel()
+                        .size(px(280.))
+                        .size_range(px(160.)..px(640.))
+                        .child(project_tool),
+                )
+            })
+            .child(
+                resizable_panel()
+                    .size_range(px(240.)..Pixels::MAX)
+                    .child(self.editor.clone()),
+            )
+            .when_some(right_tool, |this, tool| {
+                this.child(
+                    resizable_panel()
+                        .size(px(340.))
+                        .size_range(px(200.)..px(900.))
+                        .child(tool),
+                )
+            });
+
+        let bottom: AnyView = match self.bottom_tool {
+            BottomTool::Terminal => self.terminal.clone().into(),
+            BottomTool::Git => self.git_panel.clone().into(),
+            BottomTool::Debug => self.debugger.clone().into(),
+        };
+        let main = v_resizable("workspace-rows")
+            .child(
+                resizable_panel()
+                    .size_range(px(120.)..Pixels::MAX)
+                    .child(center),
+            )
+            .when(bottom_open, |this| {
+                this.child(
+                    resizable_panel()
+                        .size(px(300.))
+                        .size_range(px(100.)..px(1200.))
+                        .child(bottom),
+                )
+            });
+
+        let _ = window;
+        v_flex()
+            .id("workspace")
+            .key_context(CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_open_folder))
+            .on_action(cx.listener(Self::on_go_to_file))
+            .on_action(cx.listener(Self::on_recent_files))
+            .on_action(cx.listener(Self::on_find_in_files))
+            .on_action(cx.listener(Self::on_file_structure))
+            .on_action(cx.listener(Self::on_find_action))
+            .on_action(cx.listener(Self::on_run_task))
+            .on_action(cx.listener(Self::on_rerun))
+            .on_action(cx.listener(Self::on_rerun_last))
+            .on_action(cx.listener(Self::on_run_current_file))
+            .on_action(cx.listener(Self::on_run_context))
+            .on_action(cx.listener(Self::on_run_file_tests))
+            .on_action(cx.listener(Self::on_run_project_tests))
+            .on_action(cx.listener(Self::on_run_named))
+            .on_action(cx.listener(Self::on_build))
+            .on_action(cx.listener(Self::on_toggle_project))
+            .on_action(cx.listener(Self::on_toggle_search))
+            .on_action(cx.listener(Self::on_toggle_structure))
+            .on_action(cx.listener(Self::on_toggle_docs))
+            .on_action(cx.listener(Self::on_toggle_terminal))
+            .on_action(cx.listener(Self::on_toggle_git))
+            .on_action(cx.listener(Self::on_debug))
+            .on_action(cx.listener(Self::on_resume))
+            .on_action(cx.listener(Self::on_step_over))
+            .on_action(cx.listener(Self::on_step_into))
+            .on_action(cx.listener(Self::on_step_out))
+            .on_action(cx.listener(Self::on_stop_debug))
+            .on_action(cx.listener(Self::on_listen_xdebug))
+            .on_action(cx.listener(Self::on_toggle_breakpoint))
+            .on_action(cx.listener(Self::on_toggle_debug_window))
+            .on_action(cx.listener(Self::on_new_terminal))
+            .on_action(cx.listener(Self::on_new_terminal_or_agent))
+            .on_action(cx.listener(Self::on_toggle_notifications))
+            .on_action(cx.listener(Self::on_toggle_agent_sessions))
+            .on_action(cx.listener(Self::on_run_sql))
+            .on_action(cx.listener(Self::on_toggle_databases))
+            .on_action(cx.listener(Self::on_toggle_containers))
+            .on_action(cx.listener(Self::on_zoom_in))
+            .on_action(cx.listener(Self::on_open_in_browser))
+            .on_action(cx.listener(Self::on_preview_in_browser))
+            .on_action(cx.listener(Self::on_zoom_out))
+            .on_action(cx.listener(Self::on_reset_zoom))
+            .on_action(cx.listener(Self::on_select_in_project))
+            .on_action(cx.listener(Self::on_focus_editor))
+            .on_action(cx.listener(Self::on_open_settings))
+            .on_action(
+                cx.listener(|_, _: &ShowShortcuts, window, cx| crate::shortcuts::open(window, cx)),
+            )
+            .on_action(cx.listener(Self::on_edit_tasks))
+            .on_action(cx.listener(Self::on_format))
+            .on_action(cx.listener(Self::on_optimize_imports))
+            .on_action(cx.listener(Self::on_rename_symbol))
+            .on_action(
+                cx.listener(|this, _: &crate::editor::FindUsages, window, cx| {
+                    this.show_locations(crate::lsp::LocationKind::Usages, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::editor::ParameterInfo, _, cx| {
+                    let editor = this.editor.clone();
+                    if let Some(id) = editor.read(cx).active_tab().map(|t| t.id) {
+                        this.lsp
+                            .update(cx, |lsp, cx| lsp.signature_help(&editor, id, true, cx));
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::editor::GoToImplementation, window, cx| {
+                    this.show_locations(crate::lsp::LocationKind::Implementations, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::editor::GoToTypeDeclaration, window, cx| {
+                    this.show_locations(crate::lsp::LocationKind::TypeDefinition, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::editor::ShowLocalHistory, window, cx| {
+                    this.run_action("local-history", window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::editor::ShowGitHistory, window, cx| {
+                    this.run_action("git-file-history", window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::editor::ShowGitDiff, window, cx| {
+                    this.run_action("git-file-diff", window, cx)
+                }),
+            )
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(self.render_title_bar(cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(left_stripe)
+                    .child(div().flex_1().min_w_0().h_full().child(main))
+                    .child(right_stripe),
+            )
+            .child(self.render_status_bar(cx))
+    }
+}
+
+fn task_menu_item(workspace: &WeakEntity<Workspace>, task: &TaskDef) -> PopupMenuItem {
+    let workspace = workspace.clone();
+    let task = task.clone();
+    PopupMenuItem::new(task.name.clone()).on_click(move |_, window, cx| {
+        let task = task.clone();
+        _ = workspace.update(cx, |ws, cx| ws.run_task(task, window, cx));
+    })
+}
+
+fn menu_item(
+    workspace: &WeakEntity<Workspace>,
+    label: impl Into<SharedString>,
+    f: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+) -> PopupMenuItem {
+    let workspace = workspace.clone();
+    PopupMenuItem::new(label.into()).on_click(move |_, window, cx| {
+        _ = workspace.update(cx, |ws, cx| f(ws, window, cx));
+    })
+}
+
+/// Items filtered by every word of the query.
+fn filtered_source(items: Vec<PickerItem>) -> search::Source {
+    let items = Rc::new(items);
+    Rc::new(move |query: String, _: &mut App| {
+        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        let filtered = items
+            .iter()
+            .filter(|item| {
+                let hay = format!("{} {}", item.label, item.detail).to_lowercase();
+                words.iter().all(|w| hay.contains(w.as_str()))
+            })
+            .cloned()
+            .collect();
+        Task::ready(filtered)
+    })
+}
+
+/// (id, label, shortcut) for Find Action.
+/// A new project's `.devixar/debug.toml`.
+const DEBUG_TEMPLATE: &str = "# Debugging settings for this project.\n\
+\n\
+[xdebug]\n\
+# Where PHP's files are on the server or in the container (left) and in\n\
+# this project (right). DDEV projects map /var/www/html to the project\n\
+# without this.\n\
+# path_mappings = { \"/var/www/html\" = \".\" }\n";
+
+pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
+    ("go-to-file", "Go to File…", "Ctrl+Shift+N"),
+    ("recent-files", "Recent Files", "Ctrl+E"),
+    ("find-in-files", "Find in Files…", "Ctrl+Shift+F"),
+    ("search-tree", "Search in Project Tree", ""),
+    ("code-style-settings", "Settings: Code Style", ""),
+    ("editor-settings", "Settings: Editor (File Types)", ""),
+    (
+        "import-settings",
+        "Import Settings from JetBrains or VS Code…",
+        "",
+    ),
+    ("keymap-file", "Edit keymap.toml", ""),
+    (
+        "project-code-style",
+        "Project Code Style (.devixar/code_style.toml)",
+        "",
+    ),
+    (
+        "vcs-settings",
+        "Settings: Version Control (Local History)",
+        "",
+    ),
+    ("rename-project", "Rename Project…", ""),
+    ("reindex-project", "Reindex Project", ""),
+    ("close-project", "Close Project", ""),
+    ("format", "Reformat Code", "Ctrl+Alt+L"),
+    ("parameter-info", "Parameter Info", "Ctrl+P"),
+    ("optimize-imports", "Optimize Imports", "Ctrl+Alt+O"),
+    ("auto-indent", "Auto-Indent Lines", "Ctrl+Alt+I"),
+    ("local-history", "Local History of Current File…", ""),
+    ("git-file-history", "Git: History of Current File", ""),
+    ("git-file-diff", "Git: Changes in Current File", ""),
+    ("file-structure", "File Structure", "Ctrl+F12"),
+    ("run-task", "Run Task…", "Alt+Shift+F10"),
+    ("rerun", "Run", "Shift+F10"),
+    ("rerun-last", "Rerun Last Task", "Ctrl+F5"),
+    (
+        "run-context",
+        "Run Test at Cursor (or Current File)",
+        "Ctrl+Shift+F10",
+    ),
+    ("run-file-tests", "Run Tests for Current File", ""),
+    ("run-project-tests", "Run Project Tests", ""),
+    ("run-file", "Run Current File", ""),
+    ("md-preview", "Markdown: Toggle Preview", "Ctrl+Shift+M"),
+    ("build", "Build", "Ctrl+F9"),
+    ("edit-tasks", "Edit Project Tasks (tasks.toml)", ""),
+    ("toggle-project", "Project Tool Window", "Alt+1"),
+    ("toggle-structure", "Structure Tool Window", "Alt+7"),
+    ("toggle-docs", "Documentation Tool Window", "Alt+8"),
+    ("toggle-terminal", "Terminal Tool Window", "Alt+F12"),
+    ("toggle-git", "Git Tool Window", "Alt+9"),
+    ("debug", "Debug (test or program at the cursor)", "Shift+F9"),
+    ("debug-resume", "Debug: Resume Program", "F9"),
+    ("step-over", "Debug: Step Over", "F8"),
+    ("step-into", "Debug: Step Into", "F7"),
+    ("step-out", "Debug: Step Out", "Shift+F8"),
+    ("debug-stop", "Debug: Stop", "Ctrl+F2"),
+    ("toggle-breakpoint", "Toggle Line Breakpoint", "Ctrl+F8"),
+    ("toggle-debug", "Debug Tool Window", "Alt+5"),
+    (
+        "listen-xdebug",
+        "Start/Stop Listening for PHP Debug Connections",
+        "",
+    ),
+    (
+        "debug-config",
+        "Edit Project Debug Settings (debug.toml)",
+        "",
+    ),
+    ("debugger-settings", "Settings: Debugger", ""),
+    ("git-branches", "Git: Branches…", ""),
+    ("git-new-branch", "Git: New Branch…", ""),
+    ("git-fetch", "Git: Fetch", ""),
+    (
+        "docs-project",
+        "Edit Project Documentation Settings (docs.toml)",
+        "",
+    ),
+    (
+        "new-terminal-or-agent",
+        "New Terminal or Coding Agent…",
+        "Ctrl+Shift+T",
+    ),
+    ("new-terminal", "New Terminal Tab", ""),
+    ("toggle-search", "Search Tool Window", "Alt+3"),
+    ("toggle-notifications", "Notifications Tool Window", ""),
+    ("toggle-agent-sessions", "Agent Sessions Tool Window", ""),
+    ("toggle-databases", "Databases Tool Window", ""),
+    ("run-sql", "Run SQL Statement", "Ctrl+Enter"),
+    ("toggle-containers", "Containers Tool Window", ""),
+    ("preview-in-browser", "Preview in Browser", "Alt+F2"),
+    ("open-in-browser", "Open in Browser", ""),
+    ("zoom-in", "Zoom In", "Ctrl+="),
+    ("zoom-out", "Zoom Out", "Ctrl+-"),
+    ("reset-zoom", "Reset Zoom", "Ctrl+0"),
+    ("find-usages", "Find Usages", "Alt+F7"),
+    ("rename-symbol", "Rename Symbol…", "Shift+F6"),
+    (
+        "code-actions",
+        "Quick Fixes and Refactorings (Show Context Actions)",
+        "Alt+Enter",
+    ),
+    ("go-to-implementation", "Go to Implementation", "Ctrl+Alt+B"),
+    (
+        "go-to-type-declaration",
+        "Go to Type Declaration",
+        "Ctrl+Shift+B",
+    ),
+    ("agent", "Start Coding Agent…", ""),
+    ("agents-settings", "Settings: Coding Agents", ""),
+    ("about", "About Devixar", ""),
+    ("check-updates", "Check for Updates", ""),
+    ("licenses", "Open-Source Licenses", ""),
+    ("open-folder", "Open Folder…", ""),
+    ("settings", "Settings…", "Ctrl+Alt+S"),
+    ("shortcuts", "Keyboard Shortcuts", "F1"),
+    ("settings-file", "Edit settings.toml", ""),
+    ("keymap", "Keymap", ""),
+    ("syntax-theme", "Syntax Theme…", ""),
+    ("new-theme", "Create Theme…", ""),
+    ("appearance-settings", "Settings: Appearance", ""),
+    ("git-blame", "Git: Annotate with Git Blame", ""),
+    ("git-rollback", "Git: Rollback Current File…", ""),
+    (
+        "git-get-from-branch",
+        "Git: Get Current File from Branch…",
+        "",
+    ),
+    ("themes-folder", "Open Themes Folder", ""),
+    ("docs-manage", "Documentation: Manage Docsets…", ""),
+    ("docs-update", "Documentation: Update All Now", ""),
+    ("docs-settings", "Documentation: Settings", ""),
+    ("lsp-status", "Language Servers: Status", ""),
+    ("lsp-restart", "Language Servers: Restart", ""),
+    ("extensions", "Extensions", ""),
+    ("extensions-folder", "Open Extensions Folder", ""),
+    ("refresh-tree", "Reload Project Tree", ""),
+];
+
+fn read_branch(root: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(root.join(".git/HEAD")).ok()?;
+    let head = head.trim();
+    match head.strip_prefix("ref: refs/heads/") {
+        Some(branch) => Some(branch.to_string()),
+        None => Some(head.chars().take(8).collect()),
+    }
+}

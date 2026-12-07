@@ -1,0 +1,5 @@
+/target
+/.idea/
+*.partial/
+/site/target
+/_site

@@ -1,0 +1,95 @@
+# Keymap
+
+The default shortcuts are those of JetBrains IDEs (their Linux/Windows
+keymap), so they carry over for anyone switching. **F1** shows them all in a
+searchable popup, with your own shortcuts included.
+
+| Action | Keys |
+| --- | --- |
+| Go to File | Ctrl+Shift+N |
+| Recent Files | Ctrl+E |
+| Find in Files | Ctrl+Shift+F |
+| File Structure popup | Ctrl+F12 |
+| Find Action | Ctrl+Shift+A |
+| Run Task… | Alt+Shift+F10 |
+| Run (last task while it fits the open file, else the file's run task) | Shift+F10 |
+| Rerun last task | Ctrl+F5 |
+| Run test at cursor, else the file's tests, else the file | Ctrl+Shift+F10 |
+| Build (the open file's project part) | Ctrl+F9 |
+| Project / Search / Structure / Documentation | Alt+1 / Alt+3 / Alt+7 / Alt+8 |
+| Terminal / new terminal or coding agent | Alt+F12 / Ctrl+Shift+T |
+| Git (changes and log) | Alt+9 |
+| Next / previous terminal tab, close it | Ctrl+PgDn / Ctrl+PgUp, Ctrl+F4 |
+| Select file in project tree | Alt+F1 |
+| Save / save all | Ctrl+S / Ctrl+Shift+S |
+| Close tab | Ctrl+F4, Ctrl+W |
+| Next / previous tab | Alt+Right / Alt+Left |
+| Comment line / block | Ctrl+/ / Ctrl+Shift+/ |
+| Duplicate line, delete line | Ctrl+D, Ctrl+Y |
+| Move line up / down | Alt+Shift+Up / Down |
+| Go to line | Ctrl+G |
+| Find / replace in file | Ctrl+F / Ctrl+R |
+| Completion | Ctrl+Space |
+| Quick documentation (language server) | Ctrl+Q |
+| Parameter info (VS Code preset: Ctrl+Shift+Space) | Ctrl+P |
+| Run the SQL statement at the caret (`.sql` files) | Ctrl+Enter |
+| Markdown preview: editor, side by side, preview only | Ctrl+Shift+M |
+| Preview an HTML page in the browser | Alt+F2 |
+| Zoom in / out / back to 100% | Ctrl+= / Ctrl+- / Ctrl+0 |
+| In an image: zoom in / out, fit to the tab, actual size | Ctrl+= / Ctrl+-, Ctrl+0, Ctrl+1 |
+| Go to definition | Ctrl+B, F12, Ctrl+click |
+| Go to implementation / type declaration | Ctrl+Alt+B / Ctrl+Shift+B |
+| Find usages | Alt+F7 |
+| Rename symbol | Shift+F6 |
+| Quick fixes and refactorings | Alt+Enter, Ctrl+. |
+| Reformat code (file, or the selected lines) | Ctrl+Alt+L |
+| Optimize imports | Ctrl+Alt+O |
+| Auto-indent lines | Ctrl+Alt+I |
+| Debug the test or program at the cursor | Shift+F9 |
+| Step over / into / out | F8 / F7 / Shift+F8 |
+| Resume / stop | F9 / Ctrl+F2 |
+| Toggle breakpoint | Ctrl+F8, or click the gutter |
+| Debug tool window | Alt+5 |
+| Settings | Ctrl+Alt+S |
+| Keyboard shortcuts | F1 |
+
+In the project tree: arrows to move and expand, Enter to open, F4 to open,
+Delete to move to trash, Shift+F6 to rename, Escape back to the editor.
+
+## Without a mouse
+
+Everything can be reached from the keyboard:
+
+- **Find Action** (Ctrl+Shift+A) lists every command, including those in the
+  title bar's menus: Run Task…, Git: Branches…, Rename Project…, Start Coding
+  Agent…, Settings pages, About.
+- **Tool windows**: Alt+1, Alt+3, Alt+5, Alt+7, Alt+8, Alt+9 and Alt+F12 open a tool
+  window and move the focus there; pressed again in it, they hide it. Escape
+  goes back to the editor from every tool window except the terminal, where
+  Escape belongs to the program running in it.
+- **Lists**: the project tree, the Structure filter, the search bar, pickers
+  and the licenses list move with Up/Down and open with Enter.
+- **Pickers and dialogs** close with Escape.
+
+## Your own shortcuts
+
+Your own shortcuts go in `~/.config/devixar/keymap.toml` (Settings → Keymap
+→ "Edit keymap.toml"); they are added to the default ones, and saving the
+file applies them. `preset = "vscode"` adds VS Code's shortcuts (Ctrl+P,
+Ctrl+Shift+P, F2 to rename, Shift+F12 for usages, Ctrl+. for quick fixes, …)
+as well.
+
+```toml
+preset = "default"
+
+[bindings]
+go-to-file = "ctrl-p"
+format = ["ctrl-alt-l", "ctrl-shift-i"]
+```
+
+The command ids are listed in Settings → Keymap. A shortcut for a project
+task goes in the task itself (`key` in [`.devixar/tasks.toml`](tasks.md#project-tasks)).
+
+Shortcuts from JetBrains IDEs and VS Code can also be
+[imported](import.md). On macOS and Windows the file is in a different
+folder; see [Settings](settings.md#where-files-are-kept).

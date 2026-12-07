@@ -1,0 +1,596 @@
+name: Release
+
+# Builds Devixar's packages and publishes them as a GitHub release (docs/releasing.md):
+#
+# - main → a draft release vX.Y.Z (the version in Cargo.toml) with that version's CHANGELOG.md
+#   section as notes. Publishing the draft releases it, and installed apps update from it: they
+#   read latest.json from the latest published release. A push to main whose version is published
+#   already builds nothing.
+# - develop → the `dev` pre-release (tag `dev`, replaced by every push), version
+#   X.Y.Z-dev.<run number>. No latest.json: dev builds are installed by hand, never offered as
+#   updates.
+# - Run workflow (workflow_dispatch) does the same for main or develop.
+#
+# The build jobs only build; the last job signs every asset with minisign (<asset>.minisig, from
+# the MINISIGN_SECRET_KEY secret), writes latest.json and makes the release, so a release appears
+# whole or not at all.
+#
+# Asset names are fixed: the in-app updater (src/update.rs) and latest.json's platform keys
+# depend on them.
+
+on:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  # A newer dev build replaces the one in progress; releases finish.
+  cancel-in-progress: ${{ github.ref == 'refs/heads/develop' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      channel: ${{ steps.plan.outputs.channel }}
+      version: ${{ steps.plan.outputs.version }}
+      base_version: ${{ steps.plan.outputs.base_version }}
+      package_version: ${{ steps.plan.outputs.package_version }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # version: in asset names; base_version: X.Y.Z, for the MSI and Info.plist (numbers only);
+      # package_version: the deb/rpm version, where ~ sorts a dev build before its release.
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if ! [[ $base =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::error::the version in Cargo.toml must be X.Y.Z (the MSI takes nothing else), not '$base'"
+            exit 1
+          fi
+          if (( 10#${BASH_REMATCH[1]} > 255 || 10#${BASH_REMATCH[2]} > 255 || 10#${BASH_REMATCH[3]} > 65535 )); then
+            echo "::error::$base is beyond Windows Installer's limits (255.255.65535)"
+            exit 1
+          fi
+          case "$GITHUB_REF_NAME" in
+            main) channel=stable version=$base package_version=$base tag=v$base ;;
+            develop)
+              channel=dev tag=dev
+              version=$base-dev.$GITHUB_RUN_NUMBER package_version=$base~dev.$GITHUB_RUN_NUMBER ;;
+            *) echo "::error::releases come from main (stable) and develop (dev), not '$GITHUB_REF_NAME'"; exit 1 ;;
+          esac
+          if [ "$channel" = stable ]; then
+            states=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+              --jq ".[] | select(.tag_name == \"$tag\") | if .draft then \"draft\" else \"published\" end")
+            if grep -qx published <<<"$states"; then
+              echo "::notice::$tag is published already: bump the version in Cargo.toml to release again"
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          {
+            echo "build=true"
+            echo "channel=$channel"
+            echo "version=$version"
+            echo "base_version=$base"
+            echo "package_version=$package_version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+          echo "$channel $version (tag $tag)"
+
+      # The release notes, and latest.json's: the "## [X.Y.Z]" section of CHANGELOG.md (Keep a
+      # Changelog). A release needs one; a dev build uses it, or "## [Unreleased]", if there is one.
+      - name: Release notes
+        if: steps.plan.outputs.build == 'true'
+        env:
+          CHANNEL: ${{ steps.plan.outputs.channel }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          BASE: ${{ steps.plan.outputs.base_version }}
+        run: |
+          section() {
+            [ -f CHANGELOG.md ] || return 0
+            # From the heading to the next "## " heading or the link definitions at the end, without
+            # the blank lines around it.
+            awk -v v="$1" '
+              /^## / { if (found) exit; if ($2 == "[" v "]" || $2 == v) found = 1; next }
+              found && /^\[.*\]: / { exit }
+              found' CHANGELOG.md | sed '/./,$!d'
+          }
+          body=$(section "$BASE")
+          if [ "$CHANNEL" = stable ]; then
+            if [ -z "${body//[[:space:]]/}" ]; then
+              echo "::error::CHANGELOG.md has no '## [$BASE]' section, or it is empty: write the release notes there (docs/releasing.md)"
+              exit 1
+            fi
+          else
+            [ -n "${body//[[:space:]]/}" ] || body=$(section Unreleased)
+            body=$(printf 'Development build %s, from develop at %s. Not offered as an update; install it by hand.\n\n%s' \
+              "$VERSION" "${GITHUB_SHA:0:7}" "$body")
+          fi
+          mkdir -p "$RUNNER_TEMP/notes"
+          printf '%s\n' "$body" > "$RUNNER_TEMP/notes/notes.md"
+          cat "$RUNNER_TEMP/notes/notes.md"
+
+      # packaging/minisign.pub is built into the app, which checks every update against it: it must
+      # be a real key, and MINISIGN_SECRET_KEY its secret key. Checked here, before half an hour of
+      # builds, and again for every asset when signing. A release needs the secret (without it
+      # installed apps are never offered the release); a dev build only warns, when signing.
+      - name: Update signing key
+        if: steps.plan.outputs.build == 'true'
+        env:
+          CHANNEL: ${{ steps.plan.outputs.channel }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          if [ -n "$MINISIGN_SECRET_KEY" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends minisign
+          elif [ "$CHANNEL" = stable ]; then
+            echo "::error::MINISIGN_SECRET_KEY is not set: installed apps would never be offered this release (docs/releasing.md)"
+            exit 1
+          fi
+          packaging/check-update-key.sh
+
+      # A release's macOS app is signed with Vallic d.o.o.'s Developer ID and notarized
+      # (docs/releasing.md): checked here, before the builds. Dev builds are signed with what there
+      # is, and warn.
+      - name: macOS signing
+        if: steps.plan.outputs.build == 'true' && steps.plan.outputs.channel == 'stable'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ vars.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || vars.APPLE_TEAM_ID }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "::error::a release's macOS app must be signed: APPLE_CERTIFICATE or APPLE_SIGNING_IDENTITY is not set (docs/releasing.md)"
+            exit 1
+          fi
+          if { [ -z "$APPLE_API_KEY" ] || [ -z "$APPLE_API_ISSUER" ] || [ -z "$APPLE_API_KEY_P8" ]; } &&
+             { [ -z "$APPLE_ID" ] || [ -z "$APPLE_PASSWORD" ] || [ -z "$APPLE_TEAM_ID" ]; }; then
+            echo "::error::a release's macOS app must be notarized: set APPLE_API_KEY, APPLE_API_ISSUER and APPLE_API_KEY_P8, or APPLE_ID, APPLE_PASSWORD and APPLE_TEAM_ID (docs/releasing.md)"
+            exit 1
+          fi
+          echo "macOS: signed as $APPLE_SIGNING_IDENTITY, and notarized."
+
+      - uses: actions/upload-artifact@v7
+        if: steps.plan.outputs.build == 'true'
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes/notes.md
+          retention-days: 7
+          if-no-files-found: error
+
+  build:
+    name: ${{ matrix.name }}
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x86_64, os: ubuntu-22.04, key: linux-x86_64, arch: x86_64 }
+          # GitHub's arm64 runners are free for public repositories only.
+          - { name: Linux aarch64, os: ubuntu-22.04-arm, key: linux-aarch64, arch: aarch64 }
+          - { name: macOS universal, os: macos-15, key: macos-universal, arch: universal }
+          - { name: Windows x86_64, os: windows-2025, key: windows-x86_64, arch: x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      BASE_VERSION: ${{ needs.plan.outputs.base_version }}
+      # Compiled in: what About shows and the updater compares (X.Y.Z-dev.N for dev builds).
+      DEVIXAR_VERSION: ${{ needs.plan.outputs.version }}
+      PACKAGE_VERSION: ${{ needs.plan.outputs.package_version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Ubuntu 22.04 (glibc 2.35), so the Linux packages run on any distribution from then on.
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libwayland-dev libfontconfig-dev libfreetype-dev libvulkan-dev desktop-file-utils
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.key }}
+
+      # ---------------------------------------------------------------- Linux: deb, rpm, AppImage
+
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked
+          strip target/release/devixar
+          mkdir -p dist
+
+      # Kept in ~/.cargo/bin by rust-cache: later runs skip the compile.
+      - name: Packaging tools (Linux)
+        if: runner.os == 'Linux'
+        run: cargo install --locked cargo-deb@3.8.0 cargo-generate-rpm@0.21.1
+
+      # Dev builds: deb and rpm versions X.Y.Z~dev.N, which sort after the previous release and
+      # before X.Y.Z itself, so the release replaces them.
+      - name: deb and rpm
+        if: runner.os == 'Linux'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          case "$ARCH" in
+            x86_64) deb_arch=amd64 ;;
+            aarch64) deb_arch=arm64 ;;
+          esac
+          deb_args=()
+          rpm_args=()
+          if [ "$PACKAGE_VERSION" != "$BASE_VERSION" ]; then
+            deb_args=(--deb-version "$PACKAGE_VERSION-1")
+            rpm_args=(--set-metadata "version = \"$PACKAGE_VERSION\"")
+          fi
+          cargo deb --no-build "${deb_args[@]}" -o "dist/devixar_${VERSION}_${deb_arch}.deb"
+          cargo generate-rpm "${rpm_args[@]}" -o "dist/devixar-${VERSION}-1.${ARCH}.rpm"
+          dpkg-deb --info "dist/devixar_${VERSION}_${deb_arch}.deb"
+          dpkg-deb --contents "dist/devixar_${VERSION}_${deb_arch}.deb"
+
+      # The AppDir: the binary, desktop entry and icons in the usual places, AppRun pointing at the
+      # binary. The runtime sets $APPIMAGE, which the updater replaces.
+      - name: AppImage
+        if: runner.os == 'Linux'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          appdir="$RUNNER_TEMP/Devixar.AppDir"
+          rm -rf "$appdir"
+          install -Dm755 target/release/devixar "$appdir/usr/bin/devixar"
+          install -Dm644 packaging/linux/devixar.desktop "$appdir/usr/share/applications/devixar.desktop"
+          install -Dm644 packaging/linux/dev.devixar.Devixar.metainfo.xml \
+            "$appdir/usr/share/metainfo/dev.devixar.Devixar.metainfo.xml"
+          install -Dm644 assets/devixar.svg "$appdir/usr/share/icons/hicolor/scalable/apps/devixar.svg"
+          for size in 16 32 48 64 128 256 512; do
+            install -Dm644 "assets/icons/devixar-$size.png" "$appdir/usr/share/icons/hicolor/${size}x${size}/apps/devixar.png"
+          done
+          install -Dm644 LICENSE "$appdir/usr/share/licenses/devixar/LICENSE"
+          cp packaging/linux/devixar.desktop "$appdir/devixar.desktop"
+          cp assets/icons/devixar-256.png "$appdir/devixar.png"
+          ln -s devixar.png "$appdir/.DirIcon"
+          ln -s usr/bin/devixar "$appdir/AppRun"
+
+          # appimagetool is itself an AppImage: unpacked rather than mounted (runners have no FUSE).
+          tool="$RUNNER_TEMP/appimagetool"
+          rm -rf "$tool" && mkdir -p "$tool"
+          curl -fsSL --retry 3 -o "$tool/appimagetool.AppImage" \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$ARCH.AppImage"
+          chmod +x "$tool/appimagetool.AppImage"
+          (cd "$tool" && ./appimagetool.AppImage --appimage-extract >/dev/null)
+          # VERSION (the job's) goes into the AppImage's desktop entry. The AppStream check wants
+          # the metainfo named after the desktop file; it's validated where it is made instead.
+          "$tool/squashfs-root/AppRun" --no-appstream "$appdir" "dist/Devixar-${VERSION}-${ARCH}.AppImage"
+          ls -l dist
+
+      # ---------------------------------------------------------------- macOS: app, dmg, app.tar.gz
+
+      # Xcode 26 ships the Metal compiler separately; GPUI compiles its shaders with it.
+      - name: Metal toolchain (macOS)
+        if: runner.os == 'macOS'
+        run: xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+
+      # Both architectures, joined into one universal binary. macOS 12 is what GPUI's Metal
+      # shaders are built for (packaging/macos/Info.plist, LSMinimumSystemVersion).
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          app="$RUNNER_TEMP/mac/Devixar.app"
+          rm -rf "$RUNNER_TEMP/mac"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
+          lipo -create -output "$app/Contents/MacOS/devixar" \
+            target/aarch64-apple-darwin/release/devixar target/x86_64-apple-darwin/release/devixar
+          lipo -info "$app/Contents/MacOS/devixar"
+          sed "s/@VERSION@/$BASE_VERSION/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+          plutil -lint "$app/Contents/Info.plist"
+          printf 'APPL????' > "$app/Contents/PkgInfo"
+          cp assets/icons/devixar.icns "$app/Contents/Resources/devixar.icns"
+          cp LICENSE "$app/Contents/Resources/LICENSE"
+
+      # Signed with a Developer ID (hardened runtime, secure timestamp) when APPLE_CERTIFICATE (the
+      # certificate and key, a base64 .p12), APPLE_CERTIFICATE_PASSWORD and APPLE_SIGNING_IDENTITY
+      # are set. Notarized too with an App Store Connect API key (APPLE_API_KEY: its id,
+      # APPLE_API_ISSUER, APPLE_API_KEY_P8: the .p8's text), as MorphGate does, or else with an
+      # Apple Account (APPLE_ID, APPLE_PASSWORD: an app-specific password, APPLE_TEAM_ID).
+      # Without a certificate it is signed ad hoc: it runs, but Gatekeeper asks users to allow it
+      # first (docs/releasing.md). Plan has checked that a release has all it needs.
+      - name: Sign, notarize and package (macOS)
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || vars.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ vars.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          app="$RUNNER_TEMP/mac/Devixar.app"
+          dmg="dist/Devixar-$VERSION-macos-universal.dmg"
+
+          signed=false notarize=false
+          auth=()   # notarytool's sign-in
+          if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            signed=true
+            keychain="$RUNNER_TEMP/devixar-signing.keychain-db"
+            keychain_password=$(openssl rand -base64 32)
+            security create-keychain -p "$keychain_password" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$keychain_password" "$keychain"
+            printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+            security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" \
+              -f pkcs12 -A -t cert
+            rm -f "$RUNNER_TEMP/certificate.p12"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+            # shellcheck disable=SC2046 # the existing keychains, one word each
+            security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+            codesign --force --options runtime --timestamp --keychain "$keychain" \
+              --sign "$APPLE_SIGNING_IDENTITY" "$app"
+            if [ -n "$APPLE_API_KEY" ] && [ -n "$APPLE_API_ISSUER" ] && [ -n "$APPLE_API_KEY_P8" ]; then
+              notarize=true
+              api_key="$RUNNER_TEMP/AuthKey_$APPLE_API_KEY.p8"
+              (umask 077 && printf '%s\n' "$APPLE_API_KEY_P8" > "$api_key")
+              trap 'rm -f "$api_key"' EXIT
+              auth=(--key "$api_key" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER")
+            elif [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+              notarize=true
+              auth=(--apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID")
+            else
+              echo "::warning::macOS app signed but not notarized: set APPLE_API_KEY, APPLE_API_ISSUER and APPLE_API_KEY_P8 (or APPLE_ID, APPLE_PASSWORD and APPLE_TEAM_ID)"
+            fi
+          else
+            echo "::warning::macOS app signed ad hoc: APPLE_CERTIFICATE or APPLE_SIGNING_IDENTITY is not set, so Gatekeeper will ask users to allow it"
+            codesign --force --sign - "$app"
+          fi
+          codesign --verify --strict --verbose=2 "$app"
+
+          notarize() {
+            local out id status
+            out=$(xcrun notarytool submit "$1" "${auth[@]}" --wait --output-format json)
+            echo "$out"
+            id=$(jq -r .id <<<"$out")
+            status=$(jq -r .status <<<"$out")
+            if [ "$status" != Accepted ]; then
+              xcrun notarytool log "$id" "${auth[@]}" || true
+              echo "::error::notarizing $(basename "$1"): $status"
+              return 1
+            fi
+          }
+          # Stapling fetches the ticket from Apple, which drops a connection now and then.
+          staple() {
+            for i in 1 2 3 4 5; do
+              xcrun stapler staple "$1" && return 0
+              sleep $((i * 15))
+            done
+            echo "::error::stapling $(basename "$1") failed 5 times"
+            return 1
+          }
+
+          if [ "$notarize" = true ]; then
+            ditto -c -k --keepParent "$app" "$RUNNER_TEMP/mac/Devixar.zip"
+            notarize "$RUNNER_TEMP/mac/Devixar.zip"
+            staple "$app"
+            spctl --assess --type execute --verbose=4 "$app"
+          fi
+
+          # The disk image: the app and a link to /Applications. hdiutil fails now and then on
+          # runners ("Resource busy"): tried a few times.
+          stage="$RUNNER_TEMP/mac/dmg"
+          mkdir -p "$stage"
+          cp -R "$app" "$stage/"
+          ln -s /Applications "$stage/Applications"
+          for i in 1 2 3 4 5; do
+            hdiutil create -volname Devixar -srcfolder "$stage" -ov -format UDZO "$dmg" && break
+            [ "$i" = 5 ] && { echo "::error::hdiutil create failed 5 times"; exit 1; }
+            sleep $((i * 10))
+          done
+          if [ "$signed" = true ]; then
+            codesign --force --timestamp --keychain "$keychain" --sign "$APPLE_SIGNING_IDENTITY" "$dmg"
+          fi
+          if [ "$notarize" = true ]; then
+            notarize "$dmg"
+            staple "$dmg"
+          fi
+
+          # For the updater, which unpacks it next to the installed app: Devixar.app at the top.
+          # COPYFILE_DISABLE keeps macOS's ._ files out.
+          COPYFILE_DISABLE=1 tar -czf "dist/Devixar-$VERSION-macos-universal.app.tar.gz" -C "$RUNNER_TEMP/mac" Devixar.app
+          ls -l dist
+
+      # ---------------------------------------------------------------- Windows: msi, zip
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        run: cargo build --release --locked
+
+      - uses: actions/setup-dotnet@v6
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: 8.0.x
+
+      # WiX gets Windows paths; it writes a .wixpdb next to the MSI, which stays out of dist.
+      - name: msi and zip (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          export PATH="$HOME/.dotnet/tools:$PATH"
+          wix --version
+          mkdir -p dist target/msi target/zip
+          wix build packaging/windows/devixar.wxs -arch x64 \
+            -d "Version=$BASE_VERSION" \
+            -d "ExePath=$(cygpath -w "$PWD/target/release/devixar.exe")" \
+            -d "IconPath=$(cygpath -w "$PWD/assets/icons/devixar.ico")" \
+            -d "LicensePath=$(cygpath -w "$PWD/LICENSE")" \
+            -o "target/msi/Devixar-$VERSION-windows-x86_64.msi"
+          cp "target/msi/Devixar-$VERSION-windows-x86_64.msi" dist/
+
+          # Portable: devixar.exe and the license at the top of the zip.
+          rm -rf target/zip/*
+          cp target/release/devixar.exe target/zip/
+          cp LICENSE target/zip/LICENSE.txt
+          (cd target/zip && 7z a -tzip -mx=9 "../../dist/Devixar-$VERSION-windows-x86_64.zip" devixar.exe LICENSE.txt)
+          ls -l dist
+
+      # ----------------------------------------------------------------
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ matrix.key }}
+          path: dist/*
+          retention-days: 7
+          # Packages are compressed already.
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    name: Sign and publish
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      # For packaging/minisign.pub, which every signature is checked against.
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: packages-*
+          path: dist
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes
+
+      # Exactly these, nothing missing and nothing else.
+      - name: Check the assets
+        run: |
+          expected=(
+            "devixar_${VERSION}_amd64.deb" "devixar_${VERSION}_arm64.deb"
+            "devixar-${VERSION}-1.x86_64.rpm" "devixar-${VERSION}-1.aarch64.rpm"
+            "Devixar-${VERSION}-x86_64.AppImage" "Devixar-${VERSION}-aarch64.AppImage"
+            "Devixar-${VERSION}-macos-universal.dmg" "Devixar-${VERSION}-macos-universal.app.tar.gz"
+            "Devixar-${VERSION}-windows-x86_64.msi" "Devixar-${VERSION}-windows-x86_64.zip"
+          )
+          ls -l dist
+          diff <(printf '%s\n' "${expected[@]}" | sort) <(ls dist | sort) || {
+            echo "::error::the build jobs' assets aren't the expected ones (< expected, > found)"
+            exit 1
+          }
+
+      # One signature per asset, made with the secret key file in MINISIGN_SECRET_KEY (its password,
+      # if it has one, in MINISIGN_PASSWORD), and checked against packaging/minisign.pub: the key the
+      # app is built with. Prehashed (-H): the app accepts no other kind.
+      - name: Sign
+        id: sign
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "::warning::MINISIGN_SECRET_KEY is not set: publishing without .minisig signatures and without latest.json, so installed apps won't be offered this release (docs/releasing.md)"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+          key="$RUNNER_TEMP/minisign.key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key")
+          mapfile -t assets < <(ls dist)
+          for asset in "${assets[@]}"; do
+            (cd dist && printf '%s\n' "$MINISIGN_PASSWORD" | minisign -S -s "$key" -m "$asset" >/dev/null)
+            if ! minisign -V -H -q -p packaging/minisign.pub -m "dist/$asset"; then
+              echo "::error::$asset's signature doesn't verify with packaging/minisign.pub: commit the public key of MINISIGN_SECRET_KEY there (docs/releasing.md), or the app would refuse every update"
+              exit 1
+            fi
+          done
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      # What installed apps read (src/update.rs): the version, the notes, and per package type the
+      # download and its signature. Only for releases: dev builds are never offered as updates.
+      - name: latest.json
+        if: steps.sign.outputs.signed == 'true' && needs.plan.outputs.channel == 'stable'
+        run: |
+          base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG"
+          platforms='{}'
+          add() {
+            platforms=$(jq --arg key "$1" --arg url "$base/$2" --rawfile signature "dist/$2.minisig" \
+              '. + {($key): {url: $url, signature: $signature}}' <<<"$platforms")
+          }
+          add linux-x86_64-appimage "Devixar-$VERSION-x86_64.AppImage"
+          add linux-aarch64-appimage "Devixar-$VERSION-aarch64.AppImage"
+          add linux-x86_64-deb "devixar_${VERSION}_amd64.deb"
+          add linux-aarch64-deb "devixar_${VERSION}_arm64.deb"
+          add linux-x86_64-rpm "devixar-$VERSION-1.x86_64.rpm"
+          add linux-aarch64-rpm "devixar-$VERSION-1.aarch64.rpm"
+          add macos-universal-app "Devixar-$VERSION-macos-universal.app.tar.gz"
+          add windows-x86_64-msi "Devixar-$VERSION-windows-x86_64.msi"
+          add windows-x86_64-zip "Devixar-$VERSION-windows-x86_64.zip"
+          jq -n --arg version "$VERSION" --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --rawfile notes "$RUNNER_TEMP/notes/notes.md" --argjson platforms "$platforms" \
+            '{version: $version, pub_date: $pub_date, notes: ($notes | rtrimstr("\n")), platforms: $platforms}' \
+            > dist/latest.json
+          cat dist/latest.json
+
+      # Replaces the previous `dev` pre-release and its tag, or an unpublished draft of this version
+      # (never a published release), then makes the new one with every asset at once.
+      - name: Publish
+        run: |
+          ids=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.tag_name == \"$TAG\" and (.draft or \"$CHANNEL\" == \"dev\")) | .id")
+          for id in $ids; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+          done
+          if [ "$CHANNEL" = dev ]; then
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/dev" 2>/dev/null || true
+            flags=(--prerelease --latest=false --title "Devixar Dev $VERSION")
+          else
+            flags=(--draft --title "Devixar $VERSION")
+          fi
+          gh release create "$TAG" dist/* --target "$GITHUB_SHA" --notes-file "$RUNNER_TEMP/notes/notes.md" "${flags[@]}"
+          if [ "$CHANNEL" = stable ]; then
+            echo "::notice::draft release $TAG is ready: check it, then publish it (docs/releasing.md)"
+          fi

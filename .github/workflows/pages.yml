@@ -1,0 +1,105 @@
+# The website, devixar.com, on GitHub Pages: the landing page, the documentation from docs/ and
+# the changelog, built by site/ (docs/releasing.md, "The website").
+#
+# - Pushes to main deploy it; pushes to develop and pull requests only build it and check its links.
+# - Publishing a release redeploys main, so the download buttons lead to the new version's files.
+#   (A release event runs on its tag, which the github-pages environment doesn't deploy from: the
+#   release job starts this workflow again on main instead.)
+# - Run it by hand from the Actions tab to redeploy.
+#
+# One-time setup: Settings → Pages → Source: GitHub Actions, and the custom domain.
+
+name: Website
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - "docs/**"
+      - "site/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "assets/devixar.svg"
+      - ".github/workflows/pages.yml"
+  pull_request:
+    paths:
+      - "docs/**"
+      - "site/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - ".github/workflows/pages.yml"
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  # A deployment in progress finishes; a build for a branch gives way to a newer one.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  release:
+    name: Redeploy for the release
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Run this workflow on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
+
+  build:
+    name: Build
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: site
+
+      # The newest published release (not a draft, not the dev pre-release); none yet is fine.
+      - name: Latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$RUNNER_TEMP/release.json" 2>/dev/null; then
+            echo '{}' > "$RUNNER_TEMP/release.json"
+            echo "No published release yet: the download buttons lead to the Releases page."
+          fi
+          jq -r '"Release: \(.tag_name // "none")"' "$RUNNER_TEMP/release.json"
+
+      - name: Test the site builder
+        run: cargo test --manifest-path site/Cargo.toml
+
+      - name: Build the site
+        run: cargo run --release --manifest-path site/Cargo.toml -- --release "$RUNNER_TEMP/release.json" --out _site --strict
+
+      - name: Upload it for Pages
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

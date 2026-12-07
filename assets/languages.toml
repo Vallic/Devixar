@@ -1,0 +1,542 @@
+# Built-in languages.
+#
+# Extensions use the same schema (see docs/extensions.md): an extension's
+# [[language]] with an existing id is merged into the built-in one, so it can add
+# a language server, docsets or file extensions without repeating the rest.
+#
+#   grammar          the syntax highlighter (tree-sitter) to use
+#   lsp_language_id  the languageId sent to language servers
+#   servers          language servers, tried in order; the first one found on
+#                    PATH is used. `install` is shown when none is installed.
+#   docsets          DevDocs slugs; "python" means the newest "python~X.Y"
+#   run_file         command for "Run current file"; ${file}, ${dir}, ${stem}
+#                    and ${root} are replaced
+
+[[language]]
+id = "php"
+name = "PHP"
+grammar = "php"
+# module, install, inc, theme, profile and engine: Drupal.
+extensions = ["php", "phtml", "php8", "module", "install", "inc", "theme", "profile", "engine"]
+line_comment = "//"
+block_comment = ["/*", "*/"]
+lsp_language_id = "php"
+docsets = ["php"]
+run_file = "php ${file}"
+servers = [
+    { command = "intelephense", args = ["--stdio"], install = "npm install -g intelephense", wait_for_index = true },
+    { command = "phpactor", args = ["language-server"], install = "composer global require phpactor/phpactor" },
+]
+
+[[language]]
+id = "javascript"
+name = "JavaScript"
+grammar = "javascript"
+extensions = ["js", "mjs", "cjs", "jsx"]
+line_comment = "//"
+block_comment = ["/*", "*/"]
+lsp_language_id = "javascript"
+docsets = ["javascript", "dom", "node"]
+run_file = "node ${file}"
+servers = [
+    { command = "typescript-language-server", args = ["--stdio"], install = "npm install -g typescript-language-server typescript" },
+]
+
+[[language]]
+id = "typescript"
+name = "TypeScript"
+grammar = "typescript"
+extensions = ["ts", "mts", "cts"]
+line_comment = "//"
+block_comment = ["/*", "*/"]
+lsp_language_id = "typescript"
+docsets = ["typescript", "javascript", "dom", "node"]
+run_file = "npx tsx ${file}"
+servers = [
+    { command = "typescript-language-server", args = ["--stdio"], install = "npm install -g typescript-language-server typescript" },
+]
+
+[[language]]
+id = "tsx"
+name = "TSX"
+grammar = "tsx"
+extensions = ["tsx"]
+line_comment = "//"
+block_comment = ["/*", "*/"]
+lsp_language_id = "typescriptreact"
+docsets = ["typescript", "javascript", "dom", "react"]
+servers = [
+    { command = "typescript-language-server", args = ["--stdio"], install = "npm install -g typescript-language-server typescript" },
+]
+
+[[language]]
+id = "python"
+name = "Python"
+grammar = "python"
+extensions = ["py", "pyi", "pyw"]
+line_comment = "#"
+lsp_language_id = "python"
+docsets = ["python"]
+run_file = "python3 ${file}"
+servers = [
+    { command = "basedpyright-langserver", args = ["--stdio"], install = ["pipx install basedpyright", "pip install --user basedpyright"] },
+    { command = "pyright-langserver", args = ["--stdio"], install = "npm install -g pyright" },
+    { command = "pylsp", install = ["pipx install python-lsp-server", "pip install --user python-lsp-server"] },
+]
+
+[[language]]
+id = "go"
+name = "Go"
+grammar = "go"
+extensions = ["go"]
+line_comment = "//"
+block_comment = ["/*", "*/"]
+lsp_language_id = "go"
+docsets = ["go"]
+run_file = "go run ${file}"
+indent = "tab"
+servers = [
+    { command = "gopls", install = "go install golang.org/x/tools/gopls@latest" },
+]
+
+[[language]]
+id = "rust"
+name = "Rust"
+grammar = "rust"
+extensions = ["rs"]
+line_comment = "//"
+block_comment = ["/*", "*/"]
+lsp_language_id = "rust"
+docsets = ["rust"]
+run_file = "cargo run"
+servers = [
+    { command = "rust-analyzer", install = "rustup component add rust-analyzer" },
+]
+
+[[language]]
+id = "c"
+name = "C"
+grammar = "c"
+extensions = ["c", "h"]
+line_comment = "//"
+block_comment = ["/*", "*/"]
+lsp_language_id = "c"
+docsets = ["c"]
+run_file = "cc ${file} -o /tmp/${stem} && /tmp/${stem}"
+servers = [
+    { command = "clangd", install = ["sudo dnf install clang-tools-extra", "sudo apt install clangd", "sudo pacman -S clang"], install_help = "on macOS: brew install llvm, then put its bin folder on PATH" },
+]
+
+[[language]]
+id = "cpp"
+name = "C++"
+grammar = "cpp"
+extensions = ["cc", "cpp", "cxx", "c++", "hpp", "hh", "hxx", "h++"]
+line_comment = "//"
+block_comment = ["/*", "*/"]
+lsp_language_id = "cpp"
+docsets = ["cpp"]
+run_file = "c++ ${file} -o /tmp/${stem} && /tmp/${stem}"
+servers = [
+    { command = "clangd", install = ["sudo dnf install clang-tools-extra", "sudo apt install clangd", "sudo pacman -S clang"], install_help = "on macOS: brew install llvm, then put its bin folder on PATH" },
+]
+
+[[language]]
+id = "java"
+name = "Java"
+grammar = "java"
+extensions = ["java"]
+line_comment = "//"
+block_comment = ["/*", "*/"]
+lsp_language_id = "java"
+docsets = ["openjdk"]
+# The JDK runs a single source file directly (Java 11 and later).
+run_file = "java ${file}"
+servers = [
+    { command = "jdtls", install = ["brew install jdtls"], install_help = "unpack https://download.eclipse.org/jdtls/milestones/ and put its bin/jdtls on PATH (needs Java 21+)" },
+]
+
+[[language]]
+id = "kotlin"
+name = "Kotlin"
+grammar = "kotlin"
+extensions = ["kt", "kts"]
+line_comment = "//"
+block_comment = ["/*", "*/"]
+lsp_language_id = "kotlin"
+docsets = ["kotlin", "openjdk"]
+run_file = "case ${file} in *.kts) kotlinc -script ${file} ;; *) kotlinc ${file} -include-runtime -d /tmp/${stem}.jar && java -jar /tmp/${stem}.jar ;; esac"
+servers = [
+    { command = "kotlin-lsp", args = ["--stdio"], install = ["brew install JetBrains/utils/kotlin-lsp"], install_help = "download from https://github.com/Kotlin/kotlin-lsp/releases" },
+    { command = "kotlin-language-server", install = ["brew install kotlin-language-server"], install_help = "download from https://github.com/fwcd/kotlin-language-server/releases" },
+]
+
+[[language]]
+id = "swift"
+name = "Swift"
+grammar = "swift"
+extensions = ["swift"]
+line_comment = "//"
+block_comment = ["/*", "*/"]
+lsp_language_id = "swift"
+# DevDocs has no Swift docset.
+run_file = "swift ${file}"
+servers = [
+    { command = "sourcekit-lsp", install_help = "comes with the Swift toolchain: https://www.swift.org/install/" },
+]
+
+[[language]]
+id = "bash"
+name = "Shell"
+grammar = "bash"
+extensions = ["sh", "bash", "zsh", "ksh"]
+filenames = [".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile", "PKGBUILD", ".envrc"]
+line_comment = "#"
+lsp_language_id = "shellscript"
+docsets = ["bash"]
+run_file = "bash ${file}"
+servers = [
+    { command = "bash-language-server", args = ["start"], install = "npm install -g bash-language-server" },
+]
+
+[[language]]
+id = "sql"
+name = "SQL"
+grammar = "sql"
+extensions = ["sql", "psql", "mysql"]
+line_comment = "--"
+block_comment = ["/*", "*/"]
+lsp_language_id = "sql"
+docsets = ["postgresql", "sqlite"]
+servers = [
+    { command = "sqls", install = "go install github.com/sqls-server/sqls@latest" },
+]
+
+[[language]]
+id = "css"
+name = "CSS"
+grammar = "css"
+extensions = ["css", "less"]
+block_comment = ["/*", "*/"]
+lsp_language_id = "css"
+docsets = ["css"]
+servers = [
+    { command = "vscode-css-language-server", args = ["--stdio"], install = "npm install -g vscode-langservers-extracted" },
+]
+
+[[language]]
+id = "html"
+name = "HTML"
+grammar = "html"
+extensions = ["html", "htm", "xhtml", "blade.php"]
+block_comment = ["<!--", "-->"]
+lsp_language_id = "html"
+docsets = ["html", "css", "dom"]
+run_file = "xdg-open ${file}"
+servers = [
+    { command = "vscode-html-language-server", args = ["--stdio"], install = "npm install -g vscode-langservers-extracted" },
+]
+
+[[language]]
+id = "twig"
+name = "Twig"
+grammar = "twig"
+extensions = ["twig"]
+block_comment = ["{# ", " #}"]
+lsp_language_id = "twig"
+docsets = ["twig", "html", "css"]
+servers = [
+    { command = "twiggy-language-server", args = ["--stdio"], install = "npm install -g twiggy-language-server" },
+]
+
+[[language]]
+id = "vcl"
+name = "VCL (Varnish)"
+grammar = "vcl"
+extensions = ["vcl"]
+line_comment = "#"
+block_comment = ["/* ", " */"]
+lsp_language_id = "vcl"
+docsets = ["varnish"]
+
+[[language]]
+id = "json"
+name = "JSON"
+grammar = "json"
+extensions = ["json", "jsonc", "json5", "webmanifest"]
+filenames = [".prettierrc", ".eslintrc", "composer.lock"]
+lsp_language_id = "json"
+servers = [
+    { command = "vscode-json-language-server", args = ["--stdio"], install = "npm install -g vscode-langservers-extracted" },
+]
+
+[[language]]
+id = "yaml"
+name = "YAML"
+grammar = "yaml"
+extensions = ["yml", "yaml"]
+line_comment = "#"
+lsp_language_id = "yaml"
+servers = [
+    { command = "yaml-language-server", args = ["--stdio"], install = "npm install -g yaml-language-server" },
+]
+
+[[language]]
+id = "toml"
+name = "TOML"
+grammar = "toml"
+extensions = ["toml"]
+filenames = ["Cargo.lock", "uv.lock", "poetry.lock"]
+line_comment = "#"
+lsp_language_id = "toml"
+servers = [
+    { command = "taplo", args = ["lsp", "stdio"], install = "cargo install taplo-cli --locked --features lsp" },
+]
+
+[[language]]
+id = "markdown"
+name = "Markdown"
+grammar = "markdown"
+extensions = ["md", "markdown", "mdx"]
+lsp_language_id = "markdown"
+block_comment = ["<!--", "-->"]
+docsets = ["markdown"]
+servers = [
+    { command = "marksman", args = ["server"], install = ["brew install marksman"], install_help = "download from https://github.com/artempyanykh/marksman/releases", download = { url = "https://github.com/artempyanykh/marksman/releases/latest/download/{asset}", assets = { linux-x86_64 = "marksman-linux-x64", linux-aarch64 = "marksman-linux-arm64", macos-x86_64 = "marksman-macos", macos-aarch64 = "marksman-macos", windows-x86_64 = "marksman.exe" } } },
+]
+
+[[language]]
+id = "make"
+name = "Makefile"
+grammar = "make"
+extensions = ["mk", "mak"]
+filenames = ["Makefile", "makefile", "GNUmakefile"]
+line_comment = "#"
+lsp_language_id = "makefile"
+docsets = ["gnu_make"]
+indent = "tab"
+
+[[language]]
+id = "dockerfile"
+name = "Dockerfile"
+grammar = "dockerfile"
+extensions = ["dockerfile"]
+filenames = ["Dockerfile", "Containerfile"]
+line_comment = "#"
+lsp_language_id = "dockerfile"
+docsets = ["docker"]
+servers = [
+    { command = "docker-langserver", args = ["--stdio"], install = "npm install -g dockerfile-language-server-nodejs" },
+]
+
+[[language]]
+id = "nginx"
+name = "nginx"
+grammar = "nginx"
+extensions = ["nginx"]
+filenames = ["nginx.conf"]
+line_comment = "#"
+lsp_language_id = "nginx"
+docsets = ["nginx"]
+servers = [
+    { command = "nginx-language-server", install = "pipx install nginx-language-server" },
+]
+
+[[language]]
+id = "ini"
+name = "INI"
+grammar = "ini"
+extensions = ["ini", "cfg", "cnf", "desktop", "service", "timer", "socket", "mount", "target"]
+filenames = [".editorconfig", ".gitconfig", ".gitmodules", ".npmrc", ".coveragerc", ".pylintrc", "pylintrc", ".flake8", ".pypirc"]
+line_comment = ";"
+lsp_language_id = "ini"
+
+[[language]]
+id = "dotenv"
+name = ".env"
+grammar = "bash"
+extensions = ["env"]
+filenames = [".env"]
+line_comment = "#"
+lsp_language_id = "dotenv"
+
+[[language]]
+id = "scss"
+name = "SCSS"
+grammar = "scss"
+extensions = ["scss", "sass"]
+line_comment = "//"
+block_comment = ["/*", "*/"]
+lsp_language_id = "scss"
+docsets = ["sass", "css"]
+servers = [
+    { command = "vscode-css-language-server", args = ["--stdio"], install = "npm install -g vscode-langservers-extracted" },
+]
+
+[[language]]
+id = "xml"
+name = "XML"
+grammar = "xml"
+extensions = ["xml", "xsd", "xsl", "xslt", "svg", "plist", "xaml", "rss", "atom", "wsdl", "xml.dist", "xliff", "resx"]
+block_comment = ["<!--", "-->"]
+lsp_language_id = "xml"
+servers = [
+    { command = "lemminx", install_help = "download lemminx from https://github.com/redhat-developer/vscode-xml/releases and put it on PATH" },
+]
+
+[[language]]
+id = "ruby"
+name = "Ruby"
+grammar = "ruby"
+extensions = ["rb", "rake", "gemspec", "ru", "rbw", "jbuilder"]
+filenames = ["Gemfile", "Rakefile", "Guardfile", "Vagrantfile", "Brewfile", "Podfile", "Fastfile"]
+line_comment = "#"
+lsp_language_id = "ruby"
+docsets = ["ruby", "rails"]
+run_file = "ruby ${file}"
+servers = [
+    { command = "ruby-lsp", install = "gem install ruby-lsp" },
+    { command = "solargraph", args = ["stdio"], install = "gem install solargraph" },
+]
+
+[[language]]
+id = "erb"
+name = "ERB"
+grammar = "erb"
+extensions = ["erb"]
+block_comment = ["<%#", "%>"]
+lsp_language_id = "erb"
+
+[[language]]
+id = "terraform"
+name = "Terraform / HCL"
+grammar = "hcl"
+extensions = ["tf", "tfvars", "hcl", "nomad", "tftest.hcl"]
+line_comment = "#"
+block_comment = ["/*", "*/"]
+lsp_language_id = "terraform"
+docsets = ["terraform"]
+servers = [
+    { command = "terraform-ls", args = ["serve"], install = ["brew install hashicorp/tap/terraform-ls"], install_help = "download from https://releases.hashicorp.com/terraform-ls/" },
+]
+
+[[language]]
+id = "lua"
+name = "Lua"
+grammar = "lua"
+extensions = ["lua", "rockspec"]
+line_comment = "--"
+block_comment = ["--[[", "]]"]
+lsp_language_id = "lua"
+docsets = ["lua"]
+run_file = "lua ${file}"
+servers = [
+    { command = "lua-language-server", install = ["brew install lua-language-server", "sudo pacman -S lua-language-server"], install_help = "download from https://github.com/LuaLS/lua-language-server/releases" },
+]
+
+[[language]]
+id = "csharp"
+name = "C#"
+grammar = "csharp"
+extensions = ["cs", "csx"]
+line_comment = "//"
+block_comment = ["/*", "*/"]
+lsp_language_id = "csharp"
+docsets = ["dotnet"]
+servers = [
+    { command = "csharp-ls", install = "dotnet tool install --global csharp-ls" },
+]
+
+[[language]]
+id = "zig"
+name = "Zig"
+grammar = "zig"
+extensions = ["zig", "zon"]
+line_comment = "//"
+lsp_language_id = "zig"
+docsets = ["zig"]
+run_file = "zig run ${file}"
+servers = [
+    { command = "zls", install = ["brew install zls", "sudo pacman -S zls"], install_help = "download from https://github.com/zigtools/zls/releases" },
+]
+
+[[language]]
+id = "scala"
+name = "Scala"
+grammar = "scala"
+extensions = ["scala", "sc", "sbt"]
+line_comment = "//"
+block_comment = ["/*", "*/"]
+lsp_language_id = "scala"
+docsets = ["scala"]
+servers = [
+    { command = "metals", install = ["cs install metals"], install_help = "cs is Coursier: https://get-coursier.io" },
+]
+
+[[language]]
+id = "elixir"
+name = "Elixir"
+grammar = "elixir"
+extensions = ["ex", "exs"]
+line_comment = "#"
+lsp_language_id = "elixir"
+docsets = ["elixir"]
+run_file = "elixir ${file}"
+servers = [
+    { command = "elixir-ls", install = ["brew install elixir-ls"], install_help = "download from https://github.com/elixir-lsp/elixir-ls/releases" },
+]
+
+[[language]]
+id = "graphql"
+name = "GraphQL"
+grammar = "graphql"
+extensions = ["graphql", "gql", "graphqls"]
+line_comment = "#"
+lsp_language_id = "graphql"
+servers = [
+    { command = "graphql-lsp", args = ["server", "-m", "stream"], install = "npm install -g graphql-language-service-cli" },
+]
+
+[[language]]
+id = "proto"
+name = "Protocol Buffers"
+grammar = "proto"
+extensions = ["proto"]
+line_comment = "//"
+block_comment = ["/*", "*/"]
+lsp_language_id = "proto"
+servers = [
+    { command = "buf", args = ["lsp", "serve"], install = "go install github.com/bufbuild/buf/cmd/buf@latest" },
+]
+
+[[language]]
+id = "cmake"
+name = "CMake"
+grammar = "cmake"
+extensions = ["cmake"]
+filenames = ["CMakeLists.txt"]
+line_comment = "#"
+lsp_language_id = "cmake"
+docsets = ["cmake"]
+servers = [
+    { command = "neocmakelsp", args = ["--stdio"], install = "cargo install neocmakelsp" },
+]
+
+[[language]]
+id = "diff"
+name = "Diff"
+grammar = "diff"
+extensions = ["diff", "patch", "rej"]
+lsp_language_id = "diff"
+
+[[language]]
+id = "svelte"
+name = "Svelte"
+grammar = "svelte"
+extensions = ["svelte"]
+block_comment = ["<!--", "-->"]
+lsp_language_id = "svelte"
+docsets = ["svelte"]
+servers = [
+    { command = "svelteserver", args = ["--stdio"], install = "npm install -g svelte-language-server" },
+]

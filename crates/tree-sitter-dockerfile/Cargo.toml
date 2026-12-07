@@ -1,0 +1,17 @@
+[package]
+name = "tree-sitter-dockerfile"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "The Dockerfile grammar of camdencheek/tree-sitter-dockerfile, built on tree-sitter-language"
+publish = false
+build = "build.rs"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+tree-sitter-language = "0.1"
+
+[build-dependencies]
+cc = "1"
