@@ -605,10 +605,15 @@ mod tests {
         );
         let installer = server.installer().unwrap();
         assert!(installer.downloads);
-        assert!(
-            installer.command.ends_with("--install-server marksman"),
-            "{}",
-            installer.command
+        // Quoted for the system's shell: `'…/devixar' --install-server marksman`, or in
+        // PowerShell `& '…\devixar.exe' '--install-server' 'marksman'`.
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(
+            installer.command,
+            crate::platform::command_line(
+                &exe.to_string_lossy(),
+                &["--install-server", "marksman"]
+            )
         );
         // Nothing to run and nothing to download: no button.
         let manual = ServerDef {

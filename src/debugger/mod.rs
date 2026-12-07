@@ -315,13 +315,20 @@ fn debug_binary() -> PathBuf {
     std::env::temp_dir().join(format!("devixar-debug-{}", std::process::id()))
 }
 
+/// A package's directory as Go writes it, `./cmd/server`: with `/` on every system.
 fn rel_dir(dir: &Path, base: &Path) -> String {
-    match dir
+    let parts: Vec<String> = dir
         .strip_prefix(base)
-        .map(|r| r.to_string_lossy().to_string())
-    {
-        Ok(rel) if !rel.is_empty() => format!("./{rel}"),
-        _ => ".".to_string(),
+        .map(|rel| {
+            rel.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    if parts.is_empty() {
+        ".".to_string()
+    } else {
+        format!("./{}", parts.join("/"))
     }
 }
 
@@ -1061,8 +1068,8 @@ mod tests {
         let target = go_target(&root, &root.join("pkg/lib.go"), "package pkg\n", 0, "go").unwrap();
         assert_eq!(target.title, "go run ./cmd/server");
         assert_eq!(
-            target.launch["program"],
-            root.join("cmd/server").to_string_lossy().as_ref()
+            Path::new(target.launch["program"].as_str().unwrap()),
+            root.join("cmd").join("server")
         );
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(
