@@ -39,6 +39,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # CI's checks and tests on every platform (ci.yml), alongside the builds: Sign and publish
+  # waits for them, so a release or dev build whose tests fail is never published.
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
   plan:
     name: Plan
     runs-on: ubuntu-24.04
@@ -478,7 +484,7 @@ jobs:
 
   publish:
     name: Sign and publish
-    needs: [plan, build]
+    needs: [plan, build, ci]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

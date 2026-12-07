@@ -1,9 +1,11 @@
 name: CI
 
+# Pull requests run this on their own. Pushes to main and develop run it from the Release
+# workflow, alongside the builds: Release publishes nothing unless it passes (docs/releasing.md).
 on:
-  push:
-    branches: [main, develop]
   pull_request:
+  workflow_call:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always

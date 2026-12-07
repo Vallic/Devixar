@@ -199,6 +199,9 @@ impl Session {
             working_directory: launch.cwd.clone(),
             drain_on_exit: true,
             env,
+            // The shell's arguments quoted as the C runtime reads them (it gets none today).
+            #[cfg(windows)]
+            escape_args: true,
         };
         let pty = tty::new(&options, size.window_size(), id).context("could not open a PTY")?;
         #[cfg(unix)]

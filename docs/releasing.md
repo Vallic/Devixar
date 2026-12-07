@@ -12,6 +12,12 @@ Work goes into `develop`; `develop` goes into `main` when it's time to release.
 Actions → Release → Run workflow does the same for either branch. A push to
 `main` whose version is published already builds nothing.
 
+Each run also runs [CI](../.github/workflows/ci.yml): the signing key check,
+clippy and the tests on Linux, macOS and Windows, alongside the builds. The
+last job, which signs and publishes, waits for it: a release or dev build
+whose tests fail is never published, and the previous dev build stays. Pull
+requests run CI on its own.
+
 ## What a release contains
 
 | Asset | For |
