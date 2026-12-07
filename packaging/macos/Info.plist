@@ -39,9 +39,22 @@
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>© 2026 Vallic d.o.o. and contributors. Devixar is free software, licensed under the GNU GPL version 3 or later.</string>
-	<!-- "Open With" for source files, as the Linux desktop entry's MimeType. Folders stay with Finder. -->
+	<!-- "Open With" for source files, as the Linux desktop entry's MimeType, and for folders (as
+	     projects, also dropped on the Dock icon). Alternate: Finder keeps opening them itself. -->
 	<key>CFBundleDocumentTypes</key>
 	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Folder</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.folder</string>
+			</array>
+		</dict>
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>Source code and text</string>

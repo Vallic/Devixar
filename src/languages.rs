@@ -445,12 +445,17 @@ pub fn which(command: &str) -> Option<std::path::PathBuf> {
         ] {
             dirs.push(home.join(extra));
         }
-        // nvm's current Node keeps global npm packages in its own bin folder.
+        // nvm's Node versions keep global npm packages in their own folders.
         if let Ok(entries) = std::fs::read_dir(home.join(".nvm/versions/node")) {
             let mut versions: Vec<_> = entries.flatten().map(|e| e.path().join("bin")).collect();
             versions.sort();
             dirs.extend(versions.into_iter().rev());
         }
+    }
+    // Homebrew's folders, for a macOS app started without them on PATH.
+    if cfg!(target_os = "macos") {
+        dirs.push("/opt/homebrew/bin".into());
+        dirs.push("/usr/local/bin".into());
     }
     // Windows runs `name.exe`, `name.cmd` (npm's shims), … for `name`.
     let names: Vec<String> = if cfg!(windows) && Path::new(command).extension().is_none() {

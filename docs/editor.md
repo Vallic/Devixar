@@ -133,6 +133,12 @@ Ctrl+D) closes the tab, a task's or an agent's tab too, and the terminal
 with its last tab. A shell that fails as it starts keeps its tab, so its
 error can be read.
 
+The shell is yours (`$SHELL`). On macOS it starts as a login shell, as in
+Terminal, so `~/.zprofile` runs too (where Homebrew puts `/opt/homebrew/bin`
+on PATH). Devixar started from Finder or the Dock takes the environment your
+login shell sets up, so language servers, tasks and the Containers window
+find the same tools as a terminal does.
+
 ## Notifications
 
 The bell at the bottom of the right stripe collects what needs your

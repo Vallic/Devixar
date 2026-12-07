@@ -85,14 +85,15 @@ pub struct Launch {
 pub const TASK_EXIT_TITLE: &str = "devixar-exit:";
 
 /// Runs a task ($2) in the user's shell ($1, interactive so its rc file sets
-/// PATH as in a terminal), reports and prints its exit code, then becomes
-/// that shell for whatever comes next.
+/// PATH as in a terminal, and a login shell where terminals start one: $3
+/// is `-l` there, else empty), reports and prints its exit code, then
+/// becomes that shell for whatever comes next.
 #[cfg(unix)]
-const TASK_WRAPPER: &str = r#""$1" -i -c "$2"; s=$?
+const TASK_WRAPPER: &str = r#""$1" $3 -i -c "$2"; s=$?
 printf '\033]2;devixar-exit:%d\007' "$s"
 if [ "$s" -eq 0 ]; then printf '\n\033[2mProcess finished with exit code 0\033[0m\n'
 else printf '\n\033[31mProcess finished with exit code %d\033[0m\n' "$s"; fi
-exec "$1""#;
+exec "$1" $3"#;
 
 pub struct Session {
     term: Arc<FairMutex<Term<EventProxy>>>,
@@ -176,6 +177,12 @@ impl Session {
         // A task's command runs in a wrapper that reports its exit code (Unix shells only); else
         // the command is typed into the shell once it starts.
         let wrapped = cfg!(unix) && launch.task && launch.command.is_some();
+        // A login shell on macOS, as Terminal starts.
+        #[cfg(unix)]
+        let login_args: Vec<String> = crate::platform::login_shell_args()
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
         #[cfg(unix)]
         let shell = match (&launch.command, wrapped) {
             (Some(command), true) => tty::Shell::new(
@@ -186,9 +193,10 @@ impl Session {
                     "devixar-task".into(),
                     default_shell(),
                     command.clone(),
+                    login_args.join(" "),
                 ],
             ),
-            _ => tty::Shell::new(default_shell(), vec![]),
+            _ => tty::Shell::new(default_shell(), login_args),
         };
         #[cfg(not(unix))]
         let shell = tty::Shell::new(default_shell(), vec![]);
@@ -348,6 +356,7 @@ mod tests {
                 "devixar-task",
                 "/bin/sh",
                 "echo hi; exit 3",
+                "",
             ])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -362,5 +371,25 @@ mod tests {
             text.contains("Process finished with exit code 3"),
             "{text:?}"
         );
+    }
+
+    /// As a login shell (macOS): the same, whatever the profile prints.
+    #[test]
+    fn task_wrapper_runs_login_shells() {
+        let out = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                super::TASK_WRAPPER,
+                "devixar-task",
+                "/bin/sh",
+                "exit 4",
+                "-l",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("\x1b]2;devixar-exit:4\x07"), "{text:?}");
     }
 }

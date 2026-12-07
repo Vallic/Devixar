@@ -75,8 +75,12 @@ pub struct Settings {
     pub local_history_days: u64,
     /// The start screen's project list: "language" or "location" (folder).
     pub project_grouping: String,
-    /// Open the last project at startup instead of the project list.
+    /// At startup, open the projects that were open when Devixar closed,
+    /// each in its window, instead of the project list.
     pub reopen_last_project: bool,
+    /// Where a project opened from a project window goes: "ask", a
+    /// "new_window", or the "current_window" in place of its project.
+    pub open_project_in: String,
     pub docs: DocsSettings,
     /// Coding standards: `[code_style.default]` and `[code_style.<language>]`.
     /// A project's `.devixar/code_style.toml` overrides them.
@@ -144,6 +148,7 @@ impl Default for Settings {
             local_history_days: 3,
             project_grouping: "language".into(),
             reopen_last_project: false,
+            open_project_in: "ask".into(),
             docs: DocsSettings::default(),
             code_style: Default::default(),
             file_associations: Default::default(),
@@ -329,6 +334,9 @@ mod tests {
 pub struct Session {
     pub recent_projects: Vec<PathBuf>,
     pub projects: Vec<ProjectSession>,
+    /// The projects open in windows, oldest window first; kept as they were
+    /// when the last window closed. `None` before Devixar first wrote it.
+    pub open_projects: Option<Vec<PathBuf>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
