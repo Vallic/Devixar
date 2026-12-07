@@ -3,10 +3,12 @@
 
 import contextlib
 import io
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # No __pycache__ beside the scripts.
 sys.dont_write_bytecode = True
@@ -395,9 +397,14 @@ A word about it.
         self.assertIn("needs to know", said(prepared, unknown))
 
     def test_command_line(self):
-        def run(*arguments):
+        def run(*arguments, on_github=False):
+            # Errors are annotations in GitHub's log and plain lines elsewhere: the test says
+            # which, whatever it runs on itself.
             output = io.StringIO()
-            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            with mock.patch.dict(os.environ), contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                os.environ.pop("GITHUB_ACTIONS", None)
+                if on_github:
+                    os.environ["GITHUB_ACTIONS"] = "true"
                 try:
                     code = release.main(list(arguments))
                 except SystemExit as stop:
@@ -408,7 +415,12 @@ A word about it.
         self.assertEqual(run("--check", "--root", str(root))[0], 0)
         code, output = run("--check", "--release", "--root", str(root))
         self.assertEqual(code, 1)
-        self.assertIn("error: CHANGELOG.md: the notes under [Unreleased]", output)
+        self.assertTrue(output.startswith("error: CHANGELOG.md: the notes under [Unreleased]"), output)
+        code, output = run("--check", "--release", "--root", str(root), on_github=True)
+        self.assertEqual(code, 1)
+        self.assertTrue(
+            output.startswith("::error file=CHANGELOG.md::CHANGELOG.md: the notes under [Unreleased]"), output
+        )
         self.assertEqual(run("--sync", "--root", str(root)), (0, "Nothing to change.\n"))
         for arguments in (("patch", "--check"), ("--release",), ("patch", "--date", "today"), ("--check", "--sync")):
             self.assertEqual(run(*arguments, "--root", str(root))[0], 2, arguments)
