@@ -7,6 +7,41 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
+## [0.1.5] - 2026-12-09
+
+### Added
+
+- Claude Code connects to the editor, as it does to VS Code and JetBrains:
+  started in a Devixar terminal (or with `/ide` elsewhere), it shows each
+  change it wants to make as a diff over the editor, with Accept and
+  Reject; answering in Claude Code works too, and the keyboard stays in the
+  terminal. It also sees the selected lines, the open files and the errors
+  the language servers report, and can open files. Ctrl+Alt+K mentions the
+  open file and the selected lines in Claude Code's prompt. Settings →
+  Coding Agents turns it off.
+- Gemini CLI connects to the editor the same way, once its IDE mode is on
+  (`/ide enable` in Gemini CLI): its changes show as diffs over the editor
+  with Accept and Reject, and it knows which files are open, where the
+  cursor is and what is selected. Settings → Coding Agents turns it off.
+
+### Fixed
+
+- Right-click in the editor showed no menu, in every window, while a popup
+  was open in any Devixar window, such as the memory popup or a dropdown
+  in another project's window. The menu now opens on the press, whatever
+  else is open; a right-click on a breakpoint still edits the breakpoint.
+- Terminal: in a program that reads the mouse, such as Claude Code's
+  full-screen view, a click on a link did nothing: only Ctrl+click opened
+  it. A click opens it now; other clicks, and drags, are still the
+  program's. Programs that ask to be told of every pointer move (mode 1003)
+  are told now, not only while a button is held.
+- Windows: Devixar kept the project folder as `\\?\C:\…`, so a file a
+  language server pointed to (`C:\…`) didn't match its open tab, and Go to
+  Definition could open the file a second time.
+- Windows: Xdebug got wrong file addresses, both for PHP running on Windows
+  itself (`file://C%3A%5C…`) and through a path mapping (`/var/www/html/src\a.php`),
+  so breakpoints didn't stop and stops didn't open the file.
+
 ## [0.1.4] - 2026-12-08
 
 ### Added
@@ -442,7 +477,8 @@ The first release.
   app or the terminal, before tasks and git operations, and on closing a
   tab; it never overwrites a file changed on disk.
 
-[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/Vallic/Devixar/releases/tag/v0.1.5
 [0.1.4]: https://github.com/Vallic/Devixar/releases/tag/v0.1.4
 [0.1.3]: https://github.com/Vallic/Devixar/releases/tag/v0.1.3
 [0.1.2]: https://github.com/Vallic/Devixar/releases/tag/v0.1.2

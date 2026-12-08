@@ -242,7 +242,7 @@ impl EditorPane {
         }
         // Another tab of the file to be written over would close: not with
         // edits of its own.
-        let target = new.canonicalize().unwrap_or_else(|_| new.to_path_buf());
+        let target = dunce::canonicalize(new).unwrap_or_else(|_| new.to_path_buf());
         if let Some(other) = self
             .tabs
             .iter()
@@ -284,7 +284,7 @@ impl EditorPane {
             window.push_notification(format!("Could not save {}: {err}", new.display()), cx);
             return false;
         }
-        let new = new.canonicalize().unwrap_or_else(|_| new.to_path_buf());
+        let new = dunce::canonicalize(new).unwrap_or_else(|_| new.to_path_buf());
         // A tab that shows the file just written over would be out of date.
         if let Some(other) = self
             .tabs

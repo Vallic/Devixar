@@ -72,6 +72,9 @@ pub struct TerminalPanel {
     /// Coding agents for the + menu, found in the background.
     agents: Rc<Vec<Agent>>,
     agents_task: Task<()>,
+    /// Variables the window gives every terminal it starts, such as the
+    /// port Claude Code connects to the editor on.
+    extra_env: Vec<(String, String)>,
     _settings: Subscription,
 }
 
@@ -102,6 +105,7 @@ impl TerminalPanel {
             focus_handle: cx.focus_handle(),
             agents: Rc::new(Vec::new()),
             agents_task: Task::ready(()),
+            extra_env: Vec::new(),
             _settings: settings,
         };
         panel.refresh_agents(cx);
@@ -125,13 +129,25 @@ impl TerminalPanel {
         });
     }
 
+    /// Variables every terminal started from now on gets.
+    pub fn set_extra_env(&mut self, env: Vec<(String, String)>) {
+        self.extra_env = env;
+    }
+
+    /// `own` with the window's variables, which `own` can override.
+    fn env_with(&self, own: &[(String, String)]) -> Vec<(String, String)> {
+        let mut env = self.extra_env.clone();
+        env.extend_from_slice(own);
+        env
+    }
+
     /// Opens a tab running `agent` in the project folder.
     pub fn start_agent(&mut self, agent: &Agent, window: &mut Window, cx: &mut Context<Self>) {
         let launch = Launch {
             cwd: Some(self.default_cwd.clone()),
             command: Some(agent.command.clone()),
             task: false,
-            env: agent.env.clone(),
+            env: self.env_with(&agent.env),
         };
         self.open_tab(launch, Some(agent.name.clone().into()), window, cx);
     }
@@ -157,6 +173,7 @@ impl TerminalPanel {
         let launch = Launch {
             cwd: Some(cwd.unwrap_or_else(|| self.default_cwd.clone())),
             command,
+            env: self.env_with(&[]),
             ..Default::default()
         };
         self.open_tab(launch, name, window, cx)
@@ -252,7 +269,7 @@ impl TerminalPanel {
             cwd: Some(cwd.unwrap_or_else(|| self.default_cwd.clone())),
             command: Some(command.to_string()),
             task: true,
-            env: Vec::new(),
+            env: self.env_with(&[]),
         };
         let reusable = self.tabs.iter().position(|tab| {
             tab.name.as_deref() == Some(name) && {

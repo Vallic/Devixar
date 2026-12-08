@@ -52,6 +52,8 @@ memory_indicator = true   # memory of Devixar and the programs it started, in th
 idle_servers_minutes = 30 # a window in the background this long stops its language servers; 0: never
 schema_store = true       # YAML and JSON schemas from SchemaStore
 ollama_models_in_menu = true
+claude_code_ide = true    # Claude Code's edits as diffs in the editor, see ai-agents.md
+gemini_cli_ide = true     # Gemini CLI's edits as diffs in the editor, see ai-agents.md
 ollama_hosts = []         # Ollama on other computers, see ai-agents.md
 
 [agents]                  # your own coding agents, see ai-agents.md

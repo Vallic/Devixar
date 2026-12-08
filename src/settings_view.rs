@@ -831,6 +831,34 @@ fn agents_page(
         )
         .group(SettingGroup::new().item(custom))
         .group(
+            section("Claude Code").item(
+                SettingItem::new(
+                    "Show its edits in the editor",
+                    SettingField::switch(|cx| Settings::global(cx).claude_code_ide, |value, cx| save("claude_code_ide", value, cx)),
+                )
+                .description(
+                    "Claude Code started in a terminal here shows each change as a diff over the editor, to Accept or Reject \
+                     (or answer in Claude Code). It also sees the selection and the errors the language servers report; \
+                     Ctrl+Alt+K mentions the open file and the selected lines. In a terminal started elsewhere, run /ide.",
+                ),
+            ),
+        )
+        .group(
+            section("Gemini CLI").item(
+                SettingItem::new(
+                    "Show its edits in the editor",
+                    SettingField::switch(|cx| Settings::global(cx).gemini_cli_ide, |value, cx| save("gemini_cli_ide", value, cx)),
+                )
+                .description(
+                    // A word joiner and a no-break space keep the command on one line.
+                    "Gemini CLI started in a terminal here shows each change as a diff over the editor, to Accept or Reject \
+                     (or answer in Gemini CLI). It also knows which files are open, where the cursor is and what is selected. \
+                     Turn it on once in Gemini CLI with /\u{2060}ide\u{a0}enable; its own offer to connect looks for an extension \
+                     Devixar does not need.",
+                ),
+            ),
+        )
+        .group(
             section("Ollama")
                 .item(
                     SettingItem::new(

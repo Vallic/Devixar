@@ -9,6 +9,7 @@ Highlighting uses tree-sitter; the terminal uses alacritty's terminal engine.
 | Path | What |
 | --- | --- |
 | `src/workspace.rs` | Main window: layout, tool windows, actions, keymap, file watching |
+| `src/workspace/ide.rs` | The window's side of the coding agents' connections (Claude Code, Gemini CLI): their tool calls, proposed changes with Accept/Reject, selection and open-file updates |
 | `src/editor/` | Editor tabs, loading and saving, line operations (`edit_ops.rs`); the split editor (`groups.rs`); the find bar (`find.rs`); Home, Backspace and Enter (`caret.rs`); matching brackets and the word at the caret (`scan.rs`); selecting occurrences and by syntax (`select.rs`); changed-line marks and Rollback Lines (`changes.rs`); encodings (`encoding.rs`), a tab's encoding, line endings and language (`properties.rs`); tab titles and references (`titles.rs`); images (`image_view.rs`) |
 | `src/project_panel.rs` | Project tree |
 | `src/terminal/` | Terminal emulator view, PTY backend, tabs; keys as xterm and kitty keyboard protocol codes (`keys.rs`); links in the output and what they open (`links.rs`); find in the output (`find.rs`) |
@@ -61,6 +62,8 @@ Highlighting uses tree-sitter; the terminal uses alacritty's terminal engine.
 | `src/memory.rs` | The status bar's memory indicator: Devixar's process and the programs it started, read with `sysinfo`. Also hands freed memory back to the system on Linux (`malloc_trim`) after a tab, terminal or project closes |
 | `src/platform.rs` | What differs between Linux, macOS and Windows: opening files and links, the default shell |
 | `src/agents.rs` | Coding agents for the terminal's menu: known agent CLIs, your own, Ollama models |
+| `src/agent_ide.rs` | Claude Code's connection to the editor: a WebSocket on this computer, its lock file and token, MCP's JSON-RPC |
+| `src/agent_ide/gemini.rs` | Gemini CLI's connection to the editor: MCP over HTTP on this computer, its discovery file and token, an event stream for its notifications |
 | `src/shortcuts.rs` | The Keyboard Shortcuts popup (F1), from the live keymap |
 | `src/about.rs`, `src/licenses.rs`, `build.rs` | Settings → About, and the open-source license list `build.rs` collects with `cargo metadata` |
 | `src/update.rs`, `packaging/` | Signed updates from GitHub Releases; package files for Linux, macOS and Windows; `packaging/release.py`, which prepares a release |

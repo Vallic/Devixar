@@ -343,9 +343,10 @@ Ctrl+click (Cmd+click on macOS) also opens any other path that names a file,
 such as the ones `git status` lists; a plain click on those stays a click,
 so that clicking into the terminal does not open files. Paths are looked for
 in the folder the terminal's program is in, and in the one the tab started
-in. Shift+click and dragging select text as always. A program that reads the
-mouse itself (Vim, htop, lazygit) gets the plain clicks: there, links open
-with Ctrl+click.
+in. Shift+click and dragging select text as always. In a program that reads
+the mouse itself (Vim, htop, lazygit, Claude Code's full-screen view) a
+click on a link opens it too; every other click is the program's, and so is
+a drag that starts on a link.
 
 Only web and mail addresses are handed to the system. A file opens in the
 editor and is never run, a folder opens in the file manager, and a

@@ -9,6 +9,7 @@ pub const VERSION: &str = match option_env!("DEVIXAR_VERSION") {
 };
 
 mod about;
+mod agent_ide;
 mod agent_sessions;
 mod agents;
 mod app_root;
@@ -179,7 +180,7 @@ fn main() {
         }
         let (path, at) = split_location(arg);
         targets.push(instance::Target {
-            path: path.canonicalize().unwrap_or(path),
+            path: dunce::canonicalize(&path).unwrap_or(path),
             at,
         });
     }

@@ -127,6 +127,11 @@ struct LinkPress {
     /// The program in the terminal reads the mouse, and was not told of
     /// this press: nor will it be of the release.
     kept_from_program: bool,
+    /// Without Ctrl: when the pointer moves on, the press is the program's
+    /// after all (a drag to select, in Claude Code).
+    plain: bool,
+    /// The program has been told of the press since, and gets the rest.
+    forwarded: bool,
 }
 
 /// Which of the links under the pointer a click follows.
@@ -169,6 +174,8 @@ pub struct TerminalView {
     pointer: Option<(Point<Pixels>, Modifiers)>,
     hovered: Option<HoveredLink>,
     link_press: Option<LinkPress>,
+    /// The cell the program was last told the pointer is on.
+    reported_cell: Option<(usize, usize)>,
     file_lookup: Option<FileLookup>,
     /// The folders paths are looked for in, and when they were read.
     link_folders: Option<(Instant, Vec<PathBuf>)>,
@@ -199,6 +206,7 @@ impl TerminalView {
             pointer: None,
             hovered: None,
             link_press: None,
+            reported_cell: None,
             file_lookup: None,
             link_folders: None,
             find: None,
@@ -914,8 +922,9 @@ impl TerminalView {
         if modifiers.secondary(cx) {
             return Some(Follows::All);
         }
-        // A program that reads the mouse itself gets the plain clicks.
-        (!self.mouse_mode(modifiers)).then_some(Follows::Plain)
+        // Also when the program reads the mouse itself, as JetBrains does:
+        // it gets every click that is not on a link.
+        Some(Follows::Plain)
     }
 
     /// The link at a position in the window. Asks the file system when the
@@ -1134,6 +1143,8 @@ impl TerminalView {
                     at: event.position,
                     moved: false,
                     kept_from_program: self.mouse_mode(&event.modifiers),
+                    plain: follows == Follows::Plain,
+                    forwarded: false,
                 });
             }
         }
@@ -1148,6 +1159,7 @@ impl TerminalView {
                 _ => return,
             };
             self.report_mouse(button, true, event.position, &event.modifiers);
+            self.reported_cell = self.viewport_cell(event.position);
             // The program reads the right button: no menu (Shift+right-click
             // opens it).
             if event.button == MouseButton::Right {
@@ -1190,30 +1202,39 @@ impl TerminalView {
             // A press that was released elsewhere is over.
             self.link_press = None;
             self.refresh_hover(cx);
+            self.report_motion(None, event.position, &event.modifiers);
             return;
         }
+        let mut forward_press = None;
         if let Some(press) = &mut self.link_press {
             if !press.moved && near(press.at, event.position) {
                 // Still a click on the link, not a selection.
                 return;
             }
+            if !press.moved && press.kept_from_program && press.plain {
+                press.forwarded = true;
+                forward_press = Some(press.at);
+            }
             press.moved = true;
-            let kept_from_program = press.kept_from_program;
+            let swallowed = press.kept_from_program && !press.forwarded;
             if self.hovered.take().is_some() {
                 cx.notify();
             }
-            if kept_from_program {
+            if let Some(at) = forward_press {
+                self.report_mouse(0, true, at, &event.modifiers);
+            }
+            if swallowed {
                 return;
             }
         }
         if self.mouse_mode(&event.modifiers) {
-            let motion = self.session.as_ref().is_some_and(|s| {
-                s.mode()
-                    .intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
-            });
-            if motion && event.pressed_button == Some(MouseButton::Left) {
-                self.report_mouse(32, true, event.position, &event.modifiers);
-            }
+            let button = match event.pressed_button {
+                Some(MouseButton::Left) => 0,
+                Some(MouseButton::Middle) => 1,
+                Some(MouseButton::Right) => 2,
+                _ => return,
+            };
+            self.report_motion(Some(button), event.position, &event.modifiers);
             return;
         }
         if !self.selecting {
@@ -1227,6 +1248,34 @@ impl TerminalView {
             }
             cx.notify();
         }
+    }
+
+    /// Tells the program where the pointer moved, a button held or not,
+    /// once per cell, as far as it asked: 1002 for drags, 1003 for every
+    /// move (which is how a program knows what is under the pointer).
+    fn report_motion(
+        &mut self,
+        button: Option<u8>,
+        position: Point<Pixels>,
+        modifiers: &Modifiers,
+    ) {
+        if !self.mouse_mode(modifiers) {
+            return;
+        }
+        let Some(mode) = self.session.as_ref().map(|s| s.mode()) else {
+            return;
+        };
+        let asked = match button {
+            Some(_) => mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION),
+            None => mode.contains(TermMode::MOUSE_MOTION),
+        };
+        let cell = self.viewport_cell(position);
+        if !asked || cell.is_none() || cell == self.reported_cell {
+            return;
+        }
+        self.reported_cell = cell;
+        // 3 is "no button"; 32 marks a move.
+        self.report_mouse(32 + button.unwrap_or(3), true, position, modifiers);
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1246,7 +1295,7 @@ impl TerminalView {
                 cx.notify();
                 return;
             }
-            if press.kept_from_program {
+            if press.kept_from_program && !press.forwarded {
                 return;
             }
         }

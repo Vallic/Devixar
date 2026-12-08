@@ -52,7 +52,7 @@ pub fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
 /// A path's `file://` URI. `windows`: a Windows path, `C:\a\b.rs` →
 /// `file:///C:/a/b.rs`, `\\server\share\a` → `file://server/share/a`;
 /// the `\\?\` that canonical paths start with is left out.
-fn uri_text(path: &str, windows: bool) -> String {
+pub(crate) fn uri_text(path: &str, windows: bool) -> String {
     let mut out = String::from("file://");
     let mut path = path.to_string();
     if windows {
@@ -82,7 +82,7 @@ fn uri_text(path: &str, windows: bool) -> String {
 
 /// The path a `file://` URI names; see [`uri_text`]. Servers on Windows
 /// write the drive as they like: `file:///c%3A/a`.
-fn path_text(uri: &str, windows: bool) -> Option<String> {
+pub(crate) fn path_text(uri: &str, windows: bool) -> Option<String> {
     let rest = uri.strip_prefix("file://")?;
     let bytes = rest.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -104,7 +104,7 @@ fn path_text(uri: &str, windows: bool) -> Option<String> {
         return Some(path);
     }
     let drive = |p: &str| p.as_bytes().get(1) == Some(&b':');
-    let path = match path.strip_prefix('/') {
+    let mut path = match path.strip_prefix('/') {
         // `/C:/a` → `C:/a`; `/a` has no drive and stays.
         Some(rest) if drive(rest) => rest.to_string(),
         Some(_) => path,
@@ -113,6 +113,10 @@ fn path_text(uri: &str, windows: bool) -> Option<String> {
         None if !path.is_empty() && !drive(&path) => format!("//{path}"),
         None => path,
     };
+    // The drive as Windows writes it, so it reads the same as a tab's path.
+    if drive(&path) {
+        path[..1].make_ascii_uppercase();
+    }
     Some(path.replace('/', "\\"))
 }
 
@@ -1337,6 +1341,11 @@ impl LspStore {
     /// checks the whole project (Rust's and Go's do).
     pub fn problems(&self) -> Vec<Problem> {
         problems_of(&self.raw_diagnostics, &self.root)
+    }
+
+    /// What the servers reported, per file, as they reported it.
+    pub fn reported(&self) -> &HashMap<PathBuf, Vec<lsp::Diagnostic>> {
+        &self.raw_diagnostics
     }
 
     /// Stops the servers of a window left in the background, for the memory
@@ -4908,7 +4917,7 @@ mod tests {
         // As servers write it: a small drive letter, the colon escaped.
         assert_eq!(
             path_text("file:///c%3A/a/b.rs", true).as_deref(),
-            Some(r"c:\a\b.rs")
+            Some(r"C:\a\b.rs")
         );
         // Elsewhere nothing of this.
         assert_eq!(uri_text("/C:/a", false), "file:///C%3A/a");

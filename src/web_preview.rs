@@ -29,7 +29,7 @@ pub struct PreviewServer {
 impl PreviewServer {
     /// Serves `root` on a free port of 127.0.0.1.
     pub fn start(root: &Path) -> io::Result<PreviewServer> {
-        let root = root.canonicalize()?;
+        let root = dunce::canonicalize(root)?;
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let addr = listener.local_addr()?;
         let version = Arc::new(AtomicU64::new(1));
@@ -63,7 +63,7 @@ impl PreviewServer {
 
     /// The address of `path` on the server, if it is inside the project.
     pub fn url(&self, path: &Path) -> Option<String> {
-        let path = path.canonicalize().ok()?;
+        let path = dunce::canonicalize(path).ok()?;
         let relative = path.strip_prefix(&self.root).ok()?;
         let parts: Vec<String> = relative
             .components()
@@ -197,7 +197,7 @@ fn resolve(root: &Path, path: &str) -> Option<PathBuf> {
             p => file.push(p),
         }
     }
-    let file = file.canonicalize().ok()?;
+    let file = dunce::canonicalize(&file).ok()?;
     file.starts_with(root).then_some(file)
 }
 

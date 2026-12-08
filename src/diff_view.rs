@@ -14,7 +14,7 @@ use gpui_kit::*;
 use crate::languages::Languages;
 
 /// Parses `patch` and gives each file its language, for syntax colors.
-fn files(patch: &str, cx: &App) -> Result<Vec<DiffFile>, String> {
+pub(crate) fn files(patch: &str, cx: &App) -> Result<Vec<DiffFile>, String> {
     let files = DiffFile::parse(patch)
         .map_err(|err| format!("Could not read the diff: {}", err.message()))?;
     let languages = Languages::global(cx);

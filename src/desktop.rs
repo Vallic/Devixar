@@ -70,7 +70,7 @@ fn entry(exe: &Path, icon: &Path) -> String {
 }
 
 pub fn install() -> Result<()> {
-    let exe = std::env::current_exe()?.canonicalize()?;
+    let exe = dunce::canonicalize(&std::env::current_exe()?)?;
     let (desktop, icon) = paths()?;
     for path in [&desktop, &icon] {
         if let Some(dir) = path.parent() {

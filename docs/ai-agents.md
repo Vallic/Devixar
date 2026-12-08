@@ -48,6 +48,65 @@ install folders):
 
 Settings → Coding Agents shows which of them were found, and where.
 
+## Claude Code in the editor
+
+Claude Code started in a terminal tab of a Devixar window connects to that
+window, as it does to VS Code and the JetBrains IDEs:
+
+- **Its edits show as diffs.** Before Claude Code changes or creates a file,
+  the change shows over the editor, side by side or unified, with
+  **Accept** and **Reject**. You can also answer in Claude Code's own
+  prompt, as usual; the diff closes either way. The keyboard stays in the
+  terminal.
+- **It sees what you see:** the file and the lines you have selected, which
+  files are open, and the errors and warnings the language servers report.
+- **Ctrl+Alt+K** (or Find Action → Mention in Claude Code) adds the open
+  file to Claude Code's prompt as an @-mention, with the selected lines.
+- **It can open files** in the editor, selecting the text it points at.
+
+In a terminal outside Devixar, run `/ide` in Claude Code and pick Devixar:
+the window of the project you started it in is listed.
+
+How it connects: each window listens on a port on this computer only, and
+writes it, with a random token Claude Code has to send back, to
+`~/.claude/ide/PORT.lock` (readable only by you). Its terminals carry the
+port in `CLAUDE_CODE_SSE_PORT`. Closing the window removes the file. This is
+the same protocol Claude Code's VS Code and JetBrains plugins use; it is not
+documented by Anthropic, so a Claude Code update could change it.
+
+To turn it off: Settings → Coding Agents → Claude Code, or
+`claude_code_ide = false` in `settings.toml`. It is only started where
+Claude Code has been set up (`~/.claude` exists).
+
+## Gemini CLI in the editor
+
+Gemini CLI started in a terminal tab of a Devixar window connects to that
+window too, once its IDE mode is on: run `/ide enable` in Gemini CLI once,
+and it remembers. When Gemini CLI offers to connect to Devixar, answer No
+and run `/ide enable` instead: its Yes looks for an editor extension, which
+Devixar does not need.
+
+- **Its edits show as diffs**, as Claude Code's do, with **Accept** and
+  **Reject**. Answering in Gemini CLI's own prompt works too; the diff
+  closes either way.
+- **It knows what you see:** which files are open, the one you are in,
+  where the cursor is and what is selected (up to 10 files, as many as
+  Gemini CLI keeps).
+
+Gemini CLI's own folder trust still applies: Devixar does not tell it to
+trust the project.
+
+How it connects: each window listens on a port on this computer only, and
+writes it, with a random token Gemini CLI has to send back, to
+`gemini/ide/gemini-ide-server-PID-PORT.json` in the temporary folder
+(readable only by you). Its terminals carry the port in
+`GEMINI_CLI_IDE_SERVER_PORT`. Closing the window removes the file. This is
+the protocol of Gemini CLI's own VS Code companion.
+
+To turn it off: Settings → Coding Agents → Gemini CLI, or
+`gemini_cli_ide = false` in `settings.toml`. It is only started where
+Gemini CLI has been set up (`~/.gemini` exists).
+
 ## Agent sessions
 
 The Agent Sessions tool window (the robot on the right) lists the coding
