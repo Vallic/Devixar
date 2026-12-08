@@ -14,6 +14,7 @@ mod agents;
 mod app_root;
 mod assets;
 mod blame_view;
+mod clipboard_history;
 mod code_style;
 mod containers;
 mod csv_view;
@@ -24,6 +25,7 @@ mod desktop;
 mod diff_view;
 mod docs;
 mod editor;
+mod emmet;
 mod extensions;
 mod file_icons;
 mod fonts;
@@ -39,7 +41,9 @@ mod languages;
 mod licenses;
 mod local_history;
 mod local_history_view;
+mod locations_panel;
 mod lsp;
+mod matching;
 mod memory;
 mod notifications;
 mod outline;
@@ -50,6 +54,7 @@ mod projects;
 mod run_context;
 mod runtimes;
 mod schemas;
+mod scratch;
 mod scrollbar;
 mod search;
 mod server_download;
@@ -57,7 +62,9 @@ mod settings;
 mod settings_view;
 mod shortcuts;
 mod signature;
+mod snippet;
 mod structure_panel;
+mod symbols;
 mod tasks;
 mod terminal;
 mod themes;
@@ -65,6 +72,7 @@ mod tree_search;
 mod update;
 mod web_preview;
 mod welcome;
+mod words;
 mod workspace;
 
 use std::path::{Path, PathBuf};
@@ -227,6 +235,8 @@ fn main() {
         databases::init(cx);
         project_panel::init(cx);
         tree_search::init(cx);
+        search::init(cx);
+        locations_panel::init(cx);
         structure_panel::init(cx);
         licenses::init(cx);
         update::init(cx);
@@ -236,6 +246,9 @@ fn main() {
         lsp::init(cx);
         debugger::init(cx);
         for problem in keymap::apply(cx) {
+            log::warn!("{problem}");
+        }
+        for problem in snippet::load(cx) {
             log::warn!("{problem}");
         }
 

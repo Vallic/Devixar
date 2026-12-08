@@ -19,12 +19,41 @@ terminal tabs at the bottom.
 | Terminal | bottom | Alt+F12 |
 | Git (changes and log) | bottom | Alt+9 |
 | Debug | bottom | Alt+5 |
+| Problems | bottom (the triangle on the left) | Alt+6 |
+| Usages | bottom | Alt+F7 |
 
 The title bar has the branch switcher next to Tasks, and the gear that opens
 [Settings](settings.md).
 
+**Files in the project tree.** Ctrl+click and Shift+click (or Shift+Up and
+Shift+Down) select several rows; the right-click menu and Delete then act
+on all of them. Ctrl+C or Ctrl+X and then Ctrl+V copy or move files into
+the selected folder (a file's folder when a file is selected), and Ctrl+D
+duplicates: a copy that would take an existing name is called `a copy.txt`,
+then `a copy 2.txt`. Drag rows onto a folder to move them, after a
+question; open tabs follow, and language servers may update the imports
+that name them. Files dropped from a file manager are copied in. Copied
+files paste into other apps as their paths; on macOS and Windows files
+copied in a file manager paste into the tree, on Linux the file manager's
+text does when it is only paths.
+
+**Dropping files on the window.** Files dragged from a file manager onto
+the editor open in tabs (up to 20 at once), and a folder opens as a
+project, in this window or another as [Settings](settings.md) say. On the
+start screen a file opens with the project it belongs to. A row of the
+project tree dropped on the editor opens the file. Dropped on the terminal,
+files and tree rows type their paths, quoted for the shell, without Enter.
+
 Ctrl+Shift+F12 hides every tool window for a full-width editor, and brings
 the same ones back.
+
+**Split editor.** Split Right and Split Down, in a tab's menu and in Find
+Action, show two files side by side or one above the other; the divider
+can be dragged. Move Tab to the Other Group, Go to the Other Group and
+Unsplit are in Find Action too. Ctrl+Enter (or Ctrl+click) in Go to File,
+Recent Files and the other choosers opens the file in the other group. A
+split shows a file once, so it needs two open files; closing a group's
+last tab ends it, and it comes back with the project.
 
 See [Keymap](keymap.md) for all shortcuts.
 
@@ -39,7 +68,12 @@ themselves.
 
 **Tabs.** A middle click closes a tab. Its menu (right click) closes the
 tabs to its left or right, and reopens the tab closed last; Reopen Closed
-Tab is in Find Action too. Ctrl+Tab opens Recent Files, as Ctrl+E does.
+Tab is in Find Action too.
+
+**Switching files.** A quick Ctrl+Tab goes back to the file you used
+before. Hold Ctrl and the list of recent files stays open: Tab moves down
+it, Shift+Tab up, and letting go of Ctrl opens the selected file. Ctrl+E
+opens the same list, to search in and pick with Enter.
 
 **Lines.**
 
@@ -53,6 +87,9 @@ Tab is in Find Action too. Ctrl+Tab opens Recent Files, as Ctrl+E does.
 
 With nothing selected, Ctrl+C copies the whole line and Ctrl+X cuts it;
 Ctrl+V then puts it above the line the caret is in, whole.
+Ctrl+Shift+V (Paste from History) lists the last 20 texts copied or cut in
+the editor, newest first, and pastes the one you pick. They are kept in
+memory only, for every window, and gone when Devixar closes.
 
 **Folding.** Ctrl+Shift+[ collapses the block the caret is in and
 Ctrl+Shift+] expands it, as the arrows beside the line numbers do. Collapse
@@ -64,28 +101,120 @@ none, and Find Action → Soft Wrap in This Tab switches the open tab.
 
 **Problems.** F2 goes to the next error in the file and Shift+F2 to the
 previous one (to warnings when there are no errors). The status bar counts
-them, and shows what the problem at the caret says.
+them, and shows what the problem at the caret says. The Problems tool
+window (Alt+6, or a click on the count) lists what the language servers
+report, by file: for the open files, and for the whole project where the
+server checks it all (Rust's and Go's). Enter or a click goes there.
+
+**Typing.** Home goes to the first character of the line, and pressed
+again to its start. Backspace in a line's indentation removes one level of
+it. Enter continues a `///` or `/** */` doc comment and a Markdown list or
+quote; Enter on an empty item ends the list. Ctrl+Up and Ctrl+Down scroll
+by a line without moving the caret.
+
+**Selecting.**
+
+| | Keys |
+| --- | --- |
+| Select the word at the caret, then add its next occurrence with a caret of its own | Alt+J |
+| Take the last one back / select all occurrences | Alt+Shift+J / Ctrl+Alt+Shift+J |
+| Expand the selection to the word, expression, block… / shrink it | Alt+Up / Alt+Down |
+| Add a caret above / below | Ctrl+Alt+Up / Ctrl+Alt+Down |
+| Select a page up / down | Shift+PageUp / Shift+PageDown |
+
+**Brackets and the word at the caret.** The bracket that matches the one
+at the caret is framed, and Ctrl+Shift+\ jumps to it. The other places the
+word at the caret (or the selected text) is written in the file are
+marked; Settings → Editor turns that off.
+
+**Right margin.** A line at the column the file's
+[code style](code-style.md) lets lines reach (`max_line_length`); Settings →
+Editor turns it off.
+
+## Snippets and Emmet
+
+Type a snippet's prefix and press Tab: `fore` in PHP writes a `foreach`,
+`log` in JavaScript a `console.log()`, `iferr` in Go an error check. Tab
+then moves to the next place to fill in, Shift+Tab back, and the last Tab
+leaves the caret where the snippet ends. Ctrl+J lists the snippets of the
+file's language to pick one.
+
+Devixar comes with snippets for PHP, JavaScript and TypeScript, Rust, Go,
+Python and Bash. Your own go in `~/.config/devixar/snippets.toml` ("Edit
+snippets.toml" in Find Action); one with the same prefix replaces the
+built-in one, and saving the file applies it:
+
+```toml
+[php.pubf]
+description = "public function"
+body = '''
+public function ${1:name}($2): ${3:void}
+{
+	$0
+}'''
+```
+
+`$1`, `$2`… are the places to fill in, `${1:text}` with a default,
+`${1|one,two|}` with a choice; `$0` is where the caret ends. A leading tab
+in the body is one indent of the file, spaces or tabs as its code style
+says. Languages are named as in the status bar's language list; JavaScript
+snippets also work in TypeScript, HTML ones in Twig, CSS ones in SCSS.
+
+**Emmet.** In HTML and Twig, Tab after an abbreviation writes the markup:
+`ul>li.item$*3` gives a list of three items `item1` to `item3`,
+`div#main>p+a[href]` a `div` with a paragraph and a link, `!` a whole HTML5
+page; Tab then goes through the places to fill in. A plain word expands
+only when it is an HTML tag, so Tab after other words indents as usual.
+Settings → Editor → Emmet turns it off.
 
 ## Search
 
 - **The Search tool window** (Alt+3, the magnifier under the project icon)
   finds text in the project's files and keeps the results while you open
   them. Aa matches case (a capital letter in the text does too), W whole
-  words, .* a regular expression. "File names…" takes the text to Go to
-  File.
+  words, .* a regular expression, +ign also looks in what `.gitignore`
+  leaves out. "File names…" takes the text to Go to File.
+- **File mask**: the funnel button opens a field for gitignore-style
+  globs, separated by commas: `*.php, *.inc` looks in those files only,
+  `!tests/**` leaves the top-level `tests` folder out (`!**/tests/**` any
+  `tests` folder).
+- **Replace in Files** (Ctrl+Shift+R, or the replace button): type the
+  replacement and press Enter or "Replace All…". A list of the files with
+  matches comes first, each with a checkbox and its count; nothing changes
+  before you press Replace. Files open in a tab change there, where Ctrl+Z
+  undoes it; the others change on disk after their content went to Local
+  History. With a regular expression, `$1` or `${name}` put in a group
+  (`${1}x` when letters follow). Files over 2 MB and files that are not
+  UTF-8 are left alone, and the list says how many.
 - **Go to File** (Ctrl+Shift+N): fuzzy; `file:line` works.
+- **Go to Symbol** (Ctrl+Alt+Shift+N): a function, class or method anywhere
+  in the project by name, from the running language servers, or from the
+  project's files themselves where none runs.
 - **Recent Files** (Ctrl+E).
 - **Find in Files** (Ctrl+Shift+F): smart case, `re:` for a regex, `w:` for
   whole words.
 - **File Structure popup** (Ctrl+F12).
 - **Find Action** (Ctrl+Shift+A): run a command by its name.
 
-In a file: Find (Ctrl+F), Replace (Ctrl+R) and Go to Line (Ctrl+G).
+Go to File and Find in Files skip what `.gitignore` leaves out (`vendor`,
+`node_modules`, a Drupal site's `web/core`); "Include ignored files"
+(Alt+I) looks there too.
+
+**In a file**: Find (Ctrl+F) opens the find bar, Replace (Ctrl+R) with a
+replace field. It matches case, whole words or a regular expression,
+counts and marks every match, and F3 / Shift+F3 go to the next and
+previous one, also after the bar is closed. Replacing with a regular
+expression takes `$1` groups. Go to Line is Ctrl+G.
 
 ## Structure
 
 The Structure tool window (Alt+7) shows the structure of the current file and
 follows the cursor.
+
+**Breadcrumbs** under the editor show the folders and the file of the open
+tab, then the class, function or heading the caret is in. Click a folder or
+the file to show it in the project tree, a symbol to go to its name. They
+can be turned off in Settings → Editor.
 
 ## Markdown preview
 
@@ -172,7 +301,19 @@ Ctrl+Shift+T asks what to open: Terminal (Enter) or one of your
 Ctrl+PgDn / Ctrl+PgUp switch tabs and Ctrl+F4 closes one. Typing `exit` (or
 Ctrl+D) closes the tab, a task's or an agent's tab too, and the terminal
 with its last tab. A shell that fails as it starts keeps its tab, so its
-error can be read.
+error can be read. Double-click a tab, or right-click it, to give it a name
+of your own; programs then no longer change it.
+
+Right-click in the terminal for Copy, Paste, Select All, Find, Clear Buffer
+(the output and its scrollback), and Rename, New and Close Tab. In a program
+that reads the mouse (Vim, htop, lazygit) the right button is the
+program's: there the menu opens with Shift+right-click.
+
+Ctrl+Shift+F (Cmd+F on macOS) finds text in the output, scrollback
+included: every match on screen is marked, Enter goes to the one above
+(older output) and Shift+Enter to the one below. Aa matches case and .*
+takes a regular expression. Escape closes the bar and you type in the
+terminal again. Ctrl+F stays with the shell.
 
 Keys go to the program in the terminal: Tab completes in the shell, and
 Shift+Tab and Escape are that program's too. The terminal speaks the
@@ -231,6 +372,26 @@ attention, with a red count of the unread ones:
 A notice stays until you dismiss it; a failed task's goes away when the
 task passes. Short confirmations still pop up and fade.
 
+## Files
+
+- **New Untitled File** (Find Action) opens an empty file; Ctrl+S asks
+  where to save it. **Save As…** saves any file under another name.
+- **Scratch files** (Ctrl+Alt+Shift+Insert): a file of a language you
+  choose, kept in Devixar's own folder rather than the project, for trying
+  something out. Scratch Files… (Find Action) lists them.
+- **Copy Path** (Ctrl+Shift+C), Copy Path in Project, and **Copy
+  Reference** (Ctrl+Alt+Shift+C), which copies `src/cart.php:12` for the
+  caret's line; also in the tab's and the editor's menus.
+- **Encodings and line endings.** A file that is not UTF-8 is read in the
+  encoding set in Settings → Editor (Windows-1252 unless changed) and saved
+  back in it; UTF-16 and a byte order mark are recognized and kept. Click
+  the status bar's encoding to reopen or save in another, its line endings
+  to switch between LF and CRLF, its language to highlight the file as
+  another.
+- A file opens again where it was left: the caret and scroll position are
+  remembered for the last 60 files of a project. Two open files of the
+  same name show their folders in the tab.
+
 ## Saving and reloading
 
 - Files changed on disk reload automatically; unsaved edits are never
@@ -249,6 +410,9 @@ task passes. Short confirmations still pop up and fade.
   adding the final newline, which would move text under the cursor; the
   other saves do them. Devixar's own settings, keymap and themes wait for
   an explicit save (Ctrl+S), so a half-typed line is not applied.
+- **Reformat on save**: with `format_on_save = true` in a
+  [code style](code-style.md) (or Settings → Code Style), Ctrl+S
+  reformats the file before saving it. Autosave doesn't.
 - The session (open files, expanded folders) is restored per project.
 - [Local history](git.md#local-history) keeps a copy of each file as you
   save it, or as a tool changes it.
@@ -269,7 +433,10 @@ Auto-Indent Lines and comment toggling are in [Code style](code-style.md).
 | Quick fixes and refactorings | Alt+Enter (also Ctrl+. and Ctrl+Alt+Shift+T) |
 | Parameter Info | Ctrl+P |
 
-Find Usages lists every place with a preview of its line; type to filter.
+Find Usages lists every place with a preview of its line in the Usages
+tool window at the bottom, where it stays while you go through it with Up,
+Down and Enter. Show Usages (Ctrl+Alt+F7) shows them in a list to choose
+from instead; type to filter.
 Rename changes the name everywhere the language server knows of, in open
 and closed files, and says how many places changed; Ctrl+Z undoes it in
 an open file. Alt+Enter offers what the server has for the cursor or the
@@ -277,9 +444,18 @@ selection: fixes for the problem on the line, extract method or variable,
 inline, add the missing import, and so on, depending on the language
 server.
 
+The completion list holds what fits what is typed, the best fits first:
+the whole name, its beginning, the beginnings of its words (`gt` for
+`grandTotal`), a piece inside it, then its letters in order. Files without
+a language server complete the words already in the file from the third
+letter on (not in comments and strings; in Markdown and plain text only
+with Ctrl+Space). Settings → Editor → Complete words from the file turns
+that off.
+
 A completion that needs an import brings it: choosing `Order` adds
 `use App\Entity\Order;` (PHP), or the language's equivalent, with the
-name. A function or method gets its parentheses, `load()`, with the caret
+name, in PHP, Python, TypeScript, JavaScript and Rust; the list shows the
+module a name comes from. A function or method gets its parentheses, `load()`, with the caret
 between them when it takes parameters (in languages that call with
 parentheses, and not where one follows already).
 

@@ -727,6 +727,12 @@ fn scan_code_key(code: &str) -> Option<String> {
 /// VS Code command ids and the Devixar commands they correspond to.
 const VSCODE_COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.quickOpen", "go-to-file"),
+    ("git.commit", "git-commit"),
+    ("workbench.action.editor.nextChange", "next-change"),
+    ("workbench.action.editor.previousChange", "previous-change"),
+    ("git.revertSelectedRanges", "rollback-lines"),
+    ("git.push", "git-push"),
+    ("git.pull", "git-pull"),
     ("workbench.action.openRecent", "recent-files"),
     (
         "workbench.action.showAllEditorsByMostRecentlyUsed",
@@ -734,15 +740,17 @@ const VSCODE_COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "workbench.action.quickOpenPreviousRecentlyUsedEditor",
-        "recent-files",
+        "switch-file",
     ),
     (
         "workbench.action.quickOpenPreviousRecentlyUsedEditorInGroup",
-        "recent-files",
+        "switch-file",
     ),
     ("workbench.action.findInFiles", "find-in-files"),
     ("workbench.view.search", "find-in-files"),
+    ("workbench.action.replaceInFiles", "replace-in-files"),
     ("workbench.action.gotoSymbol", "file-structure"),
+    ("workbench.action.showAllSymbols", "go-to-symbol"),
     ("workbench.action.showCommands", "find-action"),
     ("workbench.action.tasks.runTask", "run-task"),
     ("workbench.action.debug.run", "rerun"),
@@ -770,6 +778,7 @@ const VSCODE_COMMANDS: &[(&str, &str)] = &[
     ("editor.action.reindentlines", "auto-indent"),
     ("editor.action.reindentselectedlines", "auto-indent"),
     ("editor.action.commentLine", "comment-line"),
+    ("editor.action.insertSnippet", "insert-snippet"),
     ("editor.action.blockComment", "comment-block"),
     ("editor.action.copyLinesDownAction", "duplicate-line"),
     ("editor.action.duplicateSelection", "duplicate-line"),
@@ -779,7 +788,8 @@ const VSCODE_COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.gotoLine", "go-to-line"),
     ("editor.action.revealDefinition", "go-to-definition"),
     ("editor.action.goToDeclaration", "go-to-definition"),
-    ("editor.action.goToReferences", "find-usages"),
+    ("editor.action.goToReferences", "show-usages"),
+    ("workbench.actions.view.problems", "toggle-problems"),
     ("references-view.findReferences", "find-usages"),
     ("editor.action.rename", "rename-symbol"),
     ("editor.action.quickFix", "code-actions"),
@@ -807,6 +817,11 @@ const VSCODE_COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.debug.stepOut", "step-out"),
     ("workbench.action.debug.stop", "debug-stop"),
     ("editor.debug.action.toggleBreakpoint", "toggle-breakpoint"),
+    (
+        "editor.debug.action.conditionalBreakpoint",
+        "edit-breakpoint",
+    ),
+    ("editor.debug.action.selectionToWatch", "add-to-watches"),
     ("workbench.action.navigateBack", "navigate-back"),
     ("workbench.action.navigateForward", "navigate-forward"),
     ("workbench.action.reopenClosedEditor", "reopen-closed-tab"),
@@ -830,7 +845,9 @@ const VSCODE_DEFAULTS: &[(&str, &str)] = &[
     ("go-to-file", "ctrl-e"),
     ("recent-files", "ctrl-r"),
     ("find-in-files", "ctrl-shift-f"),
+    ("replace-in-files", "ctrl-shift-h"),
     ("file-structure", "ctrl-shift-o"),
+    ("go-to-symbol", "ctrl-t"),
     ("find-action", "ctrl-shift-p"),
     ("find-action", "f1"),
     ("rerun", "ctrl-f5"),
@@ -1348,6 +1365,16 @@ pub fn parse_vscode_settings(text: &str) -> Imported {
         Some(other) => out.note(format!("files.autoSave “{other}” isn't a known value")),
         None => {}
     }
+    // Project tree. VS Code follows the open tab by default, Devixar not:
+    // only a value set there is taken over.
+    match root.get("explorer.autoReveal") {
+        Some(Json::Bool(on)) => out.set("select_opened_file", Value::Bool(*on)),
+        Some(Json::String(_)) => out.set("select_opened_file", Value::Bool(true)),
+        _ => {}
+    }
+    if let Some(on) = root.get("explorer.compactFolders").and_then(Json::as_bool) {
+        out.set("compact_folders", Value::Bool(on));
+    }
     match json_str(&root, "editor.renderWhitespace") {
         Some("all" | "boundary" | "trailing") => out.set("show_whitespace", Value::Bool(true)),
         Some("none" | "selection") => out.set("show_whitespace", Value::Bool(false)),
@@ -1485,8 +1512,20 @@ const JETBRAINS_ACTIONS: &[(&str, &str)] = &[
     ("HideAllWindows", "hide-tool-windows"),
     ("GotoFile", "go-to-file"),
     ("RecentFiles", "recent-files"),
+    ("CheckinProject", "git-commit"),
+    ("VcsShowNextChangeMarker", "next-change"),
+    ("VcsShowPrevChangeMarker", "previous-change"),
+    ("Vcs.RollbackChangedLines", "rollback-lines"),
+    ("Vcs.Push", "git-push"),
+    ("Vcs.UpdateProject", "git-pull"),
+    ("Switcher", "switch-file"),
     ("FindInPath", "find-in-files"),
+    ("ReplaceInPath", "replace-in-files"),
+    ("PasteMultiple", "paste-from-history"),
+    ("InsertLiveTemplate", "insert-snippet"),
     ("FileStructurePopup", "file-structure"),
+    ("GotoSymbol", "go-to-symbol"),
+    ("GotoClass", "go-to-symbol"),
     ("GotoAction", "find-action"),
     ("ChooseRunConfiguration", "run-task"),
     ("Run", "rerun"),
@@ -1518,7 +1557,8 @@ const JETBRAINS_ACTIONS: &[(&str, &str)] = &[
     ("GotoDeclaration", "go-to-definition"),
     ("GotoDeclarationOnly", "go-to-definition"),
     ("FindUsages", "find-usages"),
-    ("ShowUsages", "find-usages"),
+    ("ShowUsages", "show-usages"),
+    ("ActivateProblemsViewToolWindow", "toggle-problems"),
     ("RenameElement", "rename-symbol"),
     ("ShowIntentionActions", "code-actions"),
     ("Refactorings.QuickListPopupAction", "code-actions"),
@@ -1543,6 +1583,8 @@ const JETBRAINS_ACTIONS: &[(&str, &str)] = &[
     ("StepOut", "step-out"),
     ("Stop", "debug-stop"),
     ("ToggleLineBreakpoint", "toggle-breakpoint"),
+    ("ViewBreakpoints", "edit-breakpoint"),
+    ("Debugger.AddToWatch", "add-to-watches"),
 ];
 
 fn jetbrains_command(action: &str) -> Option<&'static str> {
@@ -2477,6 +2519,8 @@ mod tests {
             "[css]": { "editor.insertSpaces": false },
             "[haskell]": { "editor.tabSize": 2 },
             "[markdown]": { "editor.wordWrap": "on" },
+            "explorer.autoReveal": "focusNoScroll",
+            "explorer.compactFolders": false,
         }"##;
         let imported = parse_vscode_settings(text);
         assert_eq!(
@@ -2498,6 +2542,14 @@ mod tests {
             Some(&Value::Bool(true))
         );
         assert_eq!(setting(&imported, "tab_size"), Some(&Value::Int(2)));
+        assert_eq!(
+            setting(&imported, "select_opened_file"),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            setting(&imported, "compact_folders"),
+            Some(&Value::Bool(false))
+        );
 
         let styles = &imported.code_style;
         assert_eq!(styles[0].0, "default");

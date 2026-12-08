@@ -42,6 +42,170 @@ does the app when it offers the update (docs/releasing.md).
   Wrap in This Tab switches one tab.
 - Hide All Tool Windows (Ctrl+Shift+F12) leaves only the editor, and
   brings the same tool windows back.
+- Split editor: two files side by side or one above the other. Split
+  Right and Split Down are in a tab's menu and in Find Action, with Move
+  Tab to the Other Group, Go to the Other Group and Unsplit; the divider
+  can be dragged. Ctrl+Enter (or Ctrl+click) in Go to File, Recent Files
+  and the other choosers opens the file beside the one shown. A split
+  shows a file once, so it needs two open files; closing a group's last
+  tab ends the split, and the split comes back with the project.
+- Find in file has its own bar (Ctrl+F, Ctrl+R to replace) with match
+  case, whole words and regular expressions, a count of the matches,
+  which are all marked, F3 and Shift+F3 for the next and previous one
+  also after the bar is closed, and `$1` groups when replacing with a
+  regular expression.
+- Selecting: Select Next Occurrence (Alt+J) selects the word at the caret
+  and then adds its next occurrence with a caret of its own, Alt+Shift+J
+  takes the last one back and Ctrl+Alt+Shift+J selects them all. Expand
+  Selection (Alt+Up) grows the selection to the word, the expression, the
+  block and so on by the file's syntax, and Shrink Selection (Alt+Down)
+  goes back. Add Caret Above and Below are Ctrl+Alt+Up and Ctrl+Alt+Down.
+  Shift+PageUp and Shift+PageDown select a page.
+- The bracket that matches the one at the caret is framed, Go to Matching
+  Bracket (Ctrl+Shift+\) jumps to it, and the other places the word at
+  the caret is written in the file are marked (Settings → Editor →
+  Highlight the word at the caret).
+- Typing: Home goes to the first character of the line and then to its
+  start, Backspace in a line's indentation removes one level of it, and
+  Enter continues a `///` or `/** */` doc comment and a Markdown list or
+  quote (Enter on an empty item ends it). Ctrl+Up and Ctrl+Down scroll by
+  a line.
+- Completion:
+  - Names that need an import are completed with it in TypeScript,
+    JavaScript and Rust as well: choosing `HashMap` or a function another
+    module exports adds the `use` or `import` line, as PHP and Python did
+    already. The list shows which module a name comes from.
+  - The list holds what fits what is typed, the best fits first: the
+    whole name, its beginning, the beginnings of its words (`gt` for
+    `grandTotal` or `grand_total`), a piece inside it, then its letters in
+    their order; what matched is marked.
+  - Files without a language server complete the words already in the
+    file from the third letter on, and so does a file whose server has
+    nothing to offer; Ctrl+Space asks from the first letter. Not while
+    typing a comment or a string, and in Markdown and plain text only
+    with Ctrl+Space (Settings → Editor → Complete words from the file).
+- Files:
+  - New Untitled File (Find Action) opens an empty file that Ctrl+S asks
+    a name and place for, and Save As… saves any file under another name.
+  - Scratch files (Ctrl+Alt+Shift+Insert): a file of a language you
+    choose, kept in Devixar's own folder and not in the project, for
+    trying something out. Scratch Files… lists them.
+  - Encodings: a file that is not UTF-8 is read in the encoding set in
+    Settings → Editor (Windows-1252 unless changed) instead of as
+    replacement characters, and saved back in it; UTF-16 and a byte order
+    mark are recognized and kept. The status bar shows the encoding, the
+    line endings and the language, and a click on each changes it:
+    reopen or save in another encoding, switch between LF and CRLF, or
+    highlight the file as another language.
+  - A file opens again where it was left: the caret and the scroll
+    position are remembered for the last 60 files of a project.
+  - Reformat on save (Settings → Code Style, or `format_on_save` in a
+    project's code style): saving a file reformats it first.
+  - Two open files of the same name show their folders in the tab.
+  - Copy Path (Ctrl+Shift+C), Copy Path in Project and Copy Reference
+    (Ctrl+Alt+Shift+C), which copies `src/cart.php:12` for the caret's
+    line; also in the tab's and the editor's menus.
+- A line at the right margin, at the column the file's code style lets
+  lines reach (`max_line_length`); Settings → Editor → Show the right
+  margin turns it off.
+- Go to Symbol (Ctrl+Alt+Shift+N): a function, class or method anywhere in
+  the project by name, from the language servers that are running, or,
+  without one, from the project's files themselves.
+- Problems tool window (Alt+6, also a button on the left and a click on
+  the status bar's count): the errors and warnings the language servers
+  report, by file; Enter or a click goes there. It lists what the servers
+  report: for the open files, and for the whole project where the server
+  checks it all (Rust's and Go's).
+- Renaming a file or folder in the project tree also changes the imports
+  that name it, where the language server knows how (TypeScript's and
+  Rust's), and its open tabs follow it, also into another language when
+  the extension changes.
+- The language servers hear of the project's files created, changed and
+  deleted outside the editor: by an agent in the terminal, a `git
+  checkout` or another tool. A class an agent just wrote is known at
+  once, without restarting the server (PHP's, Python's and Go's servers
+  ask for this).
+- Go to File and Find in Files have "Include ignored files" (Alt+I), and
+  the Search tool window a `+ign` toggle: they then also look in what
+  `.gitignore` leaves out, such as `vendor`, `node_modules` or a Drupal
+  site's `web/core`.
+- Commit, push and pull. In the Git tool window each changed file has a
+  checkbox (ticked is staged) and under the list there is a commit
+  message with Commit, Commit and Push, and Amend. Ctrl+K goes to the
+  message, Ctrl+Enter commits. Push (Ctrl+Shift+K) and Pull (Ctrl+T) run
+  in a terminal tab, where passwords and SSH questions can be answered.
+  The branch in the title bar shows the commits to push and to pull
+  (↑1 ↓7).
+- Project tree: select several rows with Ctrl+click, Shift+click and
+  Shift+Up/Down (Ctrl+A for all); the menu and Delete act on all of them.
+  Copy, cut, paste and duplicate files and folders (Ctrl+C, Ctrl+X,
+  Ctrl+V, Ctrl+D); copies never overwrite (`a copy.txt`). Drag rows onto a
+  folder to move them, after a question; drop files from a file manager
+  to copy them in.
+- Replace in Files (Ctrl+Shift+R) in the Search tool window, and a file
+  mask (`*.php, !tests/**`) for search and replace. Replace All lists the
+  files with their number of matches to tick or untick first; open files
+  change in their tab (Ctrl+Z undoes it), the others on disk after their
+  content is kept in Local History.
+- The gutter marks lines added, changed and deleted since the last
+  commit. Alt+F5 / Alt+Shift+F5 jump between them, and Ctrl+Alt+Z
+  (Git: Rollback Lines) puts the lines at the caret back as committed.
+- Ctrl+Tab switches files as in JetBrains and VS Code: a quick press goes
+  back to the file used before; with Ctrl held, Tab steps through the
+  recent files and letting go opens the one selected. It used to open the
+  Recent Files list and wait for Enter.
+- Project tree: folders that only hold one folder share a row
+  (`src/main/java`), and "Always select the opened file" makes the tree
+  follow the tab you switch to. Both are in Settings → Project Tree; the
+  crosshair in the tree's header selects the opened file once (Alt+F1).
+- Terminal: Ctrl+Shift+F (Cmd+F on macOS) finds text in the output and
+  its scrollback, marking every match on screen; Enter and Shift+Enter go
+  up and down, with match case and regular expressions. A right-click menu
+  has Copy, Paste, Select All, Find, Clear Buffer and the tab commands
+  (Shift+right-click in programs that read the mouse). A tab can be
+  renamed by double-clicking it, or from its menu, and keeps that name.
+  Clear now empties the scrollback too.
+- Breadcrumbs under the editor: the folders and file of the open tab, and
+  the class, function or heading the caret is in; a click goes there.
+  Settings → Editor turns them off.
+- Merge conflicts: a click on a conflicted file in the Git tool window
+  shows its conflicts side by side with Accept Current, Accept Incoming and
+  Accept Both; Apply writes the result and marks the file resolved
+  (`git add`). The ✓ beside it marks a file resolved as it is.
+- Snippets: type a prefix and press Tab (`fore` in PHP, `log` in
+  JavaScript, `iferr` in Go), then Tab and Shift+Tab move between the places
+  to fill in. Ctrl+J lists the snippets of the file's language. Devixar
+  brings snippets for PHP, JavaScript and TypeScript, Rust, Go, Python and
+  Bash; your own go in `snippets.toml` (Find Action → Edit snippets.toml),
+  in the tab-stop syntax VS Code and others use.
+- Emmet in HTML and Twig: Tab after `ul>li.item$*3`, `div#main>p+a[href]`
+  or `!` writes the markup. Settings → Editor → Emmet turns it off.
+- Breakpoints with a condition, a hit count (`5`, `>= 5`, `% 5`) and, in
+  Go, a log message printed instead of stopping: right-click a breakpoint,
+  or Ctrl+Shift+F8 on its line. They have a ring in the gutter, apply to a
+  running session too, and one the debugger refuses (a typo in the
+  condition) says why.
+- Watches in the Debug window: an expression typed in its field, or Add to
+  Watches in the editor's menu while paused (the selection, or the
+  variable at the caret, such as `$this->name`), is evaluated at every stop
+  in the selected frame, and kept with the project. The field used to
+  evaluate once; in PHP it read variables in the top frame only.
+- Compare with Clipboard and Compare with File… (the editor's right-click
+  menu and Find Action): the open file, or the selection, against the
+  clipboard or another file, in the diff view.
+- Paste from History (Ctrl+Shift+V): the last 20 texts copied or cut in
+  the editor, newest first, to paste one. Kept in memory only.
+- Files dragged from a file manager open: on the editor in tabs, a folder
+  as a project, and on the start screen with their project. Dropped on the
+  terminal, files and project tree rows type their quoted paths.
+- Closing a terminal tab in which a program still runs (a dev server, a
+  build, an agent) asks first, and so do Close Project, opening another
+  project in the window, and closing the window, naming the tabs. Not on
+  Windows, whose console cannot tell.
+- Usages tool window: Find Usages (Alt+F7) now lists the usages in the
+  bottom area, where they stay while you go through them with Up, Down
+  and Enter. Show Usages (Ctrl+Alt+F7) still shows them in a list to
+  choose from.
 - The new commands are in Find Action, the shortcuts popup (F1) and
   Settings → Keymap, and the JetBrains and VS Code keymap imports know
   them.
@@ -53,6 +217,15 @@ does the app when it offers the update (docs/releasing.md).
 
 ### Fixed
 
+- With TypeScript 7's language server, no errors were shown: it reports a
+  file's problems only when asked, and Devixar did not ask. It now asks a
+  moment after typing stops, for the open files.
+- The completion list showed everything a language server sent, in the
+  order it came: with TypeScript's, Python's and Rust's servers that was
+  hundreds of names that had nothing to do with what was typed. See
+  Completion above.
+- The status bar's indent showed the default size, not the size the
+  file's code style sets.
 - Devixar crashed when Enter was pressed in the project tree's New File,
   New Folder or Rename dialog, or in Git: New Branch. Every version so far
   did.

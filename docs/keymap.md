@@ -7,9 +7,11 @@ searchable popup, with your own shortcuts included.
 | Action | Keys |
 | --- | --- |
 | Go to File | Ctrl+Shift+N |
-| Recent Files | Ctrl+E, Ctrl+Tab |
+| Recent Files | Ctrl+E |
+| Switch File (quick press: the file before; held: the list) | Ctrl+Tab |
 | Navigate back / forward (also the mouse's back and forward buttons) | Ctrl+Alt+Left / Ctrl+Alt+Right, or Ctrl+Alt+- / Ctrl+Shift+- |
 | Find in Files | Ctrl+Shift+F |
+| Replace in Files | Ctrl+Shift+R |
 | File Structure popup | Ctrl+F12 |
 | Find Action | Ctrl+Shift+A |
 | Run Task… | Alt+Shift+F10 |
@@ -20,8 +22,10 @@ searchable popup, with your own shortcuts included.
 | Project / Search / Structure / Documentation | Alt+1 / Alt+3 / Alt+7 / Alt+8 |
 | Terminal / new terminal or coding agent | Alt+F12 / Ctrl+Shift+T |
 | Git (changes and log) | Alt+9 |
+| Git: Commit / Push / Pull | Ctrl+K / Ctrl+Shift+K / Ctrl+T |
 | Hide all tool windows, and bring them back | Ctrl+Shift+F12 |
 | Next / previous terminal tab, close it | Ctrl+PgDn / Ctrl+PgUp, Ctrl+F4 |
+| Find in the terminal's output | Ctrl+Shift+F (in the terminal) |
 | Open a link in the terminal / any file path in it | Click / Ctrl+click |
 | Select file in project tree | Alt+F1 |
 | Save / save all | Ctrl+S / Ctrl+Shift+S |
@@ -35,10 +39,24 @@ searchable popup, with your own shortcuts included.
 | Toggle case (the selection, or the word at the caret) | Ctrl+Shift+U |
 | Start a new line below / above, from anywhere in the line | Shift+Enter / Ctrl+Alt+Enter |
 | Copy / cut the whole line (nothing selected) | Ctrl+C / Ctrl+X |
+| Paste from History (the last 20 copied texts) | Ctrl+Shift+V |
+| Insert snippet (or type its prefix, then Tab) | Ctrl+J |
+| Select next occurrence / undo / select all | Alt+J / Alt+Shift+J / Ctrl+Alt+Shift+J |
+| Expand / shrink selection | Alt+Up / Alt+Down |
+| Add caret above / below | Ctrl+Alt+Up / Ctrl+Alt+Down |
+| Go to matching bracket | Ctrl+Shift+\ |
+| Copy path / copy reference (`path:line`) | Ctrl+Shift+C / Ctrl+Alt+Shift+C |
+| New scratch file | Ctrl+Alt+Shift+Insert |
 | Collapse / expand the block at the caret | Ctrl+Shift+[ / Ctrl+Shift+] |
 | Next / previous problem in the file | F2 / Shift+F2 |
+| Next / previous change since the last commit | Alt+F5 / Alt+Shift+F5 (also Ctrl+Alt+Shift+Down / Up) |
+| Git: Rollback Lines (changed lines at the caret) | Ctrl+Alt+Z |
 | Go to line | Ctrl+G |
 | Find / replace in file | Ctrl+F / Ctrl+R |
+| Next / previous match | F3 / Shift+F3 |
+| Go to symbol in the project | Ctrl+Alt+Shift+N |
+| Problems tool window | Alt+6 |
+| Hide all tool windows | Ctrl+Shift+F12 |
 | Completion | Ctrl+Space |
 | Quick documentation (language server) | Ctrl+Q |
 | Parameter info (VS Code preset: Ctrl+Shift+Space) | Ctrl+P |
@@ -49,7 +67,7 @@ searchable popup, with your own shortcuts included.
 | In an image: zoom in / out, fit to the tab, actual size | Ctrl+= / Ctrl+-, Ctrl+0, Ctrl+1 |
 | Go to definition | Ctrl+B, F12, Ctrl+click |
 | Go to implementation / type declaration | Ctrl+Alt+B / Ctrl+Shift+B |
-| Find usages | Alt+F7 |
+| Find usages (the Usages tool window) / in a list to choose from | Alt+F7 / Ctrl+Alt+F7 |
 | Rename symbol | Shift+F6 |
 | Quick fixes and refactorings | Alt+Enter, Ctrl+. |
 | Reformat code (file, or the selected lines) | Ctrl+Alt+L |
@@ -59,12 +77,15 @@ searchable popup, with your own shortcuts included.
 | Step over / into / out | F8 / F7 / Shift+F8 |
 | Resume / stop | F9 / Ctrl+F2 |
 | Toggle breakpoint | Ctrl+F8, or click the gutter |
+| Breakpoint condition, hit count, log message | Ctrl+Shift+F8, or right-click it |
 | Debug tool window | Alt+5 |
 | Settings | Ctrl+Alt+S |
 | Keyboard shortcuts | F1 |
 
 In the project tree: arrows to move and expand, Enter to open, F4 to open,
 Delete to move to trash, Shift+F6 to rename, Escape back to the editor.
+Ctrl+click, Shift+click and Shift+Up/Down select several rows, Ctrl+A all;
+Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste files, Ctrl+D duplicates.
 
 ## Without a mouse
 

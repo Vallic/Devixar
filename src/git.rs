@@ -504,6 +504,111 @@ pub fn chosen(changes: &[Change], ticked: &[bool]) -> Vec<Change> {
         .collect()
 }
 
+/// The file's text in the last commit, as checked out (line ends as LF).
+/// None for a file git does not track, or outside a repository.
+pub fn head_text(file: &Path) -> Option<String> {
+    let name = file.file_name()?.to_str()?;
+    let spec = format!("HEAD:./{name}");
+    let text = git(file.parent()?, &["cat-file", "--filters", &spec]).ok()?;
+    Some(if text.contains('\r') {
+        text.replace("\r\n", "\n")
+    } else {
+        text
+    })
+}
+
+/// The commit HEAD is at; it changes with a commit, a switch, a pull.
+pub fn head_oid(root: &Path) -> Option<String> {
+    git(root, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .ok()
+        .map(|oid| oid.trim().to_string())
+}
+
+/// The paths to stage or unstage for `changes`: with a rename's old name,
+/// or its deletion half would stay behind.
+pub fn index_paths<'a>(changes: impl IntoIterator<Item = &'a Change>) -> Vec<String> {
+    let mut paths = Vec::new();
+    for change in changes {
+        paths.push(change.path.clone());
+        paths.extend(change.old_path.iter().cloned());
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// Adds `paths` to the index: their changes, new files and deletions.
+pub fn stage(top: &Path, paths: &[String]) -> Result<String, String> {
+    for chunk in paths.chunks(200) {
+        let mut args = vec!["add", "-A", "--"];
+        args.extend(chunk.iter().map(String::as_str));
+        git(top, &args)?;
+    }
+    Ok(String::new())
+}
+
+/// Takes `paths` out of the index again; the files keep their changes.
+pub fn unstage(top: &Path, paths: &[String]) -> Result<String, String> {
+    for chunk in paths.chunks(200) {
+        let mut args = vec!["restore", "--staged", "--"];
+        args.extend(chunk.iter().map(String::as_str));
+        if git(top, &args).is_err() {
+            // Before the first commit there is nothing to restore from.
+            let mut args = vec!["rm", "--cached", "--quiet", "--"];
+            args.extend(chunk.iter().map(String::as_str));
+            git(top, &args)?;
+        }
+    }
+    Ok(String::new())
+}
+
+fn commit_args(message: &str, amend: bool) -> Vec<&str> {
+    let mut args = vec!["commit", "-m", message];
+    if amend {
+        args.push("--amend");
+    }
+    args
+}
+
+/// Commits what is staged; `amend` replaces the last commit instead. Gives
+/// git's first line: `[main 1a2b3c4] The message`.
+pub fn commit(top: &Path, message: &str, amend: bool) -> Result<String, String> {
+    let out = git(top, &commit_args(message, amend))?;
+    Ok(out.lines().next().unwrap_or_default().trim().to_string())
+}
+
+/// The last commit's message, for Amend.
+pub fn last_message(top: &Path) -> Option<String> {
+    git(top, &["log", "-1", "--format=%B"])
+        .ok()
+        .map(|message| message.trim_end().to_string())
+        .filter(|message| !message.is_empty())
+}
+
+/// How many commits a branch is ahead of its upstream and behind it, from
+/// git's "ahead 1, behind 2".
+pub fn ahead_behind(track: &str) -> (u32, u32) {
+    let (mut ahead, mut behind) = (0, 0);
+    for part in track.split(',') {
+        match part.trim().split_once(' ') {
+            Some(("ahead", n)) => ahead = n.trim().parse().unwrap_or(0),
+            Some(("behind", n)) => behind = n.trim().parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    (ahead, behind)
+}
+
+/// The command that pushes the current branch: it sets the upstream on the
+/// first push. No branch name goes on the command line: names may hold
+/// characters the shell reads.
+pub fn push_command(current: Option<&Branch>) -> &'static str {
+    match current {
+        Some(branch) if branch.upstream.is_none() => "git push -u origin HEAD",
+        _ => "git push",
+    }
+}
+
 /// Undoes the uncommitted changes of `targets`, staged or not, so they match
 /// the last commit again. Files added since then are unstaged and, with
 /// `delete_added`, deleted. Runs in `top`.
@@ -650,6 +755,93 @@ pub fn date(time: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_a_files_committed_text() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        if head_oid(root).is_none() {
+            return; // Not a git checkout (a source tarball).
+        }
+        let text = head_text(&root.join("Cargo.toml")).expect("Cargo.toml is committed");
+        assert!(text.contains("[package]"));
+        assert!(!text.contains('\r'));
+        assert_eq!(head_text(&root.join("no-such-file.txt")), None);
+    }
+
+    #[test]
+    fn counts_commits_ahead_and_behind() {
+        assert_eq!(ahead_behind("ahead 1"), (1, 0));
+        assert_eq!(ahead_behind("behind 7"), (0, 7));
+        assert_eq!(ahead_behind("ahead 1, behind 2"), (1, 2));
+        assert_eq!(ahead_behind("gone"), (0, 0));
+        assert_eq!(ahead_behind(""), (0, 0));
+        assert_eq!(ahead_behind("ahead x"), (0, 0));
+    }
+
+    #[test]
+    fn a_first_push_sets_the_upstream() {
+        let branch = |upstream: Option<&str>| Branch {
+            name: "feature".into(),
+            remote: false,
+            current: true,
+            upstream: upstream.map(String::from),
+            track: String::new(),
+        };
+        assert_eq!(push_command(Some(&branch(None))), "git push -u origin HEAD");
+        assert_eq!(
+            push_command(Some(&branch(Some("origin/feature")))),
+            "git push"
+        );
+        assert_eq!(push_command(None), "git push");
+    }
+
+    #[test]
+    fn a_rename_is_staged_with_its_old_name() {
+        let change = |path: &str, old: Option<&str>| Change {
+            path: path.into(),
+            code: if old.is_some() { 'R' } else { 'M' },
+            area: Area::Staged,
+            old_path: old.map(String::from),
+        };
+        let changes = [
+            change("src/new.rs", Some("src/old.rs")),
+            change("a.rs", None),
+        ];
+        assert_eq!(index_paths(&changes), ["a.rs", "src/new.rs", "src/old.rs"]);
+        assert_eq!(commit_args("Fix it", false), ["commit", "-m", "Fix it"]);
+        assert_eq!(
+            commit_args("Fix it", true),
+            ["commit", "-m", "Fix it", "--amend"]
+        );
+    }
+
+    #[test]
+    fn stages_commits_and_unstages_in_a_repository() {
+        let dir = std::env::temp_dir().join(format!("devixar-commit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| git(&dir, args);
+        run(&["init", "--quiet"]).unwrap();
+        run(&["config", "user.name", "Test"]).unwrap();
+        run(&["config", "user.email", "test@example.invalid"]).unwrap();
+        run(&["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        // Before the first commit, unstaging falls back to `rm --cached`.
+        stage(&dir, &["a.txt".into()]).unwrap();
+        unstage(&dir, &["a.txt".into()]).unwrap();
+        assert_eq!(status(&dir).unwrap()[0].area, Area::Untracked);
+        stage(&dir, &["a.txt".into()]).unwrap();
+        let first = commit(&dir, "First", false).unwrap();
+        assert!(first.contains("First"), "{first}");
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        stage(&dir, &["a.txt".into()]).unwrap();
+        assert_eq!(status(&dir).unwrap()[0].area, Area::Staged);
+        unstage(&dir, &["a.txt".into()]).unwrap();
+        assert_eq!(status(&dir).unwrap()[0].area, Area::Unstaged);
+        commit(&dir, "Second message", true).unwrap();
+        assert_eq!(last_message(&dir).as_deref(), Some("Second message"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

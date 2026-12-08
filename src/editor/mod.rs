@@ -1,7 +1,17 @@
 //! The editor area: one tab per open file.
 
+mod caret;
+pub mod changes;
 pub mod edit_ops;
+pub mod encoding;
+pub mod find;
+pub mod groups;
 pub mod image_view;
+mod properties;
+pub mod scan;
+pub mod select;
+mod titles;
+pub use titles::reference;
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -13,11 +23,12 @@ use gpui_kit::component::highlighter::DiagnosticSeverity;
 use gpui_kit::component::input::{
     Copy as CopyText, Cut as CutText, Editor, EditorState, GoToDefinition, GutterColumn, Input,
     InputEdit, InputEditsEvent, InputEvent, InputHitArea, InputState, Paste as PasteText, Position,
-    Redo, Replace, Rope, RopeExt as _, Search, ShowCompletions, ShowHover, TabSize, TextDecoration,
-    TextDecorationCollection, default_context_menu,
+    RangeDecorationCollection, Redo, Replace, Rope, RopeExt as _, ShowCompletions, ShowHover,
+    TabSize, TextDecoration, TextDecorationCollection, default_context_menu,
 };
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{
@@ -28,7 +39,7 @@ use gpui_kit::*;
 
 use crate::code_style::{self, Style};
 use crate::languages::{LanguageDef, Languages};
-use crate::settings::Settings;
+use crate::settings::{FilePlace, Settings};
 
 actions!(
     editor,
@@ -53,11 +64,20 @@ actions!(
         OptimizeImports,
         RenameSymbol,
         FindUsages,
+        ShowUsages,
         GoToImplementation,
         GoToTypeDeclaration,
         ShowLocalHistory,
         ShowGitHistory,
         ShowGitDiff,
+        CompareWithClipboard,
+        CompareWithFile,
+        ResolveConflicts,
+        /// Tab: the next stop of a snippet, a snippet's or Emmet's
+        /// expansion, or else the indent it always was.
+        TabForward,
+        /// Shift+Tab: the previous stop of a snippet, or else outdent.
+        TabBackward,
         ParameterInfo,
         HideParameterInfo,
         NavigateBack,
@@ -71,12 +91,42 @@ actions!(
         ToggleSoftWrap,
         NextProblem,
         PreviousProblem,
+        NextChange,
+        PreviousChange,
+        RollbackLines,
         Collapse,
         Expand,
         CollapseAll,
         ExpandAll,
         CutLine,
         PasteLine,
+        FindNext,
+        FindPrevious,
+        CloseFind,
+        SmartHome,
+        SmartHomeSelect,
+        SmartBackspace,
+        SmartEnter,
+        GoToMatchingBracket,
+        AddCaretAbove,
+        AddCaretBelow,
+        SelectNextOccurrence,
+        UnselectOccurrence,
+        SelectAllOccurrences,
+        ExpandSelection,
+        ShrinkSelection,
+        SelectPageUp,
+        SelectPageDown,
+        ScrollLineUp,
+        ScrollLineDown,
+        CopyPath,
+        CopyRelativePath,
+        CopyReference,
+        SplitRight,
+        SplitDown,
+        MoveTabToOtherGroup,
+        FocusOtherGroup,
+        Unsplit,
     ]
 );
 
@@ -121,6 +171,12 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-alt-enter", StartNewLineAbove, Some(TEXT)),
         KeyBinding::new("f2", NextProblem, Some(TEXT)),
         KeyBinding::new("shift-f2", PreviousProblem, Some(TEXT)),
+        // JetBrains' keys, which GNOME takes for moving windows, and VS Code's.
+        KeyBinding::new("ctrl-alt-shift-down", NextChange, Some(TEXT)),
+        KeyBinding::new("ctrl-alt-shift-up", PreviousChange, Some(TEXT)),
+        KeyBinding::new("alt-f5", NextChange, Some(TEXT)),
+        KeyBinding::new("alt-shift-f5", PreviousChange, Some(TEXT)),
+        KeyBinding::new("ctrl-alt-z", RollbackLines, Some(TEXT)),
         KeyBinding::new("ctrl-shift-[", Collapse, Some(TEXT)),
         KeyBinding::new("ctrl-shift-]", Expand, Some(TEXT)),
         KeyBinding::new("ctrl-{", Collapse, Some(TEXT)),
@@ -136,6 +192,9 @@ pub fn init(cx: &mut App) {
             CutLine,
             Some(TEXT),
         ),
+        // Before the text field's own Tab, which runs when these pass.
+        KeyBinding::new("tab", TabForward, Some(TEXT)),
+        KeyBinding::new("shift-tab", TabBackward, Some(TEXT)),
         KeyBinding::new(
             if cfg!(target_os = "macos") {
                 "cmd-v"
@@ -162,6 +221,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-b", GoToDefinition, Some(INNER)),
         KeyBinding::new("shift-f6", RenameSymbol, Some(INNER)),
         KeyBinding::new("alt-f7", FindUsages, Some(INNER)),
+        KeyBinding::new("ctrl-alt-f7", ShowUsages, Some(INNER)),
         KeyBinding::new("ctrl-alt-b", GoToImplementation, Some(INNER)),
         KeyBinding::new("ctrl-shift-b", GoToTypeDeclaration, Some(INNER)),
         // The language server's quick fixes and refactorings.
@@ -178,17 +238,50 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("f12", GoToDefinition, Some(INNER)),
         KeyBinding::new("ctrl-space", ShowCompletions, Some(INNER)),
         KeyBinding::new("ctrl-q", ShowHover, Some(INNER)),
+        // Keys the editor has itself, done better where one caret is in the
+        // text; otherwise they are passed on to it.
+        KeyBinding::new("home", SmartHome, Some(TEXT)),
+        KeyBinding::new("shift-home", SmartHomeSelect, Some(TEXT)),
+        KeyBinding::new("backspace", SmartBackspace, Some(TEXT)),
+        KeyBinding::new("enter", SmartEnter, Some(TEXT)),
+        KeyBinding::new("ctrl-shift-\\", GoToMatchingBracket, Some(TEXT)),
+        KeyBinding::new("ctrl-|", GoToMatchingBracket, Some(TEXT)),
+        KeyBinding::new("ctrl-alt-up", AddCaretAbove, Some(TEXT)),
+        KeyBinding::new("ctrl-alt-down", AddCaretBelow, Some(TEXT)),
+        KeyBinding::new("ctrl-shift-c", CopyPath, Some(CONTEXT)),
+        KeyBinding::new("ctrl-alt-shift-c", CopyReference, Some(CONTEXT)),
+        KeyBinding::new("alt-j", SelectNextOccurrence, Some(TEXT)),
+        KeyBinding::new("alt-shift-j", UnselectOccurrence, Some(TEXT)),
+        KeyBinding::new("ctrl-alt-shift-j", SelectAllOccurrences, Some(TEXT)),
+        // JetBrains has these on Ctrl+W, which closes the tab here.
+        KeyBinding::new("alt-up", ExpandSelection, Some(TEXT)),
+        KeyBinding::new("alt-down", ShrinkSelection, Some(TEXT)),
+        KeyBinding::new("shift-pageup", SelectPageUp, Some(TEXT)),
+        KeyBinding::new("shift-pagedown", SelectPageDown, Some(TEXT)),
+        // F3 from the text and from the find bar's fields alike.
+        KeyBinding::new("f3", FindNext, Some(INNER)),
+        KeyBinding::new("shift-f3", FindPrevious, Some(INNER)),
+        KeyBinding::new("escape", CloseFind, Some("FindBar > Input")),
         // Escape the editor itself has no use for (it propagates then).
         KeyBinding::new("escape", HideParameterInfo, Some(CONTEXT)),
     ]);
+    // On macOS these keys are Mission Control's.
+    if !cfg!(target_os = "macos") {
+        cx.bind_keys([
+            KeyBinding::new("ctrl-up", ScrollLineUp, Some(TEXT)),
+            KeyBinding::new("ctrl-down", ScrollLineDown, Some(TEXT)),
+        ]);
+    }
 }
 
 /// Files larger than this open read-only and without highlighting.
-const LARGE_FILE: u64 = 8 * 1024 * 1024;
+pub const LARGE_FILE: u64 = 8 * 1024 * 1024;
 const MAX_FILE: u64 = 64 * 1024 * 1024;
 
 pub struct EditorTab {
     pub id: u64,
+    /// The side of a split editor the tab is on: 0, or 1 for the second.
+    pub group: u8,
     pub path: PathBuf,
     pub state: Entity<EditorState>,
     pub language: Option<Arc<LanguageDef>>,
@@ -197,6 +290,12 @@ pub struct EditorTab {
     pub conflict: bool,
     pub deleted: bool,
     pub crlf: bool,
+    /// How the text is stored in the file.
+    pub encoding: encoding::FileEncoding,
+    /// The language was chosen for this file, not taken from its name.
+    pub language_chosen: bool,
+    /// The breakpoint marks, which go by the file's path.
+    gutter: Rc<crate::debugger::GutterMarks>,
     pub hard_tabs: bool,
     /// The coding standard for this file (indentation, formatter, ...).
     pub style: Style,
@@ -208,6 +307,8 @@ pub struct EditorTab {
     /// Edits of the change being reported, from `InputEditsEvent`, which
     /// arrives just before `InputEvent::Change`.
     pending_edits: Vec<(InputEdit, Rope)>,
+    /// A snippet being filled in: Tab goes to its next stop.
+    snippet: Option<crate::snippet::Session>,
     /// Rendered Markdown for Markdown files, the picture for SVG and image files.
     preview: Option<Preview>,
     pub layout: PreviewLayout,
@@ -217,6 +318,23 @@ pub struct EditorTab {
     /// in full, in grey; in CSV each column's.
     hints: Option<TextDecorationCollection>,
     hints_task: Task<()>,
+    /// What the find bar found, marked in the text.
+    find_marks: RangeDecorationCollection,
+    /// The file as committed, to mark what changed since.
+    base: Option<Arc<str>>,
+    /// The lines changed since the last commit, in the gutter.
+    changes: gpui_kit::component::input::GutterDecorationCollection,
+    changes_task: Task<()>,
+    /// The bracket matching the one at the caret, and the other places its
+    /// word is written.
+    caret_marks: RangeDecorationCollection,
+    /// The caret, selection and text version the marks were last made for.
+    marks_key: Option<(usize, std::ops::Range<usize>, i32)>,
+    marks_task: Task<()>,
+    /// More than one caret may be in the text.
+    multi: bool,
+    /// What Select Next Occurrence selected so far.
+    occurrences: Option<select::Occurrences>,
     /// Parameter Info, while the caret is in a call.
     pub signature: Option<Rc<crate::signature::Signature>>,
     /// Where the caret was when Parameter Info was last asked for.
@@ -346,6 +464,10 @@ pub enum EditorPaneEvent {
     RevealInProject(PathBuf),
     /// A breakpoint was set or removed in the gutter.
     BreakpointsChanged(PathBuf),
+    /// Save was pressed in a file whose code style reformats on save.
+    FormatAndSave(u64),
+    /// Save was pressed in a file that has no place yet: it needs a name.
+    SaveAs(u64),
     /// The caret moved while Parameter Info is shown: it needs asking again.
     CaretMoved(u64),
 }
@@ -363,6 +485,8 @@ pub struct EditorPane {
     idle_save: Option<Task<()>>,
     /// Files changed since the last commit, for the tab names' colors.
     git_states: std::collections::HashMap<PathBuf, crate::git::FileState>,
+    /// The commit HEAD was at when last told; None before that.
+    git_head: Option<Option<String>>,
     /// Places the caret jumped from, the latest last, for Navigate Back.
     back: Vec<Place>,
     /// Places Navigate Back left, for Navigate Forward.
@@ -377,6 +501,21 @@ pub struct EditorPane {
     /// The `soft_wrap` setting the tabs follow: a tab toggled by hand keeps
     /// its own way until this changes.
     soft_wrap_setting: String,
+    /// Where the caret and the view were in files closed since, the most
+    /// recent first: they open there again.
+    places: Vec<FilePlace>,
+    /// A split editor: `Horizontal` for two groups side by side, `Vertical`
+    /// for one above the other.
+    split: Option<Axis>,
+    /// The tab each group shows, by id. The active tab is its group's.
+    shown: [Option<u64>; 2],
+    /// The selections Expand Selection made, to shrink back through.
+    expand: Option<select::ExpandStack>,
+    /// The find bar, while it is open.
+    find: Option<find::FindBar>,
+    /// What was looked for last, and how: for F3, and for the bar when it
+    /// opens again.
+    last_find: Option<(String, crate::search::FindOptions)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -398,6 +537,7 @@ impl EditorPane {
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
+            git_head: None,
             recent: Vec::new(),
             focus_handle: cx.focus_handle(),
             idle_save: None,
@@ -408,6 +548,12 @@ impl EditorPane {
             closed: Vec::new(),
             line_copy: None,
             soft_wrap_setting: Settings::global(cx).soft_wrap.clone(),
+            places: Vec::new(),
+            split: None,
+            shown: [None, None],
+            expand: None,
+            find: None,
+            last_find: None,
             _subscriptions: Vec::new(),
         }
     }
@@ -430,6 +576,44 @@ impl EditorPane {
 
     pub fn open_paths(&self) -> Vec<PathBuf> {
         self.tabs.iter().map(|t| t.path.clone()).collect()
+    }
+
+    /// The places files were left at, from the last session.
+    pub fn set_places(&mut self, places: Vec<FilePlace>) {
+        self.places = places;
+    }
+
+    /// Where the caret and the view are in the open files, then where they
+    /// were in files closed: for the session.
+    pub fn places(&self, cx: &App) -> Vec<FilePlace> {
+        let mut places: Vec<FilePlace> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| Self::place_of(tab, cx))
+            .collect();
+        for place in &self.places {
+            if places.len() >= crate::settings::PLACES {
+                break;
+            }
+            if !places.iter().any(|open| open.path == place.path) {
+                places.push(place.clone());
+            }
+        }
+        places
+    }
+
+    fn place_of(tab: &EditorTab, cx: &App) -> Option<FilePlace> {
+        if tab.image_only {
+            return None;
+        }
+        let state = tab.state.read(cx);
+        let position = state.cursor_position();
+        Some(FilePlace {
+            path: tab.path.clone(),
+            line: position.line,
+            column: position.character,
+            scroll: f32::from(state.scroll_offset().y),
+        })
     }
 
     pub fn recent_files(&self) -> &[PathBuf] {
@@ -525,6 +709,7 @@ impl EditorPane {
             return;
         }
         self.active = ix;
+        self.shown[self.tabs[ix].group as usize] = Some(self.tabs[ix].id);
         let path = self.tabs[ix].path.clone();
         self.touch_recent(&path);
         match &self.tabs[ix].preview {
@@ -533,6 +718,7 @@ impl EditorPane {
             }
             _ => self.tabs[ix].state.focus_handle(cx).focus(window, cx),
         }
+        self.refresh_find(false, cx);
         cx.emit(EditorPaneEvent::ActiveChanged);
         cx.notify();
     }
@@ -541,6 +727,19 @@ impl EditorPane {
     pub fn open(
         &mut self,
         path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        self.open_tab(path, true, window, cx)
+    }
+
+    /// Opens `path` in a tab, or goes to its tab. With `restore`, a file
+    /// opened anew shows the place it was left at; a caller that goes to a
+    /// place of its own in the file passes false.
+    fn open_tab(
+        &mut self,
+        path: &Path,
+        restore: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
@@ -560,7 +759,7 @@ impl EditorPane {
         let loaded = match if image_only {
             image_file(&path)
         } else {
-            load_file(&path)
+            load_file(&path, Reading::detect(None, cx))
         } {
             Ok(loaded) => loaded,
             Err(err) => {
@@ -597,6 +796,10 @@ impl EditorPane {
         let table = crate::csv_view::is_table(&path) && !image_only;
         let hinted = !loaded.large && (table || language.as_ref().is_some_and(|l| l.id == "php"));
         let mut hints = None;
+        let mut find_marks = None;
+        let mut caret_marks = None;
+        let mut changes = None;
+        let gutter = crate::debugger::GutterMarks::new(path.clone());
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language(grammar)
@@ -605,12 +808,33 @@ impl EditorPane {
                 .folding(!loaded.large)
                 .soft_wrap(soft_wrap)
                 .tab_size(tab_size)
+                // Find and Replace are the pane's own bar: the widget's has
+                // no whole words and no regular expressions.
+                .searchable(false)
                 .default_value(text);
+            find_marks = Some(state.create_range_decorations_collection(Vec::new(), cx));
+            // Made at once, also empty: the strip is there from the start and
+            // the text does not move when the first marks come.
+            changes = Some(state.create_gutter_decorations_collection(Vec::new(), cx));
+            caret_marks = Some(state.create_range_decorations_collection(Vec::new(), cx));
             state.set_show_whitespaces(show_whitespace, window, cx);
-            let _ = state.create_line_decorations_collection(
-                crate::debugger::GutterMarks::new(path.clone()),
-                cx,
-            );
+            let _ = state.create_line_decorations_collection(gutter.clone(), cx);
+            // Completions show marked what of them is typed.
+            state
+                .lsp_mut()
+                .set_completion_highlighter(Rc::new(|typed, item| {
+                    crate::matching::marks(typed, &item.label)
+                }));
+            // Until a language server takes over: the file's own words.
+            if !loaded.large {
+                let prose = language
+                    .as_ref()
+                    .is_none_or(|l| matches!(l.id.as_str(), "markdown" | "text"));
+                state.lsp_mut().completion_provider = Some(Rc::new(crate::words::WordProvider {
+                    typing: !prose,
+                    comment: language.as_ref().and_then(|l| l.line_comment.clone()),
+                }));
+            }
             if loaded.read_only {
                 state.set_readonly(true, cx);
             }
@@ -655,6 +879,11 @@ impl EditorPane {
                         cx.emit(EditorPaneEvent::Changed(id, edits));
                         cx.notify();
                         this.refresh_hints(id, cx);
+                        this.refresh_changes(id, cx);
+                    }
+                    if this.find.is_some() && this.tabs.get(this.active).is_some_and(|t| t.id == id)
+                    {
+                        this.refresh_find(false, cx);
                     }
                     if edited {
                         this.schedule_idle_save(window, cx);
@@ -673,6 +902,8 @@ impl EditorPane {
                         && this.active != ix
                     {
                         this.active = ix;
+                        this.shown[this.tabs[ix].group as usize] = Some(id);
+                        this.refresh_find(false, cx);
                         cx.emit(EditorPaneEvent::ActiveChanged);
                         cx.notify();
                     }
@@ -684,6 +915,14 @@ impl EditorPane {
             cx.subscribe(&state, move |this, _, event: &InputEditsEvent, cx| {
                 if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) {
                     tab.pending_edits.extend(event.edits().iter().cloned());
+                    if let Some(session) = tab.snippet.as_mut() {
+                        let kept = event.edits().iter().all(|(edit, _)| {
+                            session.on_edit(edit.start_byte, edit.old_end_byte, edit.new_end_byte)
+                        });
+                        if !kept {
+                            tab.snippet = None;
+                        }
+                    }
                     let path = tab.path.clone();
                     for (edit, _) in event.edits() {
                         crate::debugger::shift_breakpoints(&path, edit, cx);
@@ -713,6 +952,8 @@ impl EditorPane {
             if let Some(place) = jumped_from {
                 this.remember(place);
             }
+            this.refresh_caret_marks(id, cx);
+            this.find_caret_moved(id, cx);
         });
 
         let mut subscriptions = vec![subscription, edits_subscription, caret_subscription];
@@ -742,10 +983,12 @@ impl EditorPane {
         };
 
         let insert_at = (self.active + 1).min(self.tabs.len());
+        let group = self.active_group();
         self.tabs.insert(
             insert_at,
             EditorTab {
                 id,
+                group,
                 path: path.clone(),
                 state,
                 language,
@@ -753,6 +996,9 @@ impl EditorPane {
                 conflict: false,
                 deleted: false,
                 crlf: loaded.crlf,
+                encoding: loaded.encoding,
+                language_chosen: false,
+                gutter,
                 hard_tabs,
                 style,
                 read_only: loaded.read_only,
@@ -760,6 +1006,7 @@ impl EditorPane {
                 mtime: loaded.mtime,
                 suppress_change: false,
                 pending_edits: Vec::new(),
+                snippet: None,
                 preview,
                 layout: if image_only || table {
                     PreviewLayout::Preview
@@ -769,6 +1016,15 @@ impl EditorPane {
                 image_only,
                 hints,
                 hints_task: Task::ready(()),
+                find_marks: find_marks.expect("made with the state"),
+                base: None,
+                changes: changes.expect("made with the state"),
+                changes_task: Task::ready(()),
+                caret_marks: caret_marks.expect("made with the state"),
+                marks_key: None,
+                marks_task: Task::ready(()),
+                multi: false,
+                occurrences: None,
                 signature: None,
                 signature_cursor: None,
                 last_caret: Position::new(0, 0),
@@ -777,9 +1033,25 @@ impl EditorPane {
                 _subscriptions: subscriptions,
             },
         );
+        let left_at = self
+            .places
+            .iter()
+            .find(|place| place.path == path)
+            .filter(|_| restore && !image_only)
+            .cloned();
+        if let Some(place) = left_at {
+            let tab = &mut self.tabs[insert_at];
+            // Not `set_cursor_position`: that would also take the keyboard.
+            tab.last_caret = tab.state.update(cx, |state, cx| {
+                place_caret(state, Position::new(place.line, place.column), cx);
+                state.set_scroll_offset(point(px(0.), px(place.scroll.min(0.))), cx);
+                state.cursor_position()
+            });
+        }
         self.refresh_hints(id, cx);
         cx.emit(EditorPaneEvent::Opened(id));
         self.set_active(insert_at, window, cx);
+        self.load_base(id, cx);
         Some(id)
     }
 
@@ -820,7 +1092,7 @@ impl EditorPane {
     fn on_hide_parameter_info(
         &mut self,
         _: &HideParameterInfo,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match self.tabs.get_mut(self.active) {
@@ -828,6 +1100,10 @@ impl EditorPane {
                 tab.signature = None;
                 tab.signature_cursor = None;
                 cx.notify();
+            }
+            // Escape in the text closes the find bar.
+            _ if self.find.is_some() => {
+                self.close_find(window, cx);
             }
             _ => cx.propagate(),
         }
@@ -910,7 +1186,7 @@ impl EditorPane {
         cx: &mut Context<Self>,
     ) {
         let before = self.current_place(cx);
-        if self.open(path, window, cx).is_none() {
+        if self.open_tab(path, false, window, cx).is_none() {
             return;
         }
         let Some(tab) = self.tabs.get_mut(self.active) else {
@@ -959,6 +1235,7 @@ impl EditorPane {
             });
         }
         self.refresh_styles(settings, cx);
+        self.recolor_changes(cx);
     }
 
     /// Gives open files the language their path now maps to, after the file
@@ -966,6 +1243,9 @@ impl EditorPane {
     pub fn update_languages(&mut self, cx: &mut Context<Self>) -> Vec<u64> {
         let mut changed = Vec::new();
         for tab in &mut self.tabs {
+            if tab.language_chosen {
+                continue;
+            }
             let language = Languages::global(cx).for_path(&tab.path);
             if language.as_ref().map(|l| &l.id) == tab.language.as_ref().map(|l| &l.id) {
                 continue;
@@ -1087,7 +1367,9 @@ impl EditorPane {
             let line = cursor
                 .line
                 .min(state.text().lines_len().saturating_sub(1) as u32);
-            state.set_cursor_position(Position::new(line, cursor.character), window, cx);
+            // The caret alone: the tab may be in the background, or in the
+            // other group, and must not take the keyboard.
+            place_caret(state, Position::new(line, cursor.character), cx);
             state.set_scroll_offset(scroll, cx);
         });
         if saved {
@@ -1103,8 +1385,12 @@ impl EditorPane {
         let Some(ix) = self.tabs.iter().position(|t| t.path == path) else {
             return;
         };
-        let Ok(loaded) = load_file(path) else { return };
+        let reading = Reading::detect(Some(&self.tabs[ix]), cx);
+        let Ok(loaded) = load_file(path, reading) else {
+            return;
+        };
         self.tabs[ix].crlf = loaded.crlf;
+        self.tabs[ix].encoding = loaded.encoding;
         self.replace_all(ix, &loaded.text, true, window, cx);
         let tab = &mut self.tabs[ix];
         tab.dirty = false;
@@ -1127,6 +1413,29 @@ impl EditorPane {
             end.line -= 1;
         }
         Some((start, end.line))
+    }
+
+    /// Replaces the text of the open file at `path` with what `change`
+    /// makes of it, as one edit Ctrl+Z undoes. None when the file is not
+    /// open or cannot be changed here (read-only, changed on disk, deleted);
+    /// else whether it changed.
+    pub fn replace_in_open(
+        &mut self,
+        path: &Path,
+        change: impl Fn(&str) -> Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        let ix = self.tabs.iter().position(|t| t.path == path)?;
+        let tab = &self.tabs[ix];
+        if tab.read_only || tab.conflict || tab.deleted || tab.image_only {
+            return None;
+        }
+        let Some(new_text) = change(&tab.text(cx)) else {
+            return Some(false);
+        };
+        self.replace_all(ix, &new_text, false, window, cx);
+        Some(true)
     }
 
     pub fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1188,7 +1497,24 @@ impl EditorPane {
         if tab.crlf {
             text = text.replace('\n', "\r\n");
         }
-        match std::fs::write(&tab.path, text) {
+        let bytes = match tab.encoding.encode(&text) {
+            Ok(bytes) => bytes,
+            Err(missing) => {
+                // Said once per Save, not each time typing pauses.
+                if kind == SaveKind::Explicit {
+                    window.push_notification(
+                        format!(
+                            "{} is not saved: “{missing}” cannot be written in {}. Click the encoding in the status bar to save in another.",
+                            tab.file_name(),
+                            tab.encoding.name()
+                        ),
+                        cx,
+                    );
+                }
+                return;
+            }
+        };
+        match std::fs::write(&tab.path, bytes) {
             Ok(()) => {
                 let tab = &mut self.tabs[ix];
                 tab.dirty = false;
@@ -1214,9 +1540,16 @@ impl EditorPane {
         };
         let tab = &mut self.tabs[ix];
         tab.path = new.to_path_buf();
+        tab.gutter.set_path(new.to_path_buf());
         tab.mtime = std::fs::metadata(new).and_then(|m| m.modified()).ok();
         tab.deleted = false;
         let id = tab.id;
+        // A new extension can make it another language, a new place give
+        // it another code style.
+        if !tab.image_only && !tab.language_chosen {
+            let language = Languages::global(cx).for_path(new);
+            self.retype(ix, language, cx);
+        }
         cx.emit(EditorPaneEvent::Closed(old.to_path_buf()));
         cx.emit(EditorPaneEvent::Opened(id));
         cx.notify();
@@ -1260,29 +1593,50 @@ impl EditorPane {
             cx.notify();
             return;
         }
-        let Ok(loaded) = load_file(&path) else {
+        let reading = Reading::detect(Some(&self.tabs[ix]), cx);
+        let Ok(loaded) = load_file(&path, reading) else {
             return;
         };
+        self.show_loaded(ix, loaded, window, cx);
+    }
+
+    /// Shows what was read from the tab's file, keeping the caret and the
+    /// view where they are.
+    fn show_loaded(
+        &mut self,
+        ix: usize,
+        loaded: Loaded,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let tab = &mut self.tabs[ix];
         tab.mtime = loaded.mtime;
         tab.deleted = false;
         tab.conflict = false;
         tab.crlf = loaded.crlf;
+        tab.encoding = loaded.encoding;
         if tab.text(cx) == loaded.text {
             tab.dirty = false;
             cx.notify();
             return;
         }
-        tab.suppress_change = true;
         tab.dirty = false;
         let text = loaded.text;
         tab.state.update(cx, |state, cx| {
             let cursor = state.cursor_position();
             let scroll = state.scroll_offset();
             state.set_value(text, window, cx);
-            state.set_cursor_position(cursor, window, cx);
+            place_caret(state, cursor, cx);
             state.set_scroll_offset(scroll, cx);
         });
+        // `set_value` reports no change: count the new text here, and tell
+        // the language servers, which have the old one. No edits: they get
+        // what differs.
+        tab.version += 1;
+        tab.pending_edits.clear();
+        let id = tab.id;
+        cx.emit(EditorPaneEvent::Changed(id, Rc::new(Vec::new())));
+        self.refresh_changes(id, cx);
         cx.notify();
     }
 
@@ -1340,9 +1694,14 @@ impl EditorPane {
     }
 
     fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.tabs.get(self.active).map(|tab| tab.id);
         let tab = self.tabs.remove(ix);
+        let (closed, group) = (tab.id, tab.group);
         if let Some(Preview::Image(view)) = &tab.preview {
             view.update(cx, |view, cx| view.release(window, cx));
+        }
+        if let Some(place) = Self::place_of(&tab, cx) {
+            crate::settings::remember_place(&mut self.places, place);
         }
         self.closed.retain(|path| path != &tab.path);
         self.closed.push(tab.path.clone());
@@ -1352,26 +1711,37 @@ impl EditorPane {
         cx.emit(EditorPaneEvent::Closed(tab.path));
         if self.tabs.is_empty() {
             self.active = 0;
+            self.split = None;
+            self.shown = [None, None];
             cx.emit(EditorPaneEvent::ActiveChanged);
         } else {
-            // Like the IDE: activate the most recently used remaining tab.
-            let next = self
-                .recent
-                .iter()
-                .find_map(|p| self.tabs.iter().position(|t| &t.path == p))
-                .unwrap_or(ix.min(self.tabs.len() - 1));
-            self.set_active(next, window, cx);
+            // Like the IDE: its group shows the tab used last before it.
+            if self.shown[group as usize] == Some(closed) {
+                self.shown[group as usize] = self.pick_for(group, ix);
+            }
+            self.settle_groups();
+            if active == Some(closed) {
+                // In the group it was in, or in the one that is left.
+                let group = if self.split.is_some() { group } else { 0 };
+                let next = self.shown_tab(group).unwrap_or(0);
+                self.set_active(next, window, cx);
+            } else {
+                self.active = active.and_then(|id| self.index_of(id)).unwrap_or(0);
+            }
         }
         cx.notify();
     }
 
     pub fn close_others(&mut self, keep: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let keep_id = self.tabs.get(keep).map(|t| t.id);
+        let Some((keep_id, group)) = self.tabs.get(keep).map(|t| (t.id, t.group)) else {
+            return;
+        };
+        // The other tabs of its group; the other group's stay.
         let ids: Vec<u64> = self
             .tabs
             .iter()
+            .filter(|t| t.group == group && t.id != keep_id)
             .map(|t| t.id)
-            .filter(|id| Some(*id) != keep_id)
             .collect();
         for id in ids {
             if let Some(ix) = self.tabs.iter().position(|t| t.id == id && !t.dirty) {
@@ -1389,11 +1759,16 @@ impl EditorPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(group) = self.tabs.get(of).map(|tab| tab.group) else {
+            return;
+        };
         let ids: Vec<u64> = self
             .tabs
             .iter()
             .enumerate()
-            .filter(|(ix, tab)| !tab.dirty && if right { *ix > of } else { *ix < of })
+            .filter(|(ix, tab)| {
+                tab.group == group && !tab.dirty && if right { *ix > of } else { *ix < of }
+            })
             .map(|(_, tab)| tab.id)
             .collect();
         for id in ids {
@@ -1430,8 +1805,33 @@ impl EditorPane {
 
     // ------------------------------------------------------------ actions
 
+    /// Save. A file whose code style says so is reformatted first; only
+    /// here, so that autosave and Save All never reformat under the hands.
     fn on_save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_active(window, cx);
+        if let Some(tab) = self.tabs.get(self.active)
+            && crate::scratch::is_untitled(&tab.path)
+        {
+            cx.emit(EditorPaneEvent::SaveAs(tab.id));
+            return;
+        }
+        let format = self.tabs.get(self.active).filter(|tab| {
+            tab.style.format_on_save == Some(true)
+                && !tab.read_only
+                && !tab.large
+                && !tab.image_only
+                && !applied_on_save(&tab.path)
+        });
+        match format {
+            Some(tab) => cx.emit(EditorPaneEvent::FormatAndSave(tab.id)),
+            None => self.save_active(window, cx),
+        }
+    }
+
+    /// Saves the tab `id`, as Save does.
+    pub fn save_id(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tabs.iter().position(|tab| tab.id == id) {
+            self.save_tab(ix, SaveKind::Explicit, window, cx);
+        }
     }
 
     fn on_save_all(&mut self, _: &SaveAll, window: &mut Window, cx: &mut Context<Self>) {
@@ -1451,19 +1851,11 @@ impl EditorPane {
     }
 
     fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.tabs.is_empty() {
-            self.switch_to((self.active + 1) % self.tabs.len(), window, cx);
-        }
+        self.step_tab(true, window, cx);
     }
 
     fn on_previous_tab(&mut self, _: &PreviousTab, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.tabs.is_empty() {
-            self.switch_to(
-                (self.active + self.tabs.len() - 1) % self.tabs.len(),
-                window,
-                cx,
-            );
-        }
+        self.step_tab(false, window, cx);
     }
 
     /// Applies a line operation to the active editor.
@@ -1635,6 +2027,8 @@ impl EditorPane {
             return;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
+        cx.default_global::<crate::clipboard_history::ClipboardHistory>()
+            .push(line.clone());
         self.line_copy = Some(line);
         self.apply_op(window, cx, |text, sel, _| {
             (!text.is_empty()).then(|| edit_ops::delete_lines(text, sel))
@@ -1644,6 +2038,190 @@ impl EditorPane {
     /// Ctrl+V: a line copied or cut whole goes above the caret's line, and the
     /// caret stays where it is in its text. Anything else is the editor's own
     /// Paste.
+    fn on_tab_forward(&mut self, _: &TabForward, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tab_forward(window, cx) {
+            cx.propagate();
+        }
+    }
+
+    /// Tab's own work; false leaves Tab to the text field (indent).
+    fn tab_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let active = self.active;
+        let Some(tab) = self.tabs.get_mut(active) else {
+            return false;
+        };
+        if tab.read_only || tab.image_only {
+            return false;
+        }
+        let state = tab.state.clone();
+        let selection = state.read(cx).selected_range();
+        if let Some(session) = tab.snippet.as_mut() {
+            if session.at_stop(&selection) {
+                session.current += 1;
+                let next = session.stops[session.current].clone();
+                if session.current + 1 == session.stops.len() {
+                    tab.snippet = None;
+                }
+                state.update(cx, |state, cx| state.set_selected_range(next, cx));
+                return true;
+            }
+            tab.snippet = None;
+        }
+        if !selection.is_empty() {
+            return false;
+        }
+        let language = tab
+            .language
+            .as_ref()
+            .map(|l| l.id.clone())
+            .unwrap_or_default();
+        let (before, after, line_indent) = {
+            let state = state.read(cx);
+            let text = state.text();
+            let caret = selection.start;
+            let row = text.offset_to_position(caret).line as usize;
+            let line_start = text.line_start_offset(row);
+            let line_end = text.line_end_offset(row);
+            let before = text.slice(line_start..caret).to_string();
+            let after = text.slice(caret..line_end).to_string();
+            let indent: String = before
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .collect();
+            (before, after, indent)
+        };
+        let caret = selection.start;
+        let unit = Self::indent_unit(tab, cx);
+        // A snippet's prefix, as a whole word.
+        let word_start = before
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| c.is_alphanumeric() || *c == '_')
+            .last()
+            .map(|(ix, _)| ix);
+        let mid_word = after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        if let Some(start) = word_start.filter(|_| !mid_word) {
+            let body = cx
+                .try_global::<crate::snippet::Library>()
+                .and_then(|library| library.find(&language, &before[start..]))
+                .map(|def| def.body.clone());
+            if let Some(body) = body {
+                let from = caret - (before.len() - start);
+                let text = crate::snippet::prepare(&body, &line_indent, &unit);
+                self.insert_snippet_text(from..caret, &text, window, cx);
+                return true;
+            }
+        }
+        let emmet =
+            Settings::global(cx).emmet && matches!(language.as_str(), "html" | "twig" | "erb");
+        if emmet
+            && let Some(start) = crate::emmet::extract(&before, &after)
+            && let Some(markup) = crate::emmet::expand(&before[start..])
+        {
+            let from = caret - (before.len() - start);
+            let text = crate::snippet::prepare(&markup, &line_indent, &unit);
+            self.insert_snippet_text(from..caret, &text, window, cx);
+            return true;
+        }
+        false
+    }
+
+    fn on_tab_backward(&mut self, _: &TabBackward, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            cx.propagate();
+            return;
+        };
+        let state = tab.state.clone();
+        let selection = state.read(cx).selected_range();
+        let Some(session) = tab.snippet.as_mut().filter(|s| s.at_stop(&selection)) else {
+            tab.snippet = None;
+            cx.propagate();
+            return;
+        };
+        if session.current > 0 {
+            session.current -= 1;
+            let previous = session.stops[session.current].clone();
+            state.update(cx, |state, cx| state.set_selected_range(previous, cx));
+        }
+    }
+
+    /// Puts snippet text (with tab stops) over `range` of the active tab,
+    /// as one edit Ctrl+Z takes back, and selects its first stop.
+    fn insert_snippet_text(
+        &mut self,
+        range: std::ops::Range<usize>,
+        snippet: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let parsed = crate::snippet::parse(snippet);
+        let start = range.start;
+        let stops: Vec<std::ops::Range<usize>> = parsed
+            .stops
+            .iter()
+            .map(|stop| stop.start + start..stop.end + start)
+            .collect();
+        let inserted = parsed.text.len();
+        tab.state.update(cx, |state, cx| {
+            state.set_selected_range(range.clone(), cx);
+            state.replace(parsed.text, window, cx);
+            state.set_selected_range(stops[0].clone(), cx);
+        });
+        tab.snippet = (stops.len() > 1).then(|| crate::snippet::Session {
+            stops,
+            current: 0,
+            skip: Some((range.start, range.end, start + inserted)),
+        });
+    }
+
+    /// Inserts the snippet with this prefix at the caret (over the
+    /// selection): Insert Snippet's pick.
+    pub fn insert_snippet(&mut self, prefix: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        if tab.read_only || tab.image_only {
+            return;
+        }
+        let language = tab
+            .language
+            .as_ref()
+            .map(|l| l.id.clone())
+            .unwrap_or_default();
+        let Some(body) = cx
+            .try_global::<crate::snippet::Library>()
+            .and_then(|library| library.find(&language, prefix))
+            .map(|def| def.body.clone())
+        else {
+            return;
+        };
+        let unit = Self::indent_unit(tab, cx);
+        let state = tab.state.clone();
+        let (range, indent) = {
+            let state = state.read(cx);
+            let range = state.selected_range();
+            let text = state.text();
+            let row = text.offset_to_position(range.start).line as usize;
+            let line = text
+                .slice(text.line_start_offset(row)..range.start)
+                .to_string();
+            let indent: String = line
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .collect();
+            (range, indent)
+        };
+        state.update(cx, |state, cx| state.focus(window, cx));
+        let text = crate::snippet::prepare(&body, &indent, &unit);
+        self.insert_snippet_text(range, &text, window, cx);
+    }
+
     fn on_paste_line(&mut self, _: &PasteLine, window: &mut Window, cx: &mut Context<Self>) {
         let line = self.line_copy.clone().filter(|line| {
             self.caret_line(window, cx).is_some()
@@ -1712,6 +2290,28 @@ impl EditorPane {
             let position = state.text().offset_to_position(offset);
             state.set_cursor_position(position, window, cx);
         });
+    }
+
+    fn on_next_change(&mut self, _: &NextChange, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_to_change(true, window, cx);
+    }
+
+    fn on_previous_change(
+        &mut self,
+        _: &PreviousChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.go_to_change(false, window, cx);
+    }
+
+    fn on_rollback_lines(
+        &mut self,
+        _: &RollbackLines,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rollback_lines(window, cx);
     }
 
     fn on_next_problem(&mut self, _: &NextProblem, window: &mut Window, cx: &mut Context<Self>) {
@@ -1822,6 +2422,9 @@ impl EditorPane {
             "start-new-line-above" => self.on_start_new_line_above(&StartNewLineAbove, window, cx),
             "soft-wrap" => self.on_toggle_soft_wrap(&ToggleSoftWrap, window, cx),
             "next-problem" => self.go_to_problem(true, window, cx),
+            "next-change" => self.go_to_change(true, window, cx),
+            "previous-change" => self.go_to_change(false, window, cx),
+            "rollback-lines" => self.rollback_lines(window, cx),
             "previous-problem" => self.go_to_problem(false, window, cx),
             "collapse" => self.on_collapse(&Collapse, window, cx),
             "expand" => self.on_expand(&Expand, window, cx),
@@ -1839,8 +2442,34 @@ impl EditorPane {
             "close-tab" => self.on_close_tab(&CloseTab, window, cx),
             "next-tab" => self.on_next_tab(&NextTab, window, cx),
             "previous-tab" => self.on_previous_tab(&PreviousTab, window, cx),
-            "find" => self.run_in_text(Box::new(Search), window, cx),
-            "replace" => self.run_in_text(Box::new(Replace), window, cx),
+            "find" => self.open_find(false, window, cx),
+            "replace" => self.open_find(true, window, cx),
+            "go-to-matching-bracket" => {
+                self.on_go_to_matching_bracket(&GoToMatchingBracket, window, cx)
+            }
+            "select-next-occurrence" => {
+                self.on_select_next_occurrence(&SelectNextOccurrence, window, cx)
+            }
+            "unselect-occurrence" => self.on_unselect_occurrence(&UnselectOccurrence, window, cx),
+            "select-all-occurrences" => {
+                self.on_select_all_occurrences(&SelectAllOccurrences, window, cx)
+            }
+            "expand-selection" => self.on_expand_selection(&ExpandSelection, window, cx),
+            "shrink-selection" => self.on_shrink_selection(&ShrinkSelection, window, cx),
+            "add-caret-above" => self.on_add_caret_above(&AddCaretAbove, window, cx),
+            "copy-path" => self.on_copy_path(&CopyPath, window, cx),
+            "copy-relative-path" => self.on_copy_relative_path(&CopyRelativePath, window, cx),
+            "copy-reference" => self.on_copy_reference(&CopyReference, window, cx),
+            "split-right" => self.on_split_right(&SplitRight, window, cx),
+            "split-down" => self.on_split_down(&SplitDown, window, cx),
+            "move-tab-to-other-group" => {
+                self.on_move_tab_to_other_group(&MoveTabToOtherGroup, window, cx)
+            }
+            "focus-other-group" => self.on_focus_other_group(&FocusOtherGroup, window, cx),
+            "unsplit" => self.on_unsplit(&Unsplit, window, cx),
+            "add-caret-below" => self.on_add_caret_below(&AddCaretBelow, window, cx),
+            "find-next" => self.find_step(true, window, cx),
+            "find-previous" => self.find_step(false, window, cx),
             "go-to-definition" => self.run_in_text(Box::new(GoToDefinition), window, cx),
             "completion" => self.run_in_text(Box::new(ShowCompletions), window, cx),
             "quick-docs" => self.run_in_text(Box::new(ShowHover), window, cx),
@@ -1928,21 +2557,47 @@ impl EditorPane {
 
     // ------------------------------------------------------------ render
 
-    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The tab bar of one group of a split editor, or of the only one.
+    fn render_tab_bar(&self, group: u8, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
-        let mut bar = TabBar::new("editor-tabs")
+        // Files of one name are told apart by their folders.
+        let paths: Vec<&Path> = self.tabs.iter().map(|tab| tab.path.as_path()).collect();
+        let titles = titles::tab_titles(&paths);
+        // The bar counts its own tabs; what is done to one goes by its id,
+        // which stays when tabs close or change sides.
+        let ids: Rc<Vec<u64>> = Rc::new(
+            self.tabs
+                .iter()
+                .filter(|tab| tab.group == group)
+                .map(|tab| tab.id)
+                .collect(),
+        );
+        let selected = self.shown[group as usize]
+            .and_then(|id| ids.iter().position(|shown| *shown == id))
+            .unwrap_or(0);
+        let split = self.split;
+        let mut bar = TabBar::new(("editor-tabs", group as usize))
             .small()
-            .selected_index(self.active)
+            .selected_index(selected)
             .on_click({
-                let this = this.clone();
+                let (this, ids) = (this.clone(), ids.clone());
                 move |ix, window, cx| {
-                    let ix = *ix;
-                    _ = this.update(cx, |pane, cx| pane.switch_to(ix, window, cx));
+                    let Some(&id) = ids.get(*ix) else {
+                        return;
+                    };
+                    _ = this.update(cx, |pane, cx| {
+                        if let Some(ix) = pane.index_of(id) {
+                            pane.switch_to(ix, window, cx)
+                        }
+                    });
                 }
             })
             .context_menu({
-                let this = this.clone();
+                let (this, ids) = (this.clone(), ids.clone());
                 move |ix, menu, _, _| {
+                    let Some(&id) = ids.get(ix) else {
+                        return menu;
+                    };
                     let item = |label: &'static str,
                                 f: fn(
                         &mut EditorPane,
@@ -1952,50 +2607,89 @@ impl EditorPane {
                     )| {
                         let this = this.clone();
                         PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                            _ = this.update(cx, |pane, cx| f(pane, ix, window, cx));
+                            _ = this.update(cx, |pane, cx| {
+                                if let Some(ix) = pane.index_of(id) {
+                                    f(pane, ix, window, cx)
+                                }
+                            });
                         })
                     };
-                    menu.item(item("Close", |pane, ix, window, cx| {
-                        pane.close_tab(ix, window, cx)
-                    }))
-                    .item(item("Close Other Tabs", |pane, ix, window, cx| {
-                        pane.close_others(ix, window, cx)
-                    }))
-                    .item(item("Close All Tabs", |pane, _, window, cx| {
-                        pane.close_all(window, cx)
-                    }))
-                    .item(item("Close Tabs to the Left", |pane, ix, window, cx| {
-                        pane.close_side(ix, false, window, cx)
-                    }))
-                    .item(item("Close Tabs to the Right", |pane, ix, window, cx| {
-                        pane.close_side(ix, true, window, cx)
-                    }))
-                    .item(item("Reopen Closed Tab", |pane, _, window, cx| {
-                        pane.reopen_closed(window, cx)
-                    }))
-                    .separator()
-                    .item(item("Copy Path", |pane, ix, _, cx| {
-                        if let Some(tab) = pane.tabs.get(ix) {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                tab.path.display().to_string(),
-                            ));
-                        }
-                    }))
-                    .item(item(
-                        "Select in Project View",
-                        |pane, ix, _, cx| {
+                    let menu = match split {
+                        None => menu
+                            .item(item("Split Right", |pane, ix, window, cx| {
+                                pane.split_tab(ix, Axis::Horizontal, window, cx)
+                            }))
+                            .item(item("Split Down", |pane, ix, window, cx| {
+                                pane.split_tab(ix, Axis::Vertical, window, cx)
+                            })),
+                        Some(axis) => menu
+                            .item(item("Move to Other Group", |pane, ix, window, cx| {
+                                pane.move_to_other_group(ix, window, cx)
+                            }))
+                            .item(match axis {
+                                Axis::Horizontal => {
+                                    item("Groups One Above the Other", |pane, ix, window, cx| {
+                                        pane.split_tab(ix, Axis::Vertical, window, cx)
+                                    })
+                                }
+                                Axis::Vertical => {
+                                    item("Groups Side by Side", |pane, ix, window, cx| {
+                                        pane.split_tab(ix, Axis::Horizontal, window, cx)
+                                    })
+                                }
+                            })
+                            .item(item("Unsplit", |pane, _, _, cx| pane.unsplit(cx))),
+                    };
+                    menu.separator()
+                        .item(item("Close", |pane, ix, window, cx| {
+                            pane.close_tab(ix, window, cx)
+                        }))
+                        .item(item("Close Other Tabs", |pane, ix, window, cx| {
+                            pane.close_others(ix, window, cx)
+                        }))
+                        .item(item("Close All Tabs", |pane, _, window, cx| {
+                            pane.close_all(window, cx)
+                        }))
+                        .item(item("Close Tabs to the Left", |pane, ix, window, cx| {
+                            pane.close_side(ix, false, window, cx)
+                        }))
+                        .item(item("Close Tabs to the Right", |pane, ix, window, cx| {
+                            pane.close_side(ix, true, window, cx)
+                        }))
+                        .item(item("Reopen Closed Tab", |pane, _, window, cx| {
+                            pane.reopen_closed(window, cx)
+                        }))
+                        .separator()
+                        .item(item("Copy Path", |pane, ix, _, cx| {
+                            if let Some(tab) = pane.tabs.get(ix) {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    tab.path.display().to_string(),
+                                ));
+                            }
+                        }))
+                        .item(item("Copy Path in Project", |pane, ix, _, cx| {
+                            if let Some(tab) = pane.tabs.get(ix) {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    titles::reference(&pane.root, &tab.path, None),
+                                ));
+                            }
+                        }))
+                        .item(item("Select in Project View", |pane, ix, _, cx| {
                             if let Some(tab) = pane.tabs.get(ix) {
                                 cx.emit(EditorPaneEvent::RevealInProject(tab.path.clone()));
                             }
-                        },
-                    ))
+                        }))
                 }
             });
 
         for (ix, tab) in self.tabs.iter().enumerate() {
+            if tab.group != group {
+                continue;
+            }
+            let id = tab.id;
             let this = this.clone();
             let close = this.clone();
-            let mut label = tab.file_name();
+            let mut label = titles[ix].clone();
             if tab.dirty {
                 label = format!("{label} •");
             }
@@ -2014,7 +2708,11 @@ impl EditorPane {
                     // The middle button closes the tab, as in a browser.
                     .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
                         cx.stop_propagation();
-                        _ = close.update(cx, |pane, cx| pane.close_tab(ix, window, cx));
+                        _ = close.update(cx, |pane, cx| {
+                            if let Some(ix) = pane.index_of(id) {
+                                pane.close_tab(ix, window, cx)
+                            }
+                        });
                     })
                     .prefix(
                         Icon::new(crate::file_icons::icon(&tab.path))
@@ -2029,7 +2727,11 @@ impl EditorPane {
                             .ghost()
                             .xsmall()
                             .on_click(move |_, window, cx| {
-                                _ = this.update(cx, |pane, cx| pane.close_tab(ix, window, cx));
+                                _ = this.update(cx, |pane, cx| {
+                                    if let Some(ix) = pane.index_of(id) {
+                                        pane.close_tab(ix, window, cx)
+                                    }
+                                });
                             }),
                     ),
             );
@@ -2136,6 +2838,10 @@ impl EditorPane {
                         return menu;
                     };
                     let selection = !state.read(cx).selected_range().is_empty();
+                    // Paused in a debug session (here or in another window).
+                    let paused = cx
+                        .try_global::<crate::debugger::DebugState>()
+                        .is_some_and(|s| s.execution.is_some());
                     let menu =
                         default_context_menu(menu, state.read(cx).context_menu_capabilities())
                             .separator()
@@ -2159,18 +2865,32 @@ impl EditorPane {
                     } else {
                         menu
                     };
+                    let menu = if paused {
+                        menu.separator()
+                            .menu("Add to Watches", Box::new(crate::debugger::AddToWatches))
+                    } else {
+                        menu
+                    };
                     menu.separator()
+                        .menu("Copy Reference (path:line)", Box::new(CopyReference))
+                        .separator()
                         .menu("Git: Show Changes", Box::new(ShowGitDiff))
+                        .menu("Git: Rollback Lines", Box::new(RollbackLines))
+                        .menu("Git: Resolve Conflicts…", Box::new(ResolveConflicts))
                         .menu("Git: Show History", Box::new(ShowGitHistory))
                         .menu("Local History…", Box::new(ShowLocalHistory))
+                        .separator()
+                        .menu("Compare with Clipboard", Box::new(CompareWithClipboard))
+                        .menu("Compare with File…", Box::new(CompareWithFile))
                 })
         };
         // A click in the gutter's icon or line number column toggles a
-        // breakpoint.
+        // breakpoint; a right click on one edits its condition.
         let on_gutter = {
             let (state, path) = (tab.state.clone(), tab.path.clone());
-            Rc::new(cx.listener(move |_, event: &MouseDownEvent, _, cx| {
-                if event.button != MouseButton::Left || event.click_count != 1 {
+            Rc::new(cx.listener(move |_, event: &MouseDownEvent, window, cx| {
+                let right = event.button == MouseButton::Right;
+                if !right && (event.button != MouseButton::Left || event.click_count != 1) {
                     return;
                 }
                 let Some(hit) = state.read(cx).hit_test(event.position) else {
@@ -2184,17 +2904,57 @@ impl EditorPane {
                     return;
                 };
                 let Some(row) = hit.row else { return };
+                if right {
+                    // Without a breakpoint, the editor's own menu shows.
+                    if !crate::debugger::has_breakpoint(&path, row as u32, cx) {
+                        return;
+                    }
+                    let pane = cx.entity().downgrade();
+                    let changed = path.clone();
+                    crate::debugger::edit_breakpoint(
+                        path.clone(),
+                        row as u32,
+                        window,
+                        cx,
+                        move |_, cx| {
+                            _ = pane.update(cx, |_, cx| {
+                                cx.emit(EditorPaneEvent::BreakpointsChanged(changed.clone()))
+                            });
+                        },
+                    );
+                    cx.stop_propagation();
+                    return;
+                }
                 crate::debugger::toggle_breakpoint(&path, row as u32, cx);
                 cx.emit(EditorPaneEvent::BreakpointsChanged(path.clone()));
                 cx.stop_propagation();
             }))
         };
         let signature = tab.signature.clone().map(|s| (s, tab.state.downgrade()));
+        // The line at the column the code style lets lines reach.
+        let margin = tab
+            .style
+            .max_line_length
+            .filter(|_| Settings::global(cx).right_margin && !tab.large)
+            .map(|column| {
+                let theme = cx.theme();
+                (
+                    column,
+                    tab.state.downgrade(),
+                    theme.border,
+                    theme.mono_font_family.clone(),
+                    theme.mono_font_size,
+                )
+            });
         let editor = move || {
             let on_gutter = on_gutter.clone();
             div()
+                .relative()
                 .size_full()
                 .child(editor())
+                .children(margin.clone().map(|(column, state, color, family, size)| {
+                    margin_line(column, state, color, family, size)
+                }))
                 .children(
                     signature
                         .clone()
@@ -2530,21 +3290,25 @@ impl EditorPane {
 
 impl Render for EditorPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = match self.tabs.get(self.active) {
-            Some(tab) => {
-                let banner = self.render_banner(tab, cx);
-                v_flex()
-                    .size_full()
-                    .children(banner)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .child(self.render_tab_body(tab, cx)),
-                    )
+        let content = match self.split {
+            _ if self.tabs.is_empty() => self.render_empty(cx).into_any_element(),
+            None => self.render_group(0, cx),
+            Some(axis) => {
+                // Their own names: the sizes of one way are not the other's.
+                let panels = match axis {
+                    Axis::Horizontal => h_resizable("editor-split-h"),
+                    Axis::Vertical => v_resizable("editor-split-v"),
+                };
+                let group = |group: u8, pane: &Self, cx: &mut Context<Self>| {
+                    resizable_panel()
+                        .size_range(px(120.)..Pixels::MAX)
+                        .child(pane.render_group(group, cx))
+                };
+                panels
+                    .child(group(0, self, cx))
+                    .child(group(1, self, cx))
                     .into_any_element()
             }
-            None => self.render_empty(cx).into_any_element(),
         };
 
         let sql = self
@@ -2580,8 +3344,17 @@ impl Render for EditorPane {
             .on_action(cx.listener(Self::on_start_new_line_above))
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_cut_line))
+            .on_action(cx.listener(Self::on_tab_forward))
+            .on_action(cx.listener(Self::on_tab_backward))
+            // Copy and Cut with a selection are the text widget's own: the
+            // clipboard history reads the clipboard once they are done.
+            .capture_action(|_: &CopyText, _, cx| cx.defer(crate::clipboard_history::record))
+            .capture_action(|_: &CutText, _, cx| cx.defer(crate::clipboard_history::record))
             .on_action(cx.listener(Self::on_paste_line))
             .on_action(cx.listener(Self::on_next_problem))
+            .on_action(cx.listener(Self::on_next_change))
+            .on_action(cx.listener(Self::on_previous_change))
+            .on_action(cx.listener(Self::on_rollback_lines))
             .on_action(cx.listener(Self::on_previous_problem))
             .on_action(cx.listener(Self::on_collapse))
             .on_action(cx.listener(Self::on_expand))
@@ -2589,6 +3362,32 @@ impl Render for EditorPane {
             .on_action(cx.listener(Self::on_expand_all))
             .on_action(cx.listener(Self::on_toggle_soft_wrap))
             .on_action(cx.listener(Self::on_reopen_closed_tab))
+            .on_action(cx.listener(Self::on_smart_home))
+            .on_action(cx.listener(Self::on_smart_home_select))
+            .on_action(cx.listener(Self::on_smart_backspace))
+            .on_action(cx.listener(Self::on_smart_enter))
+            .on_action(cx.listener(Self::on_go_to_matching_bracket))
+            .on_action(cx.listener(Self::on_add_caret_above))
+            .on_action(cx.listener(Self::on_add_caret_below))
+            .on_action(cx.listener(Self::on_select_next_occurrence))
+            .on_action(cx.listener(Self::on_unselect_occurrence))
+            .on_action(cx.listener(Self::on_select_all_occurrences))
+            .on_action(cx.listener(Self::on_expand_selection))
+            .on_action(cx.listener(Self::on_shrink_selection))
+            .on_action(cx.listener(Self::on_select_page_up))
+            .on_action(cx.listener(Self::on_select_page_down))
+            .on_action(cx.listener(Self::on_scroll_line_up))
+            .on_action(cx.listener(Self::on_scroll_line_down))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.escape_pressed(cx);
+                }
+            }))
+            .on_action(cx.listener(Self::on_find))
+            .on_action(cx.listener(Self::on_replace))
+            .on_action(cx.listener(Self::on_find_next))
+            .on_action(cx.listener(Self::on_find_previous))
+            .on_action(cx.listener(Self::on_close_find))
             // The mouse's back and forward buttons.
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
@@ -2598,18 +3397,64 @@ impl Render for EditorPane {
                 MouseButton::Navigate(NavigationDirection::Forward),
                 cx.listener(|pane, _, window, cx| pane.navigate(false, window, cx)),
             )
+            .on_action(cx.listener(Self::on_copy_path))
+            .on_action(cx.listener(Self::on_copy_relative_path))
+            .on_action(cx.listener(Self::on_copy_reference))
+            .on_action(cx.listener(Self::on_split_right))
+            .on_action(cx.listener(Self::on_split_down))
+            .on_action(cx.listener(Self::on_move_tab_to_other_group))
+            .on_action(cx.listener(Self::on_focus_other_group))
+            .on_action(cx.listener(Self::on_unsplit))
             .size_full()
             .bg(cx.theme().background)
-            .when(!self.tabs.is_empty(), |this| {
-                this.child(
-                    div()
-                        .w_full()
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .child(self.render_tab_bar(cx)),
-                )
-            })
             .child(div().flex_1().min_h_0().child(content))
+    }
+}
+
+impl EditorPane {
+    /// One group of the editor: its tab bar, and the tab it shows.
+    fn render_group(&self, group: u8, cx: &mut Context<Self>) -> AnyElement {
+        let active = group == self.active_group();
+        let bar = div()
+            .w_full()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            // The group the keyboard is not in is the paler one.
+            .when(self.split.is_some() && !active, |this| this.opacity(0.6))
+            .child(self.render_tab_bar(group, cx));
+        let body = self.shown_tab(group).map(|ix| {
+            let tab = &self.tabs[ix];
+            let banner = self.render_banner(tab, cx);
+            let find_bar = active.then(|| self.render_find_bar(cx)).flatten();
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                // A click here: the commands act on this group's tab from
+                // now on. It leaves one caret; with Alt it adds one.
+                .capture_any_mouse_down(cx.listener(
+                    move |this, event: &MouseDownEvent, window, cx| {
+                        this.activate_group(group, window, cx);
+                        if let Some(tab) = this.tabs.get_mut(this.active) {
+                            tab.multi = event.modifiers.alt;
+                        }
+                    },
+                ))
+                .children(banner)
+                .children(find_bar)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.render_tab_body(tab, cx)),
+                )
+        });
+        v_flex()
+            // Its own name: both groups draw the same parts in one frame.
+            .id(("editor-group", group as usize))
+            .size_full()
+            .child(bar)
+            .children(body)
+            .into_any_element()
     }
 }
 
@@ -2635,9 +3480,124 @@ fn local_target(dir: &Path, link: &str) -> Option<PathBuf> {
 struct Loaded {
     text: String,
     crlf: bool,
+    encoding: encoding::FileEncoding,
     read_only: bool,
     large: bool,
     mtime: Option<SystemTime>,
+}
+
+/// Where the right margin is drawn: `column` characters of `space` width
+/// from the text's left edge, moved by the horizontal scroll; `None` when
+/// that is under the gutter or past the right edge.
+fn margin_x(
+    left: Pixels,
+    scroll: Pixels,
+    space: Pixels,
+    column: usize,
+    right: Pixels,
+) -> Option<Pixels> {
+    let x = left + scroll + space * column as f32;
+    (x > left && x < right).then_some(x)
+}
+
+#[cfg(test)]
+mod margin_tests {
+    use gpui_kit::px;
+
+    #[test]
+    fn the_margin_moves_with_the_text_and_hides_outside_it() {
+        let at =
+            |scroll: f32, column| super::margin_x(px(50.), px(scroll), px(8.), column, px(900.));
+        assert_eq!(at(0., 80), Some(px(690.)));
+        // Scrolled 100 px to the right, it moves left with the text.
+        assert_eq!(at(-100., 80), Some(px(590.)));
+        // Scrolled past it, or beyond the editor's right edge: not drawn.
+        assert_eq!(at(-700., 80), None);
+        assert_eq!(at(0., 120), None);
+        assert_eq!(at(0., 0), None);
+    }
+}
+
+/// The right margin: a line over the editor at `column`. The widget draws
+/// none, so this reads where its text is once it has been laid out.
+fn margin_line(
+    column: usize,
+    state: WeakEntity<EditorState>,
+    color: Hsla,
+    family: SharedString,
+    font_size: Pixels,
+) -> impl IntoElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        // The editor's font: a column is as wide as its space.
+        .font_family(family)
+        .text_size(font_size)
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, cx| {
+                    let Some(state) = state.upgrade() else {
+                        return;
+                    };
+                    let state = state.read(cx);
+                    let Some(origin) = state.text_origin_offset() else {
+                        return;
+                    };
+                    let bounds = state.input_bounds();
+                    let style = window.text_style();
+                    let font = window.text_system().resolve_font(&style.font());
+                    let font_size = style.font_size.to_pixels(window.rem_size());
+                    let space = window.text_system().layout_width(font, font_size, ' ');
+                    let left = bounds.left() + origin;
+                    let Some(x) =
+                        margin_x(left, state.scroll_offset().x, space, column, bounds.right())
+                    else {
+                        return;
+                    };
+                    window.paint_quad(fill(
+                        Bounds::new(point(x, bounds.top()), size(px(1.), bounds.size.height)),
+                        color,
+                    ));
+                },
+            )
+            .size_full(),
+        )
+}
+
+/// Puts the caret at `position`, or as near as the text goes, without
+/// taking the keyboard as the widget's own `set_cursor_position` does.
+pub fn place_caret(state: &mut EditorState, position: Position, cx: &mut Context<EditorState>) {
+    let last = state.text().lines_len().saturating_sub(1) as u32;
+    let position = Position::new(position.line.min(last), position.character);
+    let offset = state.text().position_to_offset(&position);
+    state.set_selected_range(offset..offset, cx);
+}
+
+/// How a file's bytes are read as text.
+#[derive(Clone, Copy)]
+enum Reading {
+    /// As what they say they are: UTF-8, or what their byte order mark
+    /// names. Bytes that say nothing are read in the encoding given.
+    Detect(encoding::FileEncoding),
+    /// In the encoding the user chose.
+    As(encoding::FileEncoding),
+}
+
+impl Reading {
+    /// For opening a file, and for reading the file of `tab` again: one
+    /// whose old encoding was chosen stays in it.
+    fn detect(tab: Option<&EditorTab>, cx: &App) -> Self {
+        let legacy = tab
+            .map(|tab| tab.encoding)
+            .filter(encoding::FileEncoding::is_legacy)
+            .unwrap_or_else(|| {
+                encoding::FileEncoding::legacy(&Settings::global(cx).legacy_encoding)
+            });
+        Reading::Detect(legacy)
+    }
 }
 
 /// An image file's tab: no text, read-only; the viewer reads the file.
@@ -2654,13 +3614,14 @@ fn image_file(path: &Path) -> Result<Loaded, String> {
     Ok(Loaded {
         text: String::new(),
         crlf: false,
+        encoding: Default::default(),
         read_only: true,
         large: false,
         mtime: meta.modified().ok(),
     })
 }
 
-fn load_file(path: &Path) -> Result<Loaded, String> {
+fn load_file(path: &Path, reading: Reading) -> Result<Loaded, String> {
     let meta =
         std::fs::metadata(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
     if meta.is_dir() {
@@ -2675,14 +3636,17 @@ fn load_file(path: &Path) -> Result<Loaded, String> {
     }
     let bytes =
         std::fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let encoding = match reading {
+        Reading::As(encoding) => encoding.as_read(&bytes),
+        Reading::Detect(legacy) => encoding::FileEncoding::detect(&bytes).unwrap_or(legacy),
+    };
     let sample = &bytes[..bytes.len().min(8192)];
-    if sample.contains(&0) {
+    if sample.contains(&0) && !encoding.is_wide() {
         return Err(format!("{} looks like a binary file.", path.display()));
     }
-    let (text, valid_utf8) = match String::from_utf8(bytes) {
-        Ok(text) => (text, true),
-        Err(err) => (String::from_utf8_lossy(err.as_bytes()).into_owned(), false),
-    };
+    // Bytes that are not text in the encoding would be lost by a save.
+    let (text, wrong) = encoding.decode(&bytes);
+    drop(bytes);
     let crlf = text.contains("\r\n");
     let text = if crlf {
         text.replace("\r\n", "\n")
@@ -2693,7 +3657,8 @@ fn load_file(path: &Path) -> Result<Loaded, String> {
     Ok(Loaded {
         text,
         crlf,
-        read_only: !valid_utf8 || large,
+        encoding,
+        read_only: wrong || large,
         large,
         mtime: meta.modified().ok(),
     })
@@ -2735,5 +3700,6 @@ fn indented_with_tabs(text: &str) -> bool {
 fn applied_on_save(path: &Path) -> bool {
     path == crate::settings::settings_path()
         || path == crate::keymap::keymap_path()
+        || path == crate::snippet::path()
         || path.starts_with(crate::themes::themes_dir())
 }

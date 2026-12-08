@@ -1070,6 +1070,28 @@ fn appearance_page(
             ]),
         )
         .group(
+            section("Project Tree").items([
+                SettingItem::new(
+                    "Always select the opened file",
+                    SettingField::switch(
+                        |cx| Settings::global(cx).select_opened_file,
+                        |value, cx| save("select_opened_file", value, cx),
+                    )
+                    .default_value(false),
+                )
+                .description("Switching tabs selects that file in the project tree, opening the folders above it. Off: Alt+F1 or the crosshair in the tree's header does it once."),
+                SettingItem::new(
+                    "Compact folders",
+                    SettingField::switch(
+                        |cx| Settings::global(cx).compact_folders,
+                        |value, cx| save("compact_folders", value, cx),
+                    )
+                    .default_value(true),
+                )
+                .description("Folders that only hold one folder share a row: src/main/java."),
+            ]),
+        )
+        .group(
             section("Projects and Windows").items([
                 SettingItem::new(
                     "Open projects",
@@ -1226,6 +1248,64 @@ fn editor_page(association: &Entity<InputState>) -> SettingPage {
             )
             .description("Wraps lines longer than the editor is wide. One tab is switched with Find Action → Soft Wrap in This Tab."),
             SettingItem::new(
+                "Highlight the word at the caret",
+                SettingField::switch(
+                    |cx| Settings::global(cx).highlight_occurrences,
+                    |value, cx| save("highlight_occurrences", value, cx),
+                )
+                .default_value(true),
+            )
+            .description("Marks the other places the word at the caret, or the selected text, is written in the file. The bracket matching the one at the caret is always marked."),
+            SettingItem::new(
+                "Complete words from the file",
+                SettingField::switch(
+                    |cx| Settings::global(cx).word_completion,
+                    |value, cx| save("word_completion", value, cx),
+                )
+                .default_value(true),
+            )
+            .description("Where no language server completes: the words already in the file that begin with what is typed, from the third letter on. In Markdown and plain text only when asked for with Ctrl+Space."),
+            SettingItem::new(
+                "Show breadcrumbs",
+                SettingField::switch(
+                    |cx| Settings::global(cx).breadcrumbs,
+                    |value, cx| save("breadcrumbs", value, cx),
+                )
+                .default_value(true),
+            )
+            .description("A line under the editor with the folders and file of the open tab, and the class, function or heading the caret is in. Click one to go there."),
+            SettingItem::new(
+                "Emmet",
+                SettingField::switch(
+                    |cx| Settings::global(cx).emmet,
+                    |value, cx| save("emmet", value, cx),
+                )
+                .default_value(true),
+            )
+            .description("In HTML and Twig: Tab after an abbreviation such as ul>li.item*3 writes the markup. A plain word expands only when it is an HTML tag."),
+            SettingItem::new(
+                "Show the right margin",
+                SettingField::switch(
+                    |cx| Settings::global(cx).right_margin,
+                    |value, cx| save("right_margin", value, cx),
+                )
+                .default_value(true),
+            )
+            .description("A line at the column the file's code style lets lines reach (max_line_length in Code Style, or max_line_length in .editorconfig). Files without one have no line."),
+            SettingItem::new(
+                "Files that are not UTF-8 are read as",
+                SettingField::scrollable_dropdown(
+                    crate::editor::encoding::FileEncoding::legacy_choices()
+                        .into_iter()
+                        .map(|(name, label)| (name.into(), label.into()))
+                        .collect(),
+                    |cx| Settings::global(cx).legacy_encoding.clone().into(),
+                    |value, cx| save("legacy_encoding", value.to_string(), cx),
+                )
+                .default_value("windows-1252"),
+            )
+            .description("UTF-8 and files with a byte order mark are recognized. One file is read or saved in another encoding by clicking the encoding in the status bar."),
+            SettingItem::new(
                 "Save when switching to another app or the terminal",
                 SettingField::switch(|cx| Settings::global(cx).autosave, |value, cx| save("autosave", value, cx))
                     .default_value(true),
@@ -1292,6 +1372,15 @@ fn code_style_page(workspace: &WeakEntity<Workspace>, cx: &App) -> SettingPage {
             )
             .default_value(false),
         ),
+        SettingItem::new(
+            "Reformat on save",
+            SettingField::switch(
+                |cx| style_of(cx, "default").format_on_save.unwrap_or(false),
+                |value, cx| save("code_style.default.format_on_save", value, cx),
+            )
+            .default_value(false),
+        )
+        .description("Save (Ctrl+S) reformats the file first, with the formatter or the language server. Autosave never does. Per language: format_on_save in [code_style.<language>]."),
         SettingItem::new(
             "Project code style",
             SettingField::render({

@@ -44,6 +44,9 @@ pub struct Style {
     /// the language server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub formatter: Option<String>,
+    /// Reformat the file when it is saved with Save (not by autosave).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format_on_save: Option<bool>,
 }
 
 pub struct Preset {
@@ -63,6 +66,7 @@ fn base(indent: usize, tabs: bool, max: Option<usize>, formatter: Option<&str>) 
         trim_trailing_whitespace: Some(true),
         insert_final_newline: Some(true),
         formatter: formatter.map(str::to_string),
+        format_on_save: None,
     }
 }
 
@@ -241,7 +245,8 @@ impl Style {
             max_line_length,
             trim_trailing_whitespace,
             insert_final_newline,
-            formatter
+            formatter,
+            format_on_save
         );
     }
 }
@@ -590,7 +595,8 @@ pub fn project_template(root: &Path) -> String {
          # (Settings → Code Style) and .editorconfig.\n\
          #\n\
          # Fields: preset, indent_size, hard_tabs, max_line_length,\n\
-         # trim_trailing_whitespace, insert_final_newline, formatter.\n\
+         # trim_trailing_whitespace, insert_final_newline, formatter,\n\
+         # format_on_save.\n\
          # formatter is a command run on the saved file: ${file} is its path,\n\
          # ${rel} its path in the project. Without one, Reformat uses the\n\
          # language server.\n\

@@ -1,6 +1,6 @@
 //! A terminal rendered with GPUI: one entity per terminal tab.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -9,29 +9,63 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::Event as TermEvent;
 use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
-use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
+use alacritty_terminal::index::{Column, Direction, Line, Point as GridPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::{Cell as GridCell, Flags, Hyperlink};
+use alacritty_terminal::term::search::{Match, RegexSearch};
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Rgb};
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::{ActiveTheme as _, IconName, Selectable as _, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::backend::{GridSize, Launch, Session};
+use super::find;
 use super::keys::{self, Phase};
 use super::links::{self, PathCandidate, Target};
 
-actions!(terminal, [SendTab, SendShiftTab]);
+actions!(terminal, [SendTab, SendShiftTab, Find, CloseFind]);
 
 /// Tab and Shift+Tab belong to the program in the terminal (completion in
 /// a shell, modes in Claude Code); without these the window takes them to
 /// move the focus.
+///
+/// Find takes Ctrl+Shift+F (Cmd+F on macOS): Ctrl+F stays with the shell
+/// (forward one character, fzf, a page down in less).
 pub fn init(cx: &mut App) {
+    let find = if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-shift-f"
+    };
     cx.bind_keys([
         KeyBinding::new("tab", SendTab, Some("Terminal")),
         KeyBinding::new("shift-tab", SendShiftTab, Some("Terminal")),
+        KeyBinding::new(find, Find, Some("Terminal")),
+        KeyBinding::new("escape", CloseFind, Some("TerminalFind > Input")),
     ]);
+}
+
+/// Lines a search looks through while the query is typed; Enter looks
+/// through the whole scrollback.
+const FIND_WHILE_TYPING: usize = 1000;
+
+/// The find bar over the output.
+struct FindBar {
+    input: Entity<InputState>,
+    case_sensitive: bool,
+    regex: bool,
+    /// None while the query is empty or is not a valid pattern.
+    search: Option<Rc<RefCell<RegexSearch>>>,
+    invalid: bool,
+    /// The match Enter went to. Dropped when output moves the lines.
+    focused: Option<Match>,
+    /// The last step found nothing.
+    none: bool,
+    _input: Subscription,
 }
 
 const PADDING_X: f32 = 6.;
@@ -51,6 +85,10 @@ pub enum TerminalEvent {
         line: Option<u32>,
         column: Option<u32>,
     },
+    /// The right-click menu's tab commands, for the panel.
+    RenameTab,
+    NewTab,
+    CloseTab,
 }
 
 #[derive(Clone, Copy)]
@@ -134,6 +172,7 @@ pub struct TerminalView {
     file_lookup: Option<FileLookup>,
     /// The folders paths are looked for in, and when they were read.
     link_folders: Option<(Instant, Vec<PathBuf>)>,
+    find: Option<FindBar>,
     _events: Task<()>,
 }
 
@@ -162,6 +201,7 @@ impl TerminalView {
             link_press: None,
             file_lookup: None,
             link_folders: None,
+            find: None,
             _events: Task::ready(()),
         };
         view.start(launch, cx);
@@ -218,6 +258,9 @@ impl TerminalView {
         self.link_press = None;
         self.file_lookup = None;
         self.link_folders = None;
+        if let Some(find) = &mut self.find {
+            find.focused = None;
+        }
         self.error = error;
         self.exited = false;
         self.started = Instant::now();
@@ -247,12 +290,85 @@ impl TerminalView {
         self.session.as_ref().is_some_and(|s| s.is_busy())
     }
 
+    /// Clears the output and the scrollback (JetBrains' Clear Buffer).
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         if let Some(session) = &self.session {
+            {
+                let mut term = session.term().lock();
+                term.grid_mut().clear_history();
+                term.selection = None;
+            }
             // Ctrl+L redraws an empty screen in shells and most REPLs.
             session.write(vec![0x0c]);
         }
+        if let Some(find) = &mut self.find {
+            find.focused = None;
+        }
         cx.notify();
+    }
+
+    /// Files dropped on the terminal: their paths are typed in, quoted for
+    /// the shell, without Enter.
+    fn drop_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let text = quoted_paths(paths, cfg!(windows));
+        if let Some(session) = self.session.as_ref().filter(|_| !self.exited)
+            && !text.is_empty()
+        {
+            session.scroll(Scroll::Bottom);
+            session.paste(&text);
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Selects all the output, scrollback included.
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session {
+            select_everything(&mut session.term().lock());
+        }
+        cx.notify();
+    }
+
+    /// The terminal's right-click menu.
+    fn context_menu(
+        view: WeakEntity<Self>,
+        menu: PopupMenu,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        type Run = fn(&mut TerminalView, &mut Window, &mut Context<TerminalView>);
+        let item = |label: &'static str, run: Run| {
+            let view = view.clone();
+            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                _ = view.update(cx, |view, cx| run(view, window, cx));
+            })
+        };
+        let has_selection = view
+            .upgrade()
+            .is_some_and(|view| view.read(cx).has_selection());
+        let find = if cfg!(target_os = "macos") {
+            "Find…   Cmd+F"
+        } else {
+            "Find…   Ctrl+Shift+F"
+        };
+        menu.item(
+            item("Copy   Ctrl+Shift+C", |view, _, cx| view.copy_selection(cx))
+                .disabled(!has_selection),
+        )
+        .item(item("Paste   Ctrl+Shift+V", |view, _, cx| {
+            view.paste_clipboard(cx)
+        }))
+        .item(item("Select All", |view, _, cx| view.select_all(cx)))
+        .separator()
+        .item(item(find, |view, window, cx| view.open_find(window, cx)))
+        .item(item("Clear Buffer", |view, _, cx| view.clear(cx)))
+        .separator()
+        .item(item("Rename Tab…", |_, _, cx| {
+            cx.emit(TerminalEvent::RenameTab)
+        }))
+        .item(item("New Tab", |_, _, cx| cx.emit(TerminalEvent::NewTab)))
+        .item(item("Close Tab   Ctrl+F4", |_, _, cx| {
+            cx.emit(TerminalEvent::CloseTab)
+        }))
     }
 
     fn handle_events(&mut self, events: Vec<TermEvent>, cx: &mut Context<Self>) {
@@ -311,10 +427,16 @@ impl TerminalView {
                         cx.emit(TerminalEvent::Exited);
                     }
                 }
-                TermEvent::Wakeup
-                | TermEvent::Bell
-                | TermEvent::MouseCursorDirty
-                | TermEvent::CursorBlinkingChange => {}
+                TermEvent::Wakeup => {
+                    // New output can move every line: the match Enter went
+                    // to is somewhere else now. The marks follow by
+                    // themselves; they are found again at each paint.
+                    if let Some(find) = &mut self.find {
+                        find.focused = None;
+                    }
+                }
+                TermEvent::Bell | TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => {
+                }
             }
         }
         // The text under a resting pointer may be another now.
@@ -326,6 +448,12 @@ impl TerminalView {
 
     fn resize(&mut self, layout: Layout) {
         if let Some(session) = &mut self.session {
+            let size = session.size();
+            if (size.columns, size.lines) != (layout.columns, layout.lines)
+                && let Some(find) = &mut self.find
+            {
+                find.focused = None;
+            }
             session.resize(GridSize {
                 columns: layout.columns,
                 lines: layout.lines,
@@ -337,7 +465,12 @@ impl TerminalView {
 
     // ---------------------------------------------------------------- input
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Keys typed in the find bar or an open menu pass through here on
+        // their way up: they are not for the program.
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
         let Some(session) = &self.session else {
             return;
         };
@@ -413,7 +546,10 @@ impl TerminalView {
     }
 
     /// Releases, for the programs that asked to hear of them.
-    fn on_key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
         let Some(session) = &self.session else {
             return;
         };
@@ -427,12 +563,243 @@ impl TerminalView {
         }
     }
 
-    fn on_send_tab(&mut self, _: &SendTab, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_send_tab(&mut self, _: &SendTab, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
+            return;
+        }
         self.send_named_key("tab", cx);
     }
 
-    fn on_send_shift_tab(&mut self, _: &SendShiftTab, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_send_shift_tab(&mut self, _: &SendShiftTab, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
+            return;
+        }
         self.send_named_key("shift-tab", cx);
+    }
+
+    // ----------------------------------------------------------------- find
+
+    fn on_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(window, cx);
+    }
+
+    /// Opens the find bar, or focuses it; a selection on one line becomes
+    /// the query.
+    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_none() {
+            return;
+        }
+        let selected = self
+            .selection_text()
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty() && !text.contains('\n'));
+        if self.find.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in output"));
+            let subscription = cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => this.find_changed(cx),
+                    // Enter goes up, to older output; Shift+Enter down.
+                    InputEvent::PressEnter { shift, .. } => {
+                        let direction = if *shift {
+                            Direction::Right
+                        } else {
+                            Direction::Left
+                        };
+                        this.find_step(direction, cx);
+                    }
+                    _ => {}
+                },
+            );
+            self.find = Some(FindBar {
+                input,
+                case_sensitive: false,
+                regex: false,
+                search: None,
+                invalid: false,
+                focused: None,
+                none: false,
+                _input: subscription,
+            });
+        }
+        let Some(find) = &self.find else {
+            return;
+        };
+        let input = find.input.clone();
+        if let Some(text) = selected {
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+            self.find_changed(cx);
+        }
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn on_close_find(&mut self, _: &CloseFind, window: &mut Window, cx: &mut Context<Self>) {
+        self.find = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// The query or an option changed: search again from the screen.
+    fn find_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        let query = find.input.read(cx).value();
+        find.focused = None;
+        find.search = None;
+        find.invalid = false;
+        find.none = false;
+        if let Some(pattern) = find::find_pattern(&query, find.regex, find.case_sensitive) {
+            match RegexSearch::new(&pattern) {
+                Ok(search) => find.search = Some(Rc::new(RefCell::new(search))),
+                Err(_) => find.invalid = true,
+            }
+        }
+        self.find_from(None, Direction::Left, Some(FIND_WHILE_TYPING), cx);
+    }
+
+    /// Enter and the arrows: the next match, through the whole scrollback.
+    fn find_step(&mut self, direction: Direction, cx: &mut Context<Self>) {
+        let from = self.find.as_ref().and_then(|find| find.focused.clone());
+        self.find_from(from, direction, None, cx);
+    }
+
+    fn find_from(
+        &mut self,
+        from: Option<Match>,
+        direction: Direction,
+        max_lines: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(session), Some(find)) = (&self.session, &mut self.find) else {
+            return;
+        };
+        if let Some(search) = find.search.clone() {
+            let mut term = session.term().lock();
+            let found = find::step_match(
+                &term,
+                &mut search.borrow_mut(),
+                from.as_ref(),
+                direction,
+                max_lines,
+            );
+            if let Some(found) = &found {
+                term.scroll_to_point(*found.start());
+            }
+            drop(term);
+            find.none = found.is_none();
+            find.focused = found;
+        }
+        cx.notify();
+    }
+
+    fn set_find_option(&mut self, set: fn(&mut FindBar), cx: &mut Context<Self>) {
+        if let Some(find) = &mut self.find {
+            set(find);
+            self.find_changed(cx);
+        }
+    }
+
+    fn render_find(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let find = self.find.as_ref()?;
+        let theme = cx.theme();
+        let status = if find.invalid {
+            Some(("Not a valid pattern", theme.danger))
+        } else if find.none && find.search.is_some() {
+            Some(("No matches", theme.muted_foreground))
+        } else {
+            None
+        };
+        let toggle = |id: &'static str,
+                      label: &'static str,
+                      tooltip: &'static str,
+                      on: bool,
+                      set: fn(&mut FindBar)| {
+            Button::new(id)
+                .label(label)
+                .ghost()
+                .xsmall()
+                .selected(on)
+                .tooltip(tooltip)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_find_option(set, cx)))
+        };
+        let step =
+            |id: &'static str, icon: IconName, tooltip: &'static str, direction: Direction| {
+                Button::new(id)
+                    .icon(icon)
+                    .ghost()
+                    .xsmall()
+                    .tooltip(tooltip)
+                    .on_click(cx.listener(move |this, _, _, cx| this.find_step(direction, cx)))
+            };
+        Some(
+            h_flex()
+                .id("terminal-find")
+                .key_context("TerminalFind")
+                .on_action(cx.listener(Self::on_close_find))
+                .absolute()
+                .top_1()
+                .right_4()
+                .occlude()
+                .gap_1()
+                .p_1()
+                .bg(theme.popover)
+                .border_1()
+                .border_color(theme.border)
+                .rounded(theme.radius)
+                .shadow_md()
+                .child(
+                    div()
+                        .w(px(220.))
+                        .child(Input::new(&find.input).small().cleanable(true)),
+                )
+                .child(toggle(
+                    "terminal-find-case",
+                    "Aa",
+                    "Match case (otherwise a capital letter turns it on)",
+                    find.case_sensitive,
+                    |find| find.case_sensitive = !find.case_sensitive,
+                ))
+                .child(toggle(
+                    "terminal-find-regex",
+                    ".*",
+                    "Regular expression",
+                    find.regex,
+                    |find| find.regex = !find.regex,
+                ))
+                .when_some(status, |bar, (text, color)| {
+                    bar.child(div().px_1().text_xs().text_color(color).child(text))
+                })
+                .child(step(
+                    "terminal-find-up",
+                    IconName::ChevronUp,
+                    "Previous match, up in the output (Enter)",
+                    Direction::Left,
+                ))
+                .child(step(
+                    "terminal-find-down",
+                    IconName::ChevronDown,
+                    "Next match, down in the output (Shift+Enter)",
+                    Direction::Right,
+                ))
+                .child(
+                    Button::new("terminal-find-close")
+                        .icon(IconName::Close)
+                        .ghost()
+                        .xsmall()
+                        .tooltip("Close (Esc)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.on_close_find(&CloseFind, window, cx)
+                        })),
+                ),
+        )
     }
 
     fn send_named_key(&mut self, keystroke: &'static str, cx: &mut Context<Self>) {
@@ -781,6 +1148,11 @@ impl TerminalView {
                 _ => return,
             };
             self.report_mouse(button, true, event.position, &event.modifiers);
+            // The program reads the right button: no menu (Shift+right-click
+            // opens it).
+            if event.button == MouseButton::Right {
+                cx.stop_propagation();
+            }
             return;
         }
         match event.button {
@@ -809,6 +1181,10 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // Files dragged over the terminal: not a mouse the program reads.
+        if cx.has_active_drag() {
+            return;
+        }
         self.pointer = Some((event.position, event.modifiers));
         if event.pressed_button.is_none() {
             // A press that was released elsewhere is over.
@@ -854,6 +1230,9 @@ impl TerminalView {
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if cx.has_active_drag() {
+            return;
+        }
         if event.button == MouseButton::Left
             && let Some(press) = self.link_press.take()
         {
@@ -1079,6 +1458,13 @@ impl Render for TerminalView {
         let mono_family = cx.theme().mono_font_family.clone();
         let link = self.hovered.as_ref().map(|link| link.cells.clone());
         let over_link = link.is_some();
+        let find_paint = self.find.as_ref().and_then(|find| {
+            Some(FindPaint {
+                search: find.search.clone()?,
+                focused: find.focused.clone(),
+            })
+        });
+        let find_bar = self.render_find(cx);
         // Where the link leads, in a corner as browsers show it: at the top
         // while the pointer is near the bottom.
         let hint = self.hovered.as_ref().and_then(|link| link.hint.clone());
@@ -1090,10 +1476,12 @@ impl Render for TerminalView {
                     position.y > layout.origin.y + layout.cell.height * rows_above
                 });
 
-        base.on_key_down(cx.listener(Self::on_key_down))
-            .on_key_up(cx.listener(Self::on_key_up))
-            .on_action(cx.listener(Self::on_send_tab))
-            .on_action(cx.listener(Self::on_send_shift_tab))
+        let view = cx.entity().downgrade();
+        // The menu sits on a child: on the focused root its Shift+F10 would
+        // take over Rerun Task's.
+        let surface = div()
+            .id("terminal-surface")
+            .size_full()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
@@ -1103,7 +1491,6 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_hover(cx.listener(Self::on_hover))
-            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .cursor(if over_link {
                 CursorStyle::PointingHand
             } else {
@@ -1148,11 +1535,35 @@ impl Render for TerminalView {
                     },
                     move |_bounds, (layout, font), window, cx| {
                         let link = link.as_ref();
-                        paint_grid(&term, layout, font, focused, &palette, link, window, cx);
+                        let find = find_paint.as_ref();
+                        paint_grid(
+                            &term, layout, font, focused, &palette, link, find, window, cx,
+                        );
                     },
                 )
                 .size_full(),
             )
+            .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target))
+            .drag_over::<crate::project_panel::DraggedEntry>(|style, _, _, cx| {
+                style.bg(cx.theme().drop_target)
+            })
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.drop_paths(paths.paths(), window, cx)
+            }))
+            .on_drop(cx.listener(
+                |this, entry: &crate::project_panel::DraggedEntry, window, cx| {
+                    this.drop_paths(&[entry.path().to_path_buf()], window, cx)
+                },
+            ))
+            .context_menu(move |menu, _, cx| Self::context_menu(view.clone(), menu, cx));
+
+        base.on_key_down(cx.listener(Self::on_key_down))
+            .on_key_up(cx.listener(Self::on_key_up))
+            .on_action(cx.listener(Self::on_send_tab))
+            .on_action(cx.listener(Self::on_send_shift_tab))
+            .on_action(cx.listener(Self::on_find))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
+            .child(surface)
             .when_some(hint, |this, hint| {
                 this.child(
                     div()
@@ -1177,7 +1588,56 @@ impl Render for TerminalView {
                         .child(hint),
                 )
             })
+            .children(find_bar)
     }
+}
+
+/// Paths as typed into a shell: quoted where needed, a space after each.
+/// A path with a control character in it is left out (a newline would be
+/// Enter where bracketed paste is off). PowerShell quotes its own way.
+fn quoted_paths(paths: &[PathBuf], powershell: bool) -> String {
+    let mut text = String::new();
+    for path in paths {
+        let path = path.to_string_lossy();
+        if path.chars().any(char::is_control) {
+            continue;
+        }
+        let quoted = if powershell {
+            if path
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "\\/._-:".contains(c))
+            {
+                path.to_string()
+            } else {
+                format!("'{}'", path.replace('\'', "''"))
+            }
+        } else {
+            super::panel::shell_quote(&path)
+        };
+        text.push_str(&quoted);
+        text.push(' ');
+    }
+    text
+}
+
+/// Selects every line of the output, the scrollback included.
+fn select_everything<T>(term: &mut alacritty_terminal::Term<T>) {
+    let mut selection = Selection::new(
+        SelectionType::Simple,
+        GridPoint::new(term.topmost_line(), Column(0)),
+        Side::Left,
+    );
+    selection.update(
+        GridPoint::new(term.bottommost_line(), term.last_column()),
+        Side::Right,
+    );
+    term.selection = Some(selection);
+}
+
+/// What the find bar marks in the output.
+struct FindPaint {
+    search: Rc<RefCell<RegexSearch>>,
+    focused: Option<Match>,
 }
 
 // ------------------------------------------------------------------ painting
@@ -1220,6 +1680,7 @@ fn paint_grid(
     focused: bool,
     palette: &Palette,
     link: Option<&LinkCells>,
+    find: Option<&FindPaint>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -1236,6 +1697,11 @@ fn paint_grid(
         let cursor_point = content.cursor.point;
         let cursor_shape = content.cursor.shape;
         let colors = content.colors;
+        let matches = find
+            .map(|find| find::visible_matches(&term, &mut find.search.borrow_mut()))
+            .unwrap_or_default();
+        let current = find.and_then(|find| find.focused.as_ref());
+        let mut next_match = 0;
 
         for indexed in content.display_iter {
             let row = indexed.point.line.0 + display_offset;
@@ -1255,6 +1721,19 @@ fn paint_grid(
             }
             if cell.flags.contains(Flags::HIDDEN) {
                 fg = bg.unwrap_or(palette.background);
+            }
+            while next_match < matches.len() && *matches[next_match].end() < indexed.point {
+                next_match += 1;
+            }
+            if let Some(found) = matches.get(next_match)
+                && *found.start() <= indexed.point
+            {
+                if current == Some(found) {
+                    bg = Some(palette.find_current);
+                    fg = palette.find_current_text;
+                } else {
+                    bg = Some(palette.find_match);
+                }
             }
             if selection.is_some_and(|sel| sel.contains(indexed.point)) {
                 bg = Some(palette.selection);
@@ -1459,6 +1938,10 @@ struct Palette {
     selection: Hsla,
     /// The link under the pointer.
     link: Hsla,
+    /// Find: every match, the one Enter went to, and its text.
+    find_match: Hsla,
+    find_current: Hsla,
+    find_current_text: Hsla,
     ansi: [Hsla; 16],
 }
 
@@ -1472,6 +1955,9 @@ impl Palette {
             cursor: theme.caret,
             selection: theme.selection,
             link: theme.link,
+            find_match: extra.terminal_ansi[3].opacity(0.35),
+            find_current: extra.terminal_ansi[3],
+            find_current_text: hsla(0., 0., 0.08, 1.),
             ansi: extra.terminal_ansi,
         }
     }
@@ -1610,7 +2096,38 @@ mod tests {
 
     use super::super::backend::test_term;
     use super::super::links;
-    use super::{LinkText, grid_that_fits, read_link_text, rows_of};
+    use super::{
+        LinkText, grid_that_fits, quoted_paths, read_link_text, rows_of, select_everything,
+    };
+
+    #[test]
+    fn dropped_paths_are_quoted_for_the_shell() {
+        use std::path::PathBuf;
+        let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(quoted_paths(&[], false), "");
+        assert_eq!(
+            quoted_paths(&paths(&["/src/main.rs", "/my docs/it's.md"]), false),
+            "/src/main.rs '/my docs/it'\\''s.md' "
+        );
+        // A name with a newline in it is left out.
+        assert_eq!(quoted_paths(&paths(&["/a\nb", "/c"]), false), "/c ");
+        assert_eq!(
+            quoted_paths(&paths(&["C:\\src\\main.rs", "C:\\my docs\\it's.md"]), true),
+            "C:\\src\\main.rs 'C:\\my docs\\it''s.md' "
+        );
+    }
+
+    #[test]
+    fn select_all_takes_the_scrollback_too() {
+        // Five lines on a screen of two: three are in the scrollback.
+        let (mut term, _) = test_term(10, 2, b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+        select_everything(&mut term);
+        let text = term.selection_to_string().unwrap();
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            ["one", "two", "three", "four", "five"]
+        );
+    }
 
     #[test]
     fn a_squeezed_view_keeps_its_grid() {

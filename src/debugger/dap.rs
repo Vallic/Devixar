@@ -11,7 +11,9 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 
-use super::protocol::{Command, Event, Events, Handle, Input, StackFrame, VarRef, Variable, emit};
+use super::protocol::{
+    Breakpoint, Command, Event, Events, Handle, Input, StackFrame, VarRef, Variable, emit,
+};
 
 pub fn write_message(out: &mut impl Write, value: &Value) -> io::Result<()> {
     let body = serde_json::to_vec(value)?;
@@ -48,7 +50,7 @@ pub fn start_delve(
     dlv: &Path,
     cwd: &Path,
     launch: Value,
-    breakpoints: Vec<(PathBuf, Vec<u32>)>,
+    breakpoints: Vec<(PathBuf, Vec<(u32, Breakpoint)>)>,
     events: Events,
 ) -> Result<Handle> {
     let mut child = Process::new(dlv)
@@ -111,7 +113,7 @@ fn forward_lines(
 pub fn run(
     stream: TcpStream,
     launch: Value,
-    breakpoints: Vec<(PathBuf, Vec<u32>)>,
+    breakpoints: Vec<(PathBuf, Vec<(u32, Breakpoint)>)>,
     events: Events,
     child: Option<Child>,
 ) -> Handle {
@@ -193,6 +195,8 @@ enum Pending {
     Scopes(usize),
     Variables(u64),
     Evaluate(u64, String),
+    /// The rows sent for a file, in the order of the answer's list.
+    Breakpoints(PathBuf, Vec<u32>),
     Disconnect,
 }
 
@@ -202,7 +206,7 @@ struct Session {
     pending: HashMap<i64, Pending>,
     thread: Option<i64>,
     frames: Vec<StackFrame>,
-    breakpoints: BTreeMap<PathBuf, Vec<u32>>,
+    breakpoints: BTreeMap<PathBuf, Vec<(u32, Breakpoint)>>,
     initialized: bool,
     /// Disconnecting: the loop gives up when nothing more arrives.
     stopping: bool,
@@ -223,12 +227,16 @@ impl Session {
     }
 
     fn set_breakpoints(&mut self, path: &Path) {
-        let rows = self.breakpoints.get(path).cloned().unwrap_or_default();
-        let lines: Vec<Value> = rows.iter().map(|row| json!({"line": row + 1})).collect();
+        let specs = self.breakpoints.get(path).cloned().unwrap_or_default();
+        let lines: Vec<Value> = specs
+            .iter()
+            .map(|(row, spec)| source_breakpoint(*row, spec))
+            .collect();
+        let rows = specs.iter().map(|(row, _)| *row).collect();
         self.request(
             "setBreakpoints",
             json!({"source": {"path": path, "name": path.file_name().map(|n| n.to_string_lossy())}, "breakpoints": lines}),
-            Pending::Ignore,
+            Pending::Breakpoints(path.to_path_buf(), rows),
         );
     }
 
@@ -303,7 +311,7 @@ impl Session {
                 );
             }
             Command::Evaluate(request, ix, expression) => {
-                let mut arguments = json!({"expression": expression, "context": "repl"});
+                let mut arguments = json!({"expression": expression, "context": "watch"});
                 if let Some(frame) = self.frames.get(ix) {
                     arguments["frameId"] = json!(frame.id);
                 }
@@ -433,6 +441,25 @@ impl Session {
                     },
                 );
             }
+            Pending::Breakpoints(path, rows) => {
+                let answers = body["breakpoints"].as_array().cloned().unwrap_or_default();
+                for (row, answer) in rows.into_iter().zip(answers) {
+                    if answer["verified"].as_bool() != Some(true) {
+                        let error = answer["message"]
+                            .as_str()
+                            .unwrap_or("Delve did not set it")
+                            .to_string();
+                        emit(
+                            &self.events,
+                            Event::Breakpoint {
+                                path: path.clone(),
+                                row,
+                                error,
+                            },
+                        );
+                    }
+                }
+            }
             Pending::Disconnect => return false,
             Pending::Launch | Pending::Ignore => {}
         }
@@ -455,6 +482,10 @@ impl Session {
                     self.thread = Some(thread);
                 }
                 let reason = body["reason"].as_str().unwrap_or("pause").to_string();
+                // A condition that failed while running comes this way.
+                if let Some(text) = body["text"].as_str().filter(|t| !t.is_empty()) {
+                    self.output(text.to_string(), true);
+                }
                 let thread = self.thread.unwrap_or(1);
                 self.request(
                     "stackTrace",
@@ -506,6 +537,22 @@ fn error_message(message: &Value) -> String {
     }
 }
 
+/// A DAP source breakpoint: its line and, when set, condition, hit
+/// condition and log message.
+fn source_breakpoint(row: u32, spec: &Breakpoint) -> Value {
+    let mut value = json!({"line": row + 1});
+    if !spec.condition.is_empty() {
+        value["condition"] = json!(spec.condition);
+    }
+    if let Some((op, n)) = spec.hit_condition() {
+        value["hitCondition"] = json!(format!("{op} {n}"));
+    }
+    if !spec.log.is_empty() {
+        value["logMessage"] = json!(spec.log);
+    }
+    value
+}
+
 fn reference(value: &Value) -> Option<VarRef> {
     value.as_i64().filter(|r| *r > 0).map(VarRef::Dap)
 }
@@ -536,7 +583,31 @@ fn variable(value: &Value) -> Variable {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_message, write_message};
+    use super::{read_message, source_breakpoint, write_message};
+    use crate::debugger::protocol::{Breakpoint, hit_condition};
+
+    #[test]
+    fn breakpoints_carry_their_conditions() {
+        assert_eq!(
+            source_breakpoint(4, &Breakpoint::default()),
+            serde_json::json!({"line": 5})
+        );
+        let spec = Breakpoint {
+            condition: "i > 2".into(),
+            hit: "> 3".into(),
+            log: "i is {i}".into(),
+        };
+        assert_eq!(
+            source_breakpoint(0, &spec),
+            serde_json::json!({"line": 1, "condition": "i > 2", "hitCondition": ">= 4", "logMessage": "i is {i}"})
+        );
+        assert_eq!(hit_condition("5"), Some(("==", 5)));
+        assert_eq!(hit_condition(" % 3 "), Some(("%", 3)));
+        assert_eq!(hit_condition(">=2"), Some((">=", 2)));
+        assert_eq!(hit_condition("0"), None);
+        assert_eq!(hit_condition("< 3"), None);
+        assert_eq!(hit_condition("x"), None);
+    }
     use serde_json::json;
 
     #[test]
@@ -551,6 +622,77 @@ mod tests {
             "ünïcode"
         );
         assert!(read_message(&mut input).unwrap().is_none());
+    }
+
+    /// Delve with a condition, a log message and a condition it cannot read.
+    #[test]
+    #[ignore = "starts Delve; run with --ignored"]
+    fn delve_takes_conditions_and_logpoints() {
+        use std::time::Duration;
+
+        use crate::debugger::protocol::{Command, Event};
+
+        let dlv = crate::debugger::find_dlv(&crate::settings::Settings::default())
+            .expect("Delve: go install github.com/go-delve/delve/cmd/dlv@latest");
+        let dir = std::env::temp_dir().join(format!("devixar-delve-cond-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("go.mod"), "module godbg\n\ngo 1.22\n").unwrap();
+        std::fs::write(
+            dir.join("main.go"),
+            "package main\n\nimport \"fmt\"\n\nfunc main() {\n\ttotal := 0\n\tfor i := 0; i < 5; i++ {\n\t\ttotal += i\n\t}\n\tfmt.Println(\"total\", total)\n}\n",
+        )
+        .unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let main = dir.join("main.go");
+        let (events_tx, events) = smol::channel::unbounded();
+        let launch = json!({"request": "launch", "mode": "debug", "program": dir, "cwd": dir, "outputMode": "remote"});
+        let when = |condition: &str| Breakpoint {
+            condition: condition.into(),
+            ..Breakpoint::default()
+        };
+        let log = Breakpoint {
+            log: "total is {total}".into(),
+            ..Breakpoint::default()
+        };
+        // Rows: 5 `total := 0`, 7 `total += i`, 9 `fmt.Println`.
+        let specs = vec![(5, when("total ==")), (7, when("i == 3")), (9, log)];
+        let handle =
+            super::start_delve(&dlv, &dir, launch, vec![(main.clone(), specs)], events_tx).unwrap();
+        let mut output = String::new();
+        let mut refused = Vec::new();
+        let mut next = || loop {
+            let event = smol::block_on(async {
+                smol::future::or(async { events.recv().await.ok() }, async {
+                    smol::Timer::after(Duration::from_secs(90)).await;
+                    None
+                })
+                .await
+            })
+            .expect("an event in time");
+            match event {
+                Event::Output { text, .. } => output.push_str(&text),
+                Event::Breakpoint { row, error, .. } => refused.push((row, error)),
+                Event::Running => {}
+                event => return (event, output.clone(), refused.clone()),
+            }
+        };
+        let (Event::Stopped { frames, .. }, out, refused_now) = next() else {
+            panic!("not stopped")
+        };
+        assert_eq!(frames[0].line, 7, "{out}");
+        assert_eq!(refused_now.len(), 1, "{refused_now:?}");
+        assert_eq!(refused_now[0].0, 5);
+        handle.send(Command::Evaluate(3, 0, "i".into()));
+        let (Event::Evaluated { request: 3, result }, ..) = next() else {
+            panic!("no result")
+        };
+        assert_eq!(result.unwrap().value, "3");
+        handle.send(Command::Resume);
+        let (ended, out, _) = next();
+        assert!(matches!(ended, Event::Ended(_)), "{ended:?}\n{out}");
+        assert!(out.contains("total is 10"), "{out}");
+        handle.send(Command::Quit);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Debugs a small Go program with Delve: breakpoint, stack, variables,
@@ -577,9 +719,14 @@ mod tests {
         let (events_tx, events) = smol::channel::unbounded();
         let launch = json!({"request": "launch", "mode": "debug", "program": dir, "cwd": dir, "outputMode": "remote"});
         // Row 5 is `c := a + b`.
-        let handle =
-            super::start_delve(&dlv, &dir, launch, vec![(main.clone(), vec![5])], events_tx)
-                .unwrap();
+        let handle = super::start_delve(
+            &dlv,
+            &dir,
+            launch,
+            vec![(main.clone(), vec![(5, Breakpoint::default())])],
+            events_tx,
+        )
+        .unwrap();
         let mut output = String::new();
         let mut next = || loop {
             let event = smol::block_on(async {

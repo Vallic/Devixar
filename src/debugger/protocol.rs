@@ -6,6 +6,55 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
+use serde::{Deserialize, Serialize};
+
+/// What a breakpoint does beyond stopping: stop only when `condition` is
+/// true, or on the hits `hit` says (`5`, `>= 5`, `% 5`); with `log`, print
+/// it instead of stopping (Delve only). Empty fields are not used.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Breakpoint {
+    pub condition: String,
+    pub hit: String,
+    pub log: String,
+}
+
+impl Breakpoint {
+    pub fn is_plain(&self) -> bool {
+        self.condition.is_empty() && self.hit.is_empty() && self.log.is_empty()
+    }
+
+    /// The hit count as an operator both debuggers know (`==`, `>=`, `%`)
+    /// and a number above 0.
+    pub fn hit_condition(&self) -> Option<(&'static str, u32)> {
+        hit_condition(&self.hit)
+    }
+}
+
+/// `5` or `== 5` (the 5th hit), `>= 5`, `> 5` (from the 6th), `% 5`
+/// (every 5th). None for anything else.
+pub fn hit_condition(text: &str) -> Option<(&'static str, u32)> {
+    let text = text.trim();
+    let (op, number) = if let Some(rest) = text.strip_prefix(">=") {
+        (">=", rest)
+    } else if let Some(rest) = text.strip_prefix("==") {
+        ("==", rest)
+    } else if let Some(rest) = text.strip_prefix('>') {
+        (">", rest)
+    } else if let Some(rest) = text.strip_prefix('%') {
+        ("%", rest)
+    } else {
+        ("==", text)
+    };
+    let n: u32 = number.trim().parse().ok().filter(|n| *n > 0)?;
+    Some(match op {
+        ">" => (">=", n.checked_add(1)?),
+        "==" => ("==", n),
+        ">=" => (">=", n),
+        _ => ("%", n),
+    })
+}
+
 /// A frame of the paused program's call stack.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StackFrame {
@@ -52,8 +101,8 @@ pub enum Command {
     Stop,
     /// Ends the session, and for Xdebug stops listening.
     Quit,
-    /// Every breakpoint of one file, as 0-based rows.
-    Breakpoints(PathBuf, Vec<u32>),
+    /// Every breakpoint of one file: 0-based rows, and what each does.
+    Breakpoints(PathBuf, Vec<(u32, Breakpoint)>),
     /// The scopes (Locals, …) of the frame at this index.
     Scopes(usize),
     Children(u64, VarRef),
@@ -86,6 +135,13 @@ pub enum Event {
     Output {
         text: String,
         error: bool,
+    },
+    /// The debugger refused a breakpoint (a line without code, a condition
+    /// it cannot read), with its reason.
+    Breakpoint {
+        path: PathBuf,
+        row: u32,
+        error: String,
     },
     /// The program or request ended, with a message.
     Ended(String),

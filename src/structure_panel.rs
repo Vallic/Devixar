@@ -36,6 +36,9 @@ pub struct StructurePanel {
     filter: Entity<InputState>,
     target: Option<Target>,
     current: Option<usize>,
+    /// The symbols around the caret, outermost first, and where their names
+    /// start: the breadcrumbs.
+    crumbs: Vec<(SharedString, usize)>,
     scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
     refresh: Task<()>,
@@ -77,6 +80,7 @@ impl StructurePanel {
             filter,
             target: None,
             current: None,
+            crumbs: Vec::new(),
             scroll_handle: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             refresh: Task::ready(()),
@@ -112,6 +116,7 @@ impl StructurePanel {
         self.symbols.clear();
         self.visible.clear();
         self.current = None;
+        self.crumbs.clear();
         self.schedule_refresh(Duration::ZERO, cx);
         cx.notify();
     }
@@ -156,6 +161,17 @@ impl StructurePanel {
             return;
         };
         let cursor = target.state.read(cx).cursor();
+        let crumbs: Vec<(SharedString, usize)> = outline::enclosing(&self.symbols, cursor)
+            .into_iter()
+            .map(|ix| {
+                let symbol = &self.symbols[ix];
+                (symbol.name.clone().into(), symbol.name_start)
+            })
+            .collect();
+        if crumbs != self.crumbs {
+            self.crumbs = crumbs;
+            cx.notify();
+        }
         let current = self
             .symbols
             .iter()
@@ -171,6 +187,12 @@ impl StructurePanel {
             }
             cx.notify();
         }
+    }
+
+    /// The symbols around the caret, outermost first, with where each name
+    /// starts.
+    pub fn crumbs(&self) -> &[(SharedString, usize)] {
+        &self.crumbs
     }
 
     /// Up/Down in the filter: moves the highlight through the visible symbols.

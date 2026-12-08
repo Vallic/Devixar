@@ -4,6 +4,8 @@
 
 use std::ops::Range;
 
+use super::scan::word_at;
+
 pub struct Edit {
     pub range: Range<usize>,
     pub text: String,
@@ -267,22 +269,6 @@ pub fn join_lines(text: &str, selection: Range<usize>) -> Option<Edit> {
         text: out,
         selection: pos..pos,
     })
-}
-
-/// The word around `offset`: letters, digits and `_`, also right before it.
-fn word_at(text: &str, offset: usize) -> Option<Range<usize>> {
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let start = text[..offset]
-        .char_indices()
-        .rev()
-        .take_while(|(_, c)| is_word(*c))
-        .last()
-        .map_or(offset, |(i, _)| i);
-    let end = text[offset..]
-        .char_indices()
-        .find(|(_, c)| !is_word(*c))
-        .map_or(text.len(), |(i, _)| offset + i);
-    (start < end).then_some(start..end)
 }
 
 /// Ctrl+Shift+U: upper case for the selection, or the word at the caret; lower
@@ -554,6 +540,181 @@ fn is_continuation(line: &str) -> bool {
         || (line.starts_with('.') && !line.starts_with("..."))
 }
 
+/// Home: to the line's first character that is not a space or a tab, and from
+/// there to the line's start.
+pub fn smart_home(text: &str, caret: usize) -> usize {
+    let start = text[..caret].rfind('\n').map_or(0, |i| i + 1);
+    let first = start + leading_ws(&text[start..]);
+    if caret == first { start } else { first }
+}
+
+/// Backspace among the spaces a line is indented with, nothing selected: back
+/// to the previous indent stop of `width` columns. `None` where that is the
+/// one character plain Backspace takes, and outside the indentation.
+pub fn backspace_unindent(text: &str, caret: usize, width: usize) -> Option<Edit> {
+    let start = text[..caret].rfind('\n').map_or(0, |i| i + 1);
+    let before = &text[start..caret];
+    if width < 2 || !before.ends_with(' ') || !before.bytes().all(|b| b == b' ' || b == b'\t') {
+        return None;
+    }
+    let mut column = 0;
+    for byte in before.bytes() {
+        column = if byte == b'\t' {
+            (column / width + 1) * width
+        } else {
+            column + 1
+        };
+    }
+    let stop = (column - 1) / width * width;
+    let spaces = before.len() - before.trim_end_matches(' ').len();
+    let remove = (column - stop).min(spaces);
+    if remove < 2 {
+        return None;
+    }
+    let pos = caret - remove;
+    Some(Edit {
+        range: pos..caret,
+        text: String::new(),
+        selection: pos..pos,
+    })
+}
+
+/// What Enter continues in a file's language.
+pub struct Continues<'a> {
+    /// Lists and quotes of Markdown.
+    pub markdown: bool,
+    /// The line comment token, for `///` and `//!` doc lines.
+    pub line_comment: Option<&'a str>,
+    /// `/* */` comments, with ` * ` lines.
+    pub block_comment: bool,
+}
+
+/// Enter in a Markdown list or quote, in a doc comment, or in the middle of a
+/// line comment: the new line continues it. An empty list item ends the list
+/// instead. `None` for anything else: that is plain Enter.
+pub fn continue_on_enter(text: &str, selection: Range<usize>, rules: &Continues) -> Option<Edit> {
+    if !selection.is_empty() {
+        return None;
+    }
+    let caret = selection.start;
+    let start = text[..caret].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[caret..].find('\n').map_or(text.len(), |i| caret + i);
+    let line = &text[start..end];
+    let indent = &line[..leading_ws(line)];
+    let rest = &line[indent.len()..];
+    let insert = |new: String| {
+        let pos = caret + new.len();
+        Some(Edit {
+            range: caret..caret,
+            text: new,
+            selection: pos..pos,
+        })
+    };
+
+    if rules.markdown {
+        let (marker, next) = list_marker(rest)?;
+        let after = &rest[marker..];
+        let task = ["[ ] ", "[x] ", "[X] "]
+            .iter()
+            .any(|task| after.starts_with(task));
+        let content = start + indent.len() + marker + if task { 4 } else { 0 };
+        if caret < content {
+            return None;
+        }
+        if text[content..end].trim().is_empty() {
+            // An empty item ends the list: its marker goes.
+            return Some(Edit {
+                range: start..end,
+                text: String::new(),
+                selection: start..start,
+            });
+        }
+        return insert(format!(
+            "\n{indent}{next}{}",
+            if task { "[ ] " } else { "" }
+        ));
+    }
+
+    if let Some(token) = rules.line_comment.filter(|token| *token == "//") {
+        for doc in ["///", "//!"] {
+            if rest.starts_with(doc)
+                && !rest.starts_with("////")
+                && caret >= start + indent.len() + doc.len()
+            {
+                return insert(format!("\n{indent}{doc} "));
+            }
+        }
+        // A line comment broken in the middle: its second half stays one.
+        if rest.starts_with(token)
+            && caret > start + indent.len() + token.len()
+            && !text[caret..end].trim().is_empty()
+        {
+            return insert(format!("\n{indent}{token} "));
+        }
+    }
+
+    if rules.block_comment {
+        // The comment the caret is in, when it is the first thing on its line.
+        let open = text[..caret].rfind("/*")?;
+        if text[open + 2..caret].contains("*/") {
+            return None;
+        }
+        let open_line = text[..open].rfind('\n').map_or(0, |i| i + 1);
+        let base = &text[open_line..open];
+        if !base.trim().is_empty() {
+            return None;
+        }
+        if open_line == start {
+            let opener = if text[open..].starts_with("/**") {
+                3
+            } else {
+                2
+            };
+            if caret < open + opener {
+                return None;
+            }
+            let closed = text[caret..]
+                .find("*/")
+                .is_some_and(|close| !text[caret..caret + close].contains("/*"));
+            if closed || !text[caret..end].trim().is_empty() {
+                return insert(format!("\n{base} * "));
+            }
+            // Not closed yet: Enter after the opener writes the rest of it.
+            let pos = caret + base.len() + 4;
+            return Some(Edit {
+                range: caret..caret,
+                text: format!("\n{base} * \n{base} */"),
+                selection: pos..pos,
+            });
+        }
+        if rest.starts_with('*') && caret > start + indent.len() {
+            return insert(format!("\n{indent}* "));
+        }
+    }
+    None
+}
+
+/// The list or quote marker a Markdown line starts with: its length with the
+/// space after it, and the marker of the next item.
+fn list_marker(rest: &str) -> Option<(usize, String)> {
+    for bullet in ["- ", "* ", "+ ", "> "] {
+        if rest.starts_with(bullet) {
+            return Some((bullet.len(), bullet.to_string()));
+        }
+    }
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let delimiter = *rest.as_bytes().get(digits)?;
+    if digits == 0
+        || digits > 9
+        || !matches!(delimiter, b'.' | b')')
+        || rest.as_bytes().get(digits + 1) != Some(&b' ')
+    {
+        return None;
+    }
+    let number: u64 = rest[..digits].parse().ok()?;
+    Some((digits + 2, format!("{}{} ", number + 1, delimiter as char)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -701,6 +862,136 @@ mod tests {
         assert_eq!(edit.selection, 3..3);
         let edit = new_line_below("", 0..0, "  ");
         assert_eq!(apply("", &edit), "\n");
+    }
+
+    #[test]
+    fn home_goes_to_the_first_character_then_the_start() {
+        let text = "a\n    let x;\n\n\t\n";
+        // From the middle and from the start: to the first character.
+        assert_eq!(smart_home(text, 10), 6);
+        assert_eq!(smart_home(text, 2), 6);
+        assert_eq!(smart_home(text, 4), 6);
+        // From the first character: to the start.
+        assert_eq!(smart_home(text, 6), 2);
+        // An empty line, a blank one, and a line that is not indented.
+        assert_eq!(smart_home(text, 13), 13);
+        assert_eq!(smart_home(text, 14), 15);
+        assert_eq!(smart_home(text, 15), 14);
+        assert_eq!(smart_home(text, 1), 0);
+        assert_eq!(smart_home(text, 0), 0);
+    }
+
+    #[test]
+    fn backspace_goes_back_one_indent_stop() {
+        let edit = backspace_unindent("        x", 8, 4).unwrap();
+        assert_eq!(apply("        x", &edit), "    x");
+        assert_eq!(edit.selection, 4..4);
+        // From between two stops: to the one before.
+        let edit = backspace_unindent("      x", 6, 4).unwrap();
+        assert_eq!(apply("      x", &edit), "    x");
+        // Spaces after a tab: only the spaces, to the tab's stop.
+        let edit = backspace_unindent("\t   x", 4, 4).unwrap();
+        assert_eq!(apply("\t   x", &edit), "\tx");
+        // One space to the stop, a tab, text before the caret, the line's start:
+        // plain Backspace.
+        assert!(backspace_unindent("     x", 5, 4).is_none());
+        assert!(backspace_unindent("\t\tx", 2, 4).is_none());
+        assert!(backspace_unindent("a   b", 4, 4).is_none());
+        assert!(backspace_unindent("x", 0, 4).is_none());
+        // The second line's indentation.
+        let edit = backspace_unindent("a\n    b", 6, 2).unwrap();
+        assert_eq!(apply("a\n    b", &edit), "a\n  b");
+    }
+
+    fn enter(text: &str, caret: usize, rules: &Continues) -> Option<(String, usize)> {
+        let edit = continue_on_enter(text, caret..caret, rules)?;
+        Some((apply(text, &edit), edit.selection.start))
+    }
+
+    #[test]
+    fn enter_continues_markdown_lists() {
+        let md = Continues {
+            markdown: true,
+            line_comment: None,
+            block_comment: false,
+        };
+        assert_eq!(enter("- one", 5, &md), Some(("- one\n- ".into(), 8)));
+        assert_eq!(enter("  * one", 7, &md), Some(("  * one\n  * ".into(), 12)));
+        assert_eq!(enter("9. nine", 7, &md), Some(("9. nine\n10. ".into(), 12)));
+        assert_eq!(enter("1) a", 4, &md), Some(("1) a\n2) ".into(), 8)));
+        assert_eq!(
+            enter("- [x] done", 10, &md),
+            Some(("- [x] done\n- [ ] ".into(), 17))
+        );
+        assert_eq!(enter("> quote", 7, &md), Some(("> quote\n> ".into(), 10)));
+        // In the middle: the rest of the item becomes the next one.
+        assert_eq!(enter("- ab", 3, &md), Some(("- a\n- b".into(), 6)));
+        // An empty item ends the list.
+        assert_eq!(enter("- a\n- ", 6, &md), Some(("- a\n".into(), 4)));
+        assert_eq!(enter("- [ ] ", 6, &md), Some(("".into(), 0)));
+        // Before the marker's end, in plain text, and with a selection.
+        assert_eq!(enter("- one", 1, &md), None);
+        assert_eq!(enter("one", 3, &md), None);
+        assert_eq!(
+            enter("2024. a", 7, &md),
+            Some(("2024. a\n2025. ".into(), 14))
+        );
+        assert_eq!(enter("1.5 is a number", 15, &md), None);
+        assert!(continue_on_enter("- one", 2..4, &md).is_none());
+    }
+
+    #[test]
+    fn enter_continues_comments() {
+        let code = Continues {
+            markdown: false,
+            line_comment: Some("//"),
+            block_comment: true,
+        };
+        // Doc lines continue; a plain comment only when broken in the middle.
+        assert_eq!(
+            enter("    /// Doc", 11, &code),
+            Some(("    /// Doc\n    /// ".into(), 20))
+        );
+        assert_eq!(
+            enter("//! Top", 7, &code),
+            Some(("//! Top\n//! ".into(), 12))
+        );
+        assert_eq!(enter("// plain", 8, &code), None);
+        assert_eq!(
+            enter("// plain", 5, &code),
+            Some(("// pl\n// ain".into(), 9))
+        );
+        assert_eq!(enter("//// rule", 9, &code), None);
+        assert_eq!(enter("let a = 1; // x", 15, &code), None);
+
+        // Enter after an opener that is not closed writes the comment.
+        assert_eq!(
+            enter("  /**\nfn a() {}", 5, &code),
+            Some(("  /**\n   * \n   */\nfn a() {}".into(), 11))
+        );
+        // Closed already: one more line.
+        assert_eq!(
+            enter("/**\n * a\n */", 3, &code),
+            Some(("/**\n * \n * a\n */".into(), 7))
+        );
+        assert_eq!(
+            enter("/**\n * a\n */", 8, &code),
+            Some(("/**\n * a\n * \n */".into(), 12))
+        );
+        // After the comment, in code after a comment on the same line, in a
+        // comment that does not start its line, and on a line without a star.
+        assert_eq!(enter("/**\n * a\n */\nx", 14, &code), None);
+        assert_eq!(enter("/* a */ x", 9, &code), None);
+        assert_eq!(enter("x = \"a/*\";\n*p = 1;", 16, &code), None);
+        assert_eq!(enter("/*\n text", 8, &code), None);
+        // Other languages have no such comments.
+        let python = Continues {
+            markdown: false,
+            line_comment: Some("#"),
+            block_comment: false,
+        };
+        assert_eq!(enter("# a b", 3, &python), None);
+        assert_eq!(enter("/** a", 5, &python), None);
     }
 
     #[test]

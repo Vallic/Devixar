@@ -23,7 +23,7 @@ use gpui_kit::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-pub use protocol::{Command, Event, Handle, StackFrame, Variable};
+pub use protocol::{Breakpoint, Command, Event, Handle, StackFrame, Variable};
 
 use crate::settings::Settings;
 use crate::tasks::{TaskDef, TaskKind};
@@ -38,6 +38,8 @@ actions!(
         StepOut,
         StopDebug,
         ToggleBreakpoint,
+        EditBreakpoint,
+        AddToWatches,
         ToggleDebugWindow,
         ListenXdebug
     ]
@@ -47,6 +49,8 @@ const WORKSPACE: &str = "Workspace";
 const NOT_TERMINAL: &str = "Workspace && !Terminal";
 
 pub const BREAKPOINT_ICON: &str = "icons/devixar-breakpoint.svg";
+/// A breakpoint with a condition, hit count or log message.
+pub const CONDITION_ICON: &str = "icons/devixar-breakpoint-condition.svg";
 pub const EXECUTION_ICON: &str = "icons/devixar-execution.svg";
 
 pub fn init(cx: &mut App) {
@@ -59,6 +63,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-f8", StepOut, Some(NOT_TERMINAL)),
         KeyBinding::new("ctrl-f2", StopDebug, Some(WORKSPACE)),
         KeyBinding::new("ctrl-f8", ToggleBreakpoint, Some(WORKSPACE)),
+        KeyBinding::new("ctrl-shift-f8", EditBreakpoint, Some(WORKSPACE)),
         KeyBinding::new("alt-5", ToggleDebugWindow, Some(WORKSPACE)),
     ]);
 }
@@ -70,6 +75,10 @@ pub fn init(cx: &mut App) {
 pub struct DebugState {
     /// File → 0-based rows.
     pub breakpoints: BTreeMap<PathBuf, BTreeSet<u32>>,
+    /// What the breakpoints with a condition, hit count or log message do.
+    pub details: BTreeMap<PathBuf, BTreeMap<u32, Breakpoint>>,
+    /// Breakpoints the running session's debugger refused, with why.
+    pub rejected: BTreeMap<PathBuf, BTreeMap<u32, String>>,
     /// The file and row of the selected stack frame while paused.
     pub execution: Option<(PathBuf, u32)>,
 }
@@ -83,6 +92,27 @@ pub fn breakpoints_of(path: &Path, cx: &App) -> Vec<u32> {
         .unwrap_or_default()
 }
 
+pub fn has_breakpoint(path: &Path, row: u32, cx: &App) -> bool {
+    cx.try_global::<DebugState>()
+        .and_then(|s| s.breakpoints.get(path))
+        .is_some_and(|rows| rows.contains(&row))
+}
+
+/// What the breakpoint on `row` does (plain when it has nothing more).
+pub fn breakpoint_at(path: &Path, row: u32, cx: &App) -> Breakpoint {
+    cx.try_global::<DebugState>()
+        .and_then(|s| s.details.get(path)?.get(&row).cloned())
+        .unwrap_or_default()
+}
+
+/// The breakpoints of a file with what each does, for a debug session.
+pub fn specs_of(path: &Path, cx: &App) -> Vec<(u32, Breakpoint)> {
+    breakpoints_of(path, cx)
+        .into_iter()
+        .map(|row| (row, breakpoint_at(path, row, cx)))
+        .collect()
+}
+
 pub fn toggle_breakpoint(path: &Path, row: u32, cx: &mut App) {
     let state = cx.default_global::<DebugState>();
     let rows = state.breakpoints.entry(path.to_path_buf()).or_default();
@@ -92,7 +122,187 @@ pub fn toggle_breakpoint(path: &Path, row: u32, cx: &mut App) {
     if rows.is_empty() {
         state.breakpoints.remove(path);
     }
+    forget_row(state, path, row);
     cx.refresh_windows();
+}
+
+/// Sets (or adds) the breakpoint on `row` with what it does.
+pub fn set_breakpoint(path: &Path, row: u32, breakpoint: Breakpoint, cx: &mut App) {
+    let state = cx.default_global::<DebugState>();
+    state
+        .breakpoints
+        .entry(path.to_path_buf())
+        .or_default()
+        .insert(row);
+    forget_row(state, path, row);
+    if !breakpoint.is_plain() {
+        state
+            .details
+            .entry(path.to_path_buf())
+            .or_default()
+            .insert(row, breakpoint);
+    }
+    cx.refresh_windows();
+}
+
+/// The condition, hit count and (for Go) log message of the breakpoint on
+/// `row`. OK sets them, adding the breakpoint when there is none, then
+/// calls `changed`. Enter in a field is OK; Escape cancels.
+pub fn edit_breakpoint(
+    path: PathBuf,
+    row: u32,
+    window: &mut Window,
+    cx: &mut App,
+    changed: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    use gpui_kit::component::button::{Button, ButtonVariants as _};
+    use gpui_kit::component::input::Input;
+    use gpui_kit::component::{Sizable as _, WindowExt as _, h_flex, v_flex};
+    use gpui_kit::prelude::FluentBuilder as _;
+
+    let spec = breakpoint_at(&path, row, cx);
+    let go = path.extension().is_some_and(|e| e == "go");
+    let field = |placeholder: &str, value: String, window: &mut Window, cx: &mut App| {
+        let placeholder = placeholder.to_string();
+        cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(value)
+        })
+    };
+    let condition = field(
+        if go {
+            "count > 10 && name == \"x\""
+        } else {
+            "$count > 10"
+        },
+        spec.condition.clone(),
+        window,
+        cx,
+    );
+    let hit = field(
+        "5 (only the 5th hit), >= 5, % 5 (every 5th)",
+        spec.hit.clone(),
+        window,
+        cx,
+    );
+    let log = field("count is {count}", spec.log.clone(), window, cx);
+    let refused = cx
+        .try_global::<DebugState>()
+        .and_then(|s| s.rejected.get(&path)?.get(&row).cloned());
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let title: SharedString = format!("Breakpoint at {name}:{}", row + 1).into();
+    type Submit = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
+    let submit: Submit = {
+        let (condition, hit, log) = (condition.clone(), hit.clone(), log.clone());
+        Rc::new(move |window, cx| {
+            let value =
+                |state: &Entity<InputState>, cx: &App| state.read(cx).value().trim().to_string();
+            let spec = Breakpoint {
+                condition: value(&condition, cx),
+                hit: value(&hit, cx),
+                log: if go { value(&log, cx) } else { String::new() },
+            };
+            if !spec.hit.is_empty() && spec.hit_condition().is_none() {
+                window.push_notification(
+                    "Hit count: a number (that hit only), >= a number, > a number, or % a number (every so many).",
+                    cx,
+                );
+                return false;
+            }
+            set_breakpoint(&path, row, spec, cx);
+            changed(window, cx);
+            true
+        })
+    };
+    let first = condition.clone();
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let theme = cx.theme();
+        let label = |text: &'static str| {
+            div()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(text)
+        };
+        let buttons = {
+            let submit = submit.clone();
+            h_flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("breakpoint-cancel")
+                        .label("Cancel")
+                        .small()
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                )
+                .child(
+                    Button::new("breakpoint-ok")
+                        .label("OK")
+                        .primary()
+                        .small()
+                        .on_click(move |_, window, cx| {
+                            if submit(window, cx) {
+                                window.close_dialog(cx);
+                            }
+                        }),
+                )
+        };
+        let body = v_flex()
+            .gap_2()
+            .child(label("Stop only when this is true"))
+            .child(Input::new(&condition).small())
+            .child(label("Hit count"))
+            .child(Input::new(&hit).small())
+            .when(go, |body| {
+                body.child(label(
+                    "Log message: printed instead of stopping; {expression} shows a value",
+                ))
+                .child(Input::new(&log).small())
+            })
+            .when_some(refused.clone(), |body, refused| {
+                body.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child(format!("The debugger refused it: {refused}")),
+                )
+            })
+            .child(buttons);
+        let submit = submit.clone();
+        dialog
+            .title(title.clone())
+            .w(px(480.))
+            .child(body)
+            .button_props(
+                gpui_kit::component::dialog::DialogButtonProps::default()
+                    .on_ok(move |_, window, cx| submit(window, cx)),
+            )
+    });
+    first.update(cx, |state, cx| state.focus(window, cx));
+}
+
+fn forget_row(state: &mut DebugState, path: &Path, row: u32) {
+    state.rejected.forget(path, row);
+    state.details.forget(path, row);
+}
+
+/// The per-row maps a removed or changed breakpoint is dropped from.
+trait RowMap {
+    fn forget(&mut self, path: &Path, row: u32);
+}
+
+impl<T> RowMap for BTreeMap<PathBuf, BTreeMap<u32, T>> {
+    fn forget(&mut self, path: &Path, row: u32) {
+        if let Some(rows) = self.get_mut(path) {
+            rows.remove(&row);
+            if rows.is_empty() {
+                self.remove(path);
+            }
+        }
+    }
 }
 
 /// Keeps breakpoints on their lines as lines are added or removed above
@@ -108,18 +318,24 @@ pub fn shift_breakpoints(path: &Path, edit: &InputEdit, cx: &mut App) -> bool {
         edit.start_position.row as u32,
         edit.start_position.column as u32,
     );
-    let moved = shifted(
-        rows,
-        start,
+    let (old_end, new_end) = (
         edit.old_end_position.row as u32,
         edit.new_end_position.row as u32,
     );
+    let moved = shifted(rows, start, old_end, new_end);
     if moved == *rows {
         return false;
     }
-    cx.global_mut::<DebugState>()
-        .breakpoints
-        .insert(path.to_path_buf(), moved);
+    let state = cx.global_mut::<DebugState>();
+    state.breakpoints.insert(path.to_path_buf(), moved);
+    if let Some(details) = state.details.remove(path) {
+        let details = details
+            .into_iter()
+            .map(|(row, spec)| (shift_row(row, start, old_end, new_end), spec))
+            .collect();
+        state.details.insert(path.to_path_buf(), details);
+    }
+    state.rejected.remove(path);
     true
 }
 
@@ -132,31 +348,56 @@ fn shifted(rows: &BTreeSet<u32>, start: (u32, u32), old_end: u32, new_end: u32) 
         return rows.clone();
     }
     rows.iter()
-        .map(|&row| {
-            // A line broken at its very start moves down with its text.
-            let after = row > old_end
-                || (row == start.0 && start.1 == 0 && delta > 0 && old_end == start.0);
-            if after {
-                (row as i64 + delta).max(start.0 as i64) as u32
-            } else if row > start.0 {
-                start.0
-            } else {
-                row
-            }
+        .map(|&row| shift_row(row, start, old_end, new_end))
+        .collect()
+}
+
+fn shift_row(row: u32, start: (u32, u32), old_end: u32, new_end: u32) -> u32 {
+    let delta = new_end as i64 - old_end as i64;
+    // A line broken at its very start moves down with its text.
+    let after =
+        row > old_end || (row == start.0 && start.1 == 0 && delta > 0 && old_end == start.0);
+    if after {
+        (row as i64 + delta).max(start.0 as i64) as u32
+    } else if row > start.0 {
+        start.0
+    } else {
+        row
+    }
+}
+
+/// Every breakpoint the debugger of `files` can set, for a new session.
+fn snapshot(files: Files, cx: &App) -> Vec<(PathBuf, Vec<(u32, Breakpoint)>)> {
+    let paths: Vec<PathBuf> = cx
+        .try_global::<DebugState>()
+        .map(|s| {
+            s.breakpoints
+                .keys()
+                .filter(|p| files.covers(p))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    paths
+        .into_iter()
+        .map(|path| {
+            let specs = specs_of(&path, cx);
+            (path, specs)
         })
         .collect()
 }
 
-/// Every breakpoint, for a new session.
-fn snapshot(cx: &App) -> Vec<(PathBuf, Vec<u32>)> {
-    cx.try_global::<DebugState>()
-        .map(|s| {
-            s.breakpoints
-                .iter()
-                .map(|(p, rows)| (p.clone(), rows.iter().copied().collect()))
-                .collect()
-        })
-        .unwrap_or_default()
+/// The files a session debugs: Delve knows only Go's, and refuses others.
+#[derive(Clone, Copy, PartialEq)]
+enum Files {
+    Go,
+    Any,
+}
+
+impl Files {
+    fn covers(self, path: &Path) -> bool {
+        self == Files::Any || path.extension().is_some_and(|e| e == "go")
+    }
 }
 
 /// A project's breakpoints by path relative to it, for the session file.
@@ -177,23 +418,63 @@ pub fn saved_breakpoints(root: &Path, cx: &App) -> BTreeMap<String, Vec<u32>> {
         .collect()
 }
 
-pub fn load_breakpoints(root: &Path, saved: &BTreeMap<String, Vec<u32>>, cx: &mut App) {
+/// What a project's breakpoints with more than stopping do, for the
+/// session file.
+pub fn saved_details(root: &Path, cx: &App) -> BTreeMap<String, BTreeMap<u32, Breakpoint>> {
+    let Some(state) = cx.try_global::<DebugState>() else {
+        return BTreeMap::new();
+    };
+    state
+        .details
+        .iter()
+        .filter_map(|(path, rows)| {
+            let rel = path.strip_prefix(root).ok()?;
+            Some((rel.to_string_lossy().to_string(), rows.clone()))
+        })
+        .collect()
+}
+
+pub fn load_breakpoints(
+    root: &Path,
+    saved: &BTreeMap<String, Vec<u32>>,
+    details: &BTreeMap<String, BTreeMap<u32, Breakpoint>>,
+    cx: &mut App,
+) {
     let state = cx.default_global::<DebugState>();
     for (rel, rows) in saved {
         state
             .breakpoints
             .insert(root.join(rel), rows.iter().copied().collect());
     }
+    for (rel, rows) in details {
+        let path = root.join(rel);
+        let set = state.breakpoints.get(&path);
+        let rows: BTreeMap<u32, Breakpoint> = rows
+            .iter()
+            .filter(|(row, spec)| set.is_some_and(|s| s.contains(row)) && !spec.is_plain())
+            .map(|(row, spec)| (*row, spec.clone()))
+            .collect();
+        if !rows.is_empty() {
+            state.details.insert(path, rows);
+        }
+    }
 }
 
 /// Paints breakpoints and the paused line in a file's gutter.
 pub struct GutterMarks {
-    path: PathBuf,
+    path: std::cell::RefCell<PathBuf>,
 }
 
 impl GutterMarks {
     pub fn new(path: PathBuf) -> Rc<Self> {
-        Rc::new(Self { path })
+        Rc::new(Self {
+            path: std::cell::RefCell::new(path),
+        })
+    }
+
+    /// The file was renamed or saved under another name.
+    pub fn set_path(&self, path: PathBuf) {
+        *self.path.borrow_mut() = path;
     }
 }
 
@@ -203,21 +484,34 @@ impl LineDecorationProvider for GutterMarks {
             return Vec::new();
         };
         let theme = cx.theme();
+        let path = self.path.borrow();
         let execution = state
             .execution
             .as_ref()
-            .filter(|(p, _)| *p == self.path)
+            .filter(|(p, _)| *p == *path)
             .map(|(_, row)| *row);
         let mut marks = Vec::new();
-        if let Some(set) = state.breakpoints.get(&self.path) {
+        let details = state.details.get(&*path);
+        let rejected = state.rejected.get(&*path);
+        if let Some(set) = state.breakpoints.get(&*path) {
             for &row in set.range(rows.start as u32..rows.end as u32) {
-                if Some(row) != execution {
-                    marks.push(
-                        LineDecoration::new(row as usize)
-                            .with_background(theme.danger.opacity(0.14))
-                            .with_gutter_icon(BREAKPOINT_ICON, theme.danger),
-                    );
+                if Some(row) == execution {
+                    continue;
                 }
+                let icon = if details.is_some_and(|d| d.contains_key(&row)) {
+                    CONDITION_ICON
+                } else {
+                    BREAKPOINT_ICON
+                };
+                // Refused by the debugger: grey, it will not stop there.
+                let mark = if rejected.is_some_and(|r| r.contains_key(&row)) {
+                    LineDecoration::new(row as usize).with_gutter_icon(icon, theme.muted_foreground)
+                } else {
+                    LineDecoration::new(row as usize)
+                        .with_background(theme.danger.opacity(0.14))
+                        .with_gutter_icon(icon, theme.danger)
+                };
+                marks.push(mark);
             }
         }
         if let Some(row) = execution.filter(|row| rows.contains(&(*row as usize))) {
@@ -535,6 +829,84 @@ pub fn find_dlv(settings: &Settings) -> Option<PathBuf> {
     installed.is_file().then_some(installed)
 }
 
+// --------------------------------------------------------------- watches
+
+/// The watch list's rules, apart from the window: expressions are trimmed,
+/// not empty and not twice.
+mod watch_list {
+    pub fn add(list: &mut Vec<String>, expression: &str) -> bool {
+        let expression = expression.trim();
+        if expression.is_empty() || list.iter().any(|w| w == expression) {
+            return false;
+        }
+        list.push(expression.to_string());
+        true
+    }
+
+    pub fn rename(list: &mut [String], ix: usize, expression: &str) -> bool {
+        let expression = expression.trim();
+        if ix >= list.len()
+            || expression.is_empty()
+            || list
+                .iter()
+                .enumerate()
+                .any(|(i, w)| i != ix && w == expression)
+        {
+            return false;
+        }
+        list[ix] = expression.to_string();
+        true
+    }
+}
+
+/// The expression at a byte column of a line, for Add to Watches: the word
+/// under (or just before) the caret, with what it is a member of before it
+/// (`$this->name`, `cfg.Port`, `Foo::$bar`).
+pub fn expression_at(line: &str, column: usize) -> Option<String> {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut column = column.min(line.len());
+    while !line.is_char_boundary(column) {
+        column -= 1;
+    }
+    // Where the word that ends at `to` starts (`to` when there is none).
+    let word_start = |to: usize| {
+        line[..to]
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| is_word(*c))
+            .last()
+            .map_or(to, |(i, _)| i)
+    };
+    let end = column
+        + line[column..]
+            .chars()
+            .take_while(|c| is_word(*c))
+            .map(char::len_utf8)
+            .sum::<usize>();
+    let mut start = word_start(column);
+    if start == end {
+        return None;
+    }
+    loop {
+        if line[..start].ends_with('$') {
+            start -= 1;
+        }
+        let Some(joint) = ["->", "::", "."]
+            .into_iter()
+            .find(|joint| line[..start].ends_with(joint))
+        else {
+            break;
+        };
+        let before = start - joint.len();
+        let word = word_start(before);
+        if word == before {
+            break;
+        }
+        start = word;
+    }
+    Some(line[start..end].to_string())
+}
+
 // ------------------------------------------------------------- the session
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -550,6 +922,8 @@ pub enum DebuggerEvent {
     /// Open the Debug window.
     Open,
     Notify(String),
+    /// The watch expressions changed: to keep with the project.
+    Watches(Vec<String>),
 }
 
 struct Node {
@@ -557,6 +931,8 @@ struct Node {
     expanded: bool,
     loading: bool,
     children: Option<Vec<Node>>,
+    /// A watch the debugger could not evaluate: `var.value` says why.
+    error: bool,
 }
 
 impl Node {
@@ -566,7 +942,18 @@ impl Node {
             expanded: false,
             loading: false,
             children: None,
+            error: false,
         }
+    }
+
+    /// A watch without a value yet.
+    fn watch(expression: String) -> Self {
+        Node::new(Variable {
+            name: expression,
+            value: String::new(),
+            kind: String::new(),
+            children: None,
+        })
     }
 }
 
@@ -589,12 +976,14 @@ pub struct Debugger {
     frames: Vec<StackFrame>,
     selected: usize,
     vars: Vec<Node>,
+    /// The watches, in their order; each `var.name` is the expression.
     evaluated: Vec<Node>,
     /// Bumped whenever the variables are replaced, so late answers about
     /// the old ones are dropped.
     generation: u64,
     pending: HashMap<u64, (u64, NodePath)>,
-    pending_eval: HashMap<u64, String>,
+    /// Watch evaluations asked for: generation and expression.
+    pending_eval: HashMap<u64, (u64, String)>,
     next_request: u64,
     console: Vec<(SharedString, bool)>,
     console_scroll: ScrollHandle,
@@ -613,15 +1002,25 @@ impl Focusable for Debugger {
 }
 
 impl Debugger {
-    pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let eval_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Evaluate expression (Enter)"));
-        let subscription =
-            cx.subscribe_in(&eval_input, window, |this, _, event: &InputEvent, _, cx| {
+    pub fn new(
+        root: PathBuf,
+        watches: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let eval_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Add a watch: an expression shown at every stop (Enter)")
+        });
+        let subscription = cx.subscribe_in(
+            &eval_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
-                    this.evaluate(cx);
+                    this.evaluate(window, cx);
                 }
-            });
+            },
+        );
         Debugger {
             root,
             handle: None,
@@ -632,7 +1031,7 @@ impl Debugger {
             frames: Vec::new(),
             selected: 0,
             vars: Vec::new(),
-            evaluated: Vec::new(),
+            evaluated: watches.into_iter().map(Node::watch).collect(),
             generation: 0,
             pending: HashMap::new(),
             pending_eval: HashMap::new(),
@@ -673,7 +1072,7 @@ impl Debugger {
         self.end_session(cx);
         self.title = title.into();
         self.console.clear();
-        self.evaluated.clear();
+        self.reset_watches();
         cx.emit(DebuggerEvent::Open);
     }
 
@@ -688,7 +1087,7 @@ impl Debugger {
         self.begin(target.title.clone(), cx);
         self.status = "Building…".into();
         self.state = RunState::Running;
-        let breakpoints = snapshot(cx);
+        let breakpoints = snapshot(Files::Go, cx);
         let (events_tx, events) = smol::channel::unbounded();
         let start = cx.background_spawn(async move {
             dap::start_delve(&dlv, &target.cwd, target.launch, breakpoints, events_tx)
@@ -723,7 +1122,7 @@ impl Debugger {
         match dbgp::listen(
             &addresses,
             xdebug_mappings(&self.root),
-            snapshot(cx),
+            snapshot(Files::Any, cx),
             events_tx,
         ) {
             Ok((handle, port)) => {
@@ -771,6 +1170,7 @@ impl Debugger {
         self.state = RunState::Idle;
         self.status = "Not debugging".into();
         self.clear_frames(cx);
+        Self::forget_refusals(cx);
         cx.notify();
     }
 
@@ -798,11 +1198,55 @@ impl Debugger {
     }
 
     pub fn breakpoints_changed(&self, path: &Path, cx: &App) {
-        if let Some(handle) = &self.handle {
-            handle.send(Command::Breakpoints(
-                path.to_path_buf(),
-                breakpoints_of(path, cx),
-            ));
+        let files = if self.xdebug_port.is_some() {
+            Files::Any
+        } else {
+            Files::Go
+        };
+        if let Some(handle) = &self.handle
+            && files.covers(path)
+        {
+            handle.send(Command::Breakpoints(path.to_path_buf(), specs_of(path, cx)));
+        }
+    }
+
+    /// A refused breakpoint: grey in the gutter, and said in the console
+    /// (and a notification) when it has a condition the debugger did not
+    /// take.
+    fn breakpoint_refused(
+        &mut self,
+        path: PathBuf,
+        row: u32,
+        error: String,
+        cx: &mut Context<Self>,
+    ) {
+        let state = cx.default_global::<DebugState>();
+        let rows = state.rejected.entry(path.clone()).or_default();
+        if rows.get(&row) == Some(&error) {
+            return;
+        }
+        rows.insert(row, error.clone());
+        cx.refresh_windows();
+        if breakpoint_at(&path, row, cx).is_plain() {
+            return;
+        }
+        let name = path
+            .strip_prefix(&self.root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let line = format!("Breakpoint {name}:{}: {error}", row + 1);
+        self.push_console(line.clone(), true);
+        cx.emit(DebuggerEvent::Notify(line));
+    }
+
+    fn forget_refusals(cx: &mut Context<Self>) {
+        if cx
+            .try_global::<DebugState>()
+            .is_some_and(|s| !s.rejected.is_empty())
+        {
+            cx.global_mut::<DebugState>().rejected.clear();
+            cx.refresh_windows();
         }
     }
 
@@ -821,6 +1265,8 @@ impl Debugger {
         self.vars.clear();
         self.generation += 1;
         self.pending.clear();
+        self.pending_eval.clear();
+        self.reset_watches();
         if let Some(state) = cx.try_global::<DebugState>()
             && state.execution.is_some()
         {
@@ -837,7 +1283,6 @@ impl Debugger {
                 self.state = RunState::Running;
                 self.status = "Running".into();
                 self.clear_frames(cx);
-                self.evaluated.clear();
                 cx.emit(DebuggerEvent::Open);
             }
             Event::Running => {
@@ -877,13 +1322,29 @@ impl Debugger {
                 }
             }
             Event::Evaluated { request, result } => {
-                let expression = self.pending_eval.remove(&request).unwrap_or_default();
-                match result {
-                    Ok(var) => self.evaluated.insert(0, Node::new(var)),
-                    Err(err) => self.push_console(format!("{expression}: {err}"), true),
+                if let Some((generation, expression)) = self.pending_eval.remove(&request)
+                    && generation == self.generation
+                    && let Some(node) = self
+                        .evaluated
+                        .iter_mut()
+                        .find(|node| node.var.name == expression)
+                {
+                    *node = match result {
+                        Ok(var) => Node::new(Variable {
+                            name: expression,
+                            ..var
+                        }),
+                        Err(err) => {
+                            let mut node = Node::watch(expression);
+                            node.var.value = err;
+                            node.error = true;
+                            node
+                        }
+                    };
                 }
             }
             Event::Output { text, error } => self.push_console(text, error),
+            Event::Breakpoint { path, row, error } => self.breakpoint_refused(path, row, error, cx),
             Event::Ended(message) => {
                 self.state = RunState::Idle;
                 self.clear_frames(cx);
@@ -898,6 +1359,7 @@ impl Debugger {
                 self.xdebug_port = None;
                 self.state = RunState::Idle;
                 self.clear_frames(cx);
+                Self::forget_refusals(cx);
                 if let Some(error) = error {
                     self.push_console(error, true);
                 }
@@ -921,6 +1383,72 @@ impl Debugger {
         if let Some(handle) = &self.handle {
             handle.send(Command::Scopes(ix));
         }
+        self.reset_watches();
+        for ix in 0..self.evaluated.len() {
+            self.evaluate_watch(ix);
+        }
+        cx.notify();
+    }
+
+    /// The watches without values, until the next stop.
+    fn reset_watches(&mut self) {
+        for node in &mut self.evaluated {
+            *node = Node::watch(std::mem::take(&mut node.var.name));
+        }
+    }
+
+    /// Asks for a watch's value in the selected frame, when paused.
+    fn evaluate_watch(&mut self, ix: usize) {
+        let (Some(handle), Some(node)) = (&self.handle, self.evaluated.get(ix)) else {
+            return;
+        };
+        if self.state != RunState::Paused {
+            return;
+        }
+        let request = self.next_request;
+        self.next_request += 1;
+        let expression = node.var.name.clone();
+        self.pending_eval
+            .insert(request, (self.generation, expression.clone()));
+        handle.send(Command::Evaluate(request, self.selected, expression));
+    }
+
+    pub fn watches(&self) -> Vec<String> {
+        self.evaluated
+            .iter()
+            .map(|node| node.var.name.clone())
+            .collect()
+    }
+
+    /// Adds a watch (not twice), and evaluates it when paused.
+    pub fn add_watch(&mut self, expression: String, cx: &mut Context<Self>) {
+        let mut watches = self.watches();
+        if !watch_list::add(&mut watches, &expression) {
+            return;
+        }
+        self.evaluated
+            .push(Node::watch(expression.trim().to_string()));
+        self.evaluate_watch(self.evaluated.len() - 1);
+        cx.emit(DebuggerEvent::Watches(self.watches()));
+        cx.notify();
+    }
+
+    fn remove_watch(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.evaluated.len() {
+            self.evaluated.remove(ix);
+            cx.emit(DebuggerEvent::Watches(self.watches()));
+            cx.notify();
+        }
+    }
+
+    fn rename_watch(&mut self, ix: usize, expression: String, cx: &mut Context<Self>) {
+        let mut watches = self.watches();
+        if !watch_list::rename(&mut watches, ix, &expression) {
+            return;
+        }
+        self.evaluated[ix] = Node::watch(watches[ix].clone());
+        self.evaluate_watch(ix);
+        cx.emit(DebuggerEvent::Watches(self.watches()));
         cx.notify();
     }
 
@@ -965,16 +1493,15 @@ impl Debugger {
         cx.notify();
     }
 
-    fn evaluate(&mut self, cx: &mut Context<Self>) {
-        let expression = self.eval_input.read(cx).value().trim().to_string();
-        if expression.is_empty() || self.state != RunState::Paused {
+    /// Enter in the field: its expression becomes a watch.
+    fn evaluate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let expression = self.eval_input.read(cx).value().to_string();
+        if expression.trim().is_empty() {
             return;
         }
-        let Some(handle) = &self.handle else { return };
-        let request = self.next_request;
-        self.next_request += 1;
-        self.pending_eval.insert(request, expression.clone());
-        handle.send(Command::Evaluate(request, self.selected, expression));
+        self.add_watch(expression, cx);
+        self.eval_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
     }
 
     /// The variable rows to show: (place, depth, node).
@@ -1017,6 +1544,40 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{bridge_addresses, go_target, package_name, php_debug_task, shifted};
+
+    #[test]
+    fn finds_the_expression_at_the_caret() {
+        use super::expression_at;
+        let at = |line: &str, needle: &str| expression_at(line, line.find(needle).unwrap() + 1);
+        assert_eq!(
+            at("echo $this->name;", "name").as_deref(),
+            Some("$this->name")
+        );
+        assert_eq!(at("x := cfg.Port + 1", "Port").as_deref(), Some("cfg.Port"));
+        assert_eq!(at("a.b.c", "b").as_deref(), Some("a.b"));
+        assert_eq!(at("return Foo::$bar;", "bar").as_deref(), Some("Foo::$bar"));
+        assert_eq!(at("$total = 0;", "total").as_deref(), Some("$total"));
+        // Just after a word, at the start, past the end, in blanks.
+        assert_eq!(expression_at("count ", 5).as_deref(), Some("count"));
+        assert_eq!(expression_at("value", 0).as_deref(), Some("value"));
+        assert_eq!(expression_at("value", 99).as_deref(), Some("value"));
+        assert_eq!(expression_at("a  b", 2), None);
+        assert_eq!(expression_at("é = naïve", 6).as_deref(), Some("naïve"));
+    }
+
+    #[test]
+    fn watches_are_trimmed_and_unique() {
+        use super::watch_list::{add, rename};
+        let mut list = Vec::new();
+        assert!(add(&mut list, " $a "));
+        assert!(!add(&mut list, "$a"));
+        assert!(!add(&mut list, "  "));
+        assert!(add(&mut list, "$b"));
+        assert!(!rename(&mut list, 1, "$a"));
+        assert!(rename(&mut list, 1, "$c"));
+        assert!(!rename(&mut list, 5, "$d"));
+        assert_eq!(list, ["$a", "$c"]);
+    }
 
     #[test]
     fn breakpoints_follow_their_lines() {

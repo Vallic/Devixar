@@ -33,8 +33,33 @@ Shift+F9 debugs what is at the cursor:
 
 Click in the gutter (or Ctrl+F8) for a breakpoint; breakpoints are kept per
 project. The Debug window (Alt+5) has the call stack, the variables of the
-selected frame, an expression field to evaluate, and the program's output.
-F8 steps over, F7 into, Shift+F8 out, F9 resumes and Ctrl+F2 stops.
+selected frame, the watches, and the program's output. F8 steps over, F7
+into, Shift+F8 out, F9 resumes and Ctrl+F2 stops.
+
+### Conditions, hit counts and log messages
+
+Right-click a breakpoint (or Ctrl+Shift+F8 on its line) to set:
+
+- **Condition**: stop only when it is true, written in the program's
+  language: `count > 10` in Go, `$count > 10` in PHP.
+- **Hit count**: `5` stops at the 5th hit only, `>= 5` from the 5th on,
+  `% 5` at every 5th.
+- **Log message** (Go): print a line instead of stopping;
+  `{expression}` shows a value: `total is {total}`.
+
+Such a breakpoint has a ring in the gutter. Changes apply to a running
+session too. When the debugger refuses one (a typo in the condition),
+a notification says why, the breakpoint is drawn faded, and its dialog
+shows the reason.
+
+### Watches
+
+Type an expression in the field above the variables and press Enter, or
+right-click a variable while paused → Add to Watches (the selection, or
+the variable at the caret such as `$this->name` or `cfg.Port`). Watches are
+evaluated at every stop, in the selected frame; a variable can be expanded.
+They are kept with the project; the pencil edits one, × removes it. In PHP,
+expressions that are not plain variables are evaluated in the top frame.
 
 ## Containers and path mappings
 

@@ -2,15 +2,23 @@
 //! changed files on the left, the commit log with its branch graph on the
 //! right. Click a changed file for its diff, a commit for its message and
 //! files. It can also show the history of one file or folder.
+//!
+//! A file's checkbox is git's index: ticked is staged. Under the list, the
+//! message field commits what is staged (Ctrl+Enter), or amends the last
+//! commit.
 
 use std::ops::Range;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -21,7 +29,19 @@ const LOG_LIMIT: usize = 1000;
 
 pub enum GitPanelEvent {
     OpenFile(PathBuf),
+    /// Resolve a conflicted file's conflicts.
+    Resolve(PathBuf),
     Hide,
+    /// Stage `paths` (or unstage them, with `stage` false).
+    Stage {
+        paths: Vec<String>,
+        stage: bool,
+    },
+    Commit {
+        message: String,
+        amend: bool,
+        push: bool,
+    },
 }
 
 enum Row {
@@ -46,6 +66,11 @@ pub struct GitPanel {
     log_scroll: UniformListScrollHandle,
     focus_handle: FocusHandle,
     refresh: Option<Task<()>>,
+    message: Entity<TextareaState>,
+    amend: bool,
+    /// Git runs for a checkbox or a commit; clicks wait for it.
+    busy: bool,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<GitPanelEvent> for GitPanel {}
@@ -57,8 +82,27 @@ impl Focusable for GitPanel {
 }
 
 impl GitPanel {
-    pub fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let message = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder("Commit message (Ctrl+Enter commits)")
+        });
+        let subscription = cx.subscribe_in(
+            &message,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter {
+                    secondary: true, ..
+                } = event
+                {
+                    this.commit(false, window, cx);
+                }
+            },
+        );
         Self {
+            message,
+            amend: false,
+            busy: false,
+            _subscriptions: vec![subscription],
             root,
             changes: Vec::new(),
             rows: Vec::new(),
@@ -139,6 +183,138 @@ impl GitPanel {
         cx.notify();
     }
 
+    fn staged_count(&self) -> usize {
+        self.changes
+            .iter()
+            .filter(|c| c.area == Area::Staged)
+            .count()
+    }
+
+    /// Ticks or unticks a file, or with `area`, a whole group.
+    fn toggle_staged(&mut self, changes: Vec<usize>, cx: &mut Context<Self>) {
+        if self.busy || changes.is_empty() {
+            return;
+        }
+        let stage = self.changes[changes[0]].area != Area::Staged;
+        let paths = git::index_paths(changes.iter().map(|&ix| &self.changes[ix]));
+        self.busy = true;
+        cx.emit(GitPanelEvent::Stage { paths, stage });
+        cx.notify();
+    }
+
+    fn commit(&mut self, push: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let message = self.message.read(cx).value().trim().to_string();
+        let problem = if message.is_empty() {
+            Some("Write a commit message first.")
+        } else if self.staged_count() == 0 && !self.amend {
+            Some("Nothing is staged: tick the files to commit.")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            window.push_notification(problem, cx);
+            return;
+        }
+        self.busy = true;
+        cx.emit(GitPanelEvent::Commit {
+            message,
+            amend: self.amend,
+            push,
+        });
+        cx.notify();
+    }
+
+    /// Git is done with a checkbox or a commit; `committed` empties the
+    /// message.
+    pub fn finished(&mut self, committed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.busy = false;
+        if committed {
+            self.message
+                .update(cx, |message, cx| message.set_value("", window, cx));
+            self.amend = false;
+        }
+        self.refresh(cx);
+        cx.notify();
+    }
+
+    pub fn focus_message(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.message
+            .update(cx, |message, cx| message.focus(window, cx));
+    }
+
+    /// Amend starts from the last commit's message when nothing is written.
+    fn set_amend(&mut self, amend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.amend = amend;
+        cx.notify();
+        if !amend || !self.message.read(cx).value().trim().is_empty() {
+            return;
+        }
+        let root = self.root.clone();
+        let last = cx.background_spawn(async move { git::last_message(&root) });
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(last) = last.await else { return };
+            _ = this.update_in(cx, |this, window, cx| {
+                if this.amend && this.message.read(cx).value().trim().is_empty() {
+                    this.message
+                        .update(cx, |message, cx| message.set_value(last, window, cx));
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_commit_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let staged = self.staged_count();
+        v_flex()
+            .flex_none()
+            .p_2()
+            .gap_2()
+            .border_t_1()
+            .border_color(theme.border)
+            .child(Textarea::new(&self.message).h(px(64.)))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Checkbox::new("git-amend")
+                            .label("Amend")
+                            .small()
+                            .checked(self.amend)
+                            .tooltip("Replace the last commit. If it was pushed already, the next push needs --force.")
+                            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                                this.set_amend(*checked, window, cx)
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{staged} staged")),
+                    )
+                    .child(
+                        Button::new("git-commit-push")
+                            .label("Commit and Push")
+                            .ghost()
+                            .small()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| this.commit(true, window, cx))),
+                    )
+                    .child(
+                        Button::new("git-commit")
+                            .label("Commit")
+                            .primary()
+                            .small()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| this.commit(false, window, cx))),
+                    ),
+            )
+    }
+
     fn show_change_diff(&mut self, change_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(change) = self.changes.get(change_ix) else {
             return;
@@ -186,6 +362,10 @@ impl GitPanel {
                     Area::Unstaged => "Changes",
                     Area::Untracked => "Unversioned Files",
                 };
+                let area = *area;
+                let group: Vec<usize> = (0..self.changes.len())
+                    .filter(|&i| self.changes[i].area == area)
+                    .collect();
                 h_flex()
                     .id(("git-change", ix))
                     .h(px(24.))
@@ -194,6 +374,21 @@ impl GitPanel {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.muted_foreground)
+                    .when(area != Area::Conflict, |row| {
+                        row.child(
+                            Checkbox::new(("git-stage-all", ix))
+                                .small()
+                                .checked(area == Area::Staged)
+                                .tooltip(if area == Area::Staged {
+                                    "Unstage all"
+                                } else {
+                                    "Stage all"
+                                })
+                                .on_click(cx.listener(move |this, _: &bool, _, cx| {
+                                    this.toggle_staged(group.clone(), cx)
+                                })),
+                        )
+                    })
                     .child(label)
                     .child(format!("{count}"))
                     .into_any_element()
@@ -214,6 +409,9 @@ impl GitPanel {
                 };
                 let path = self.root.join(&change.path);
                 let deleted = change.code == 'D';
+                let staged = change.area == Area::Staged;
+                let conflict = change.area == Area::Conflict;
+                let file_ix = *change_ix;
                 h_flex()
                     .id(("git-change", ix))
                     .w_full()
@@ -224,6 +422,18 @@ impl GitPanel {
                     .text_sm()
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.list_hover))
+                    .when(!conflict, |row| {
+                        row.child(
+                            Checkbox::new(("git-stage", ix))
+                                .small()
+                                .checked(staged)
+                                .on_click(cx.listener(move |this, _: &bool, _, cx| {
+                                    // Not the row's click: that shows the diff.
+                                    cx.stop_propagation();
+                                    this.toggle_staged(vec![file_ix], cx)
+                                })),
+                        )
+                    })
                     .child(
                         div()
                             .w(px(12.))
@@ -256,9 +466,33 @@ impl GitPanel {
                     .child(div().flex_1())
                     .on_click({
                         let change_ix = *change_ix;
+                        let path = path.clone();
                         cx.listener(move |this, _, window, cx| {
-                            this.show_change_diff(change_ix, window, cx)
+                            // A conflict: resolving it, rather than a diff
+                            // full of markers.
+                            if conflict {
+                                cx.emit(GitPanelEvent::Resolve(path.clone()));
+                            } else {
+                                this.show_change_diff(change_ix, window, cx)
+                            }
                         })
+                    })
+                    .when(conflict, |row| {
+                        let rel = change.path.clone();
+                        row.child(
+                            Button::new(("git-resolved", ix))
+                                .icon(IconName::Check)
+                                .ghost()
+                                .xsmall()
+                                .tooltip("Mark Resolved (git add): the file as it is now")
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.emit(GitPanelEvent::Stage {
+                                        paths: vec![rel.clone()],
+                                        stage: true,
+                                    })
+                                })),
+                        )
                     })
                     .when(!deleted, |row| {
                         row.child(
@@ -268,6 +502,7 @@ impl GitPanel {
                                 .xsmall()
                                 .tooltip("Open the file")
                                 .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
                                     cx.emit(GitPanelEvent::OpenFile(path.clone()))
                                 })),
                         )
@@ -498,7 +733,13 @@ impl Render for GitPanel {
                     resizable_panel()
                         .size(px(360.))
                         .size_range(px(200.)..px(800.))
-                        .child(v_flex().size_full().bg(theme.sidebar).child(changes)),
+                        .child(
+                            v_flex()
+                                .size_full()
+                                .bg(theme.sidebar)
+                                .child(div().flex_1().min_h_0().child(changes))
+                                .child(self.render_commit_box(cx)),
+                        ),
                 )
                 .child(resizable_panel().child(log))
                 .into_any_element()

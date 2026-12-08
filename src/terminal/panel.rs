@@ -6,7 +6,9 @@ use std::rc::Rc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::*;
 
 use super::{Launch, TerminalEvent, TerminalView};
@@ -29,8 +31,12 @@ pub fn init(cx: &mut App) {
 
 struct TerminalTab {
     id: u64,
-    /// The name a task gave its tab; the shell's title otherwise.
+    /// The name a task gave its tab; the shell's title otherwise. Tasks find
+    /// their tab again by it.
     name: Option<SharedString>,
+    /// The name the user gave the tab: it wins over the task's name and over
+    /// the titles programs send.
+    renamed: Option<SharedString>,
     /// What the tab was started with, for a task's report.
     command: String,
     view: Entity<TerminalView>,
@@ -168,10 +174,16 @@ impl TerminalPanel {
         let view = cx.new(|cx| TerminalView::new(launch, title, cx));
         let id = self.next_id;
         self.next_id += 1;
-        let subscription = cx.subscribe(
+        let subscription = cx.subscribe_in(
             &view,
-            move |this, _, event: &TerminalEvent, cx| match event {
+            window,
+            move |this, _, event: &TerminalEvent, window, cx| match event {
                 TerminalEvent::TitleChanged => cx.notify(),
+                TerminalEvent::RenameTab => this.rename_tab(id, window, cx),
+                TerminalEvent::NewTab => {
+                    this.new_terminal(None, None, None, window, cx);
+                }
+                TerminalEvent::CloseTab => this.request_close(id, window, cx),
                 TerminalEvent::TaskFinished(code) => {
                     if let Some(tab) = this.tabs.iter().find(|tab| tab.id == id) {
                         let name = tab.name.clone().unwrap_or_else(|| "Task".into());
@@ -209,6 +221,7 @@ impl TerminalPanel {
         self.tabs.push(TerminalTab {
             id,
             name,
+            renamed: None,
             command,
             view: view.clone(),
             _subscription: subscription,
@@ -273,12 +286,6 @@ impl TerminalPanel {
         }
     }
 
-    pub fn close_active(&mut self, cx: &mut Context<Self>) {
-        if !self.tabs.is_empty() {
-            self.remove_tab(self.active, cx);
-        }
-    }
-
     fn remove_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.tabs.remove(ix);
         // A scrollback of ten thousand lines went with it.
@@ -290,6 +297,34 @@ impl TerminalPanel {
             cx.emit(TerminalPanelEvent::Empty);
         }
         cx.notify();
+    }
+
+    /// Asks for a new name for the tab.
+    fn rename_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        let current = self.tab_label(tab, cx).to_string();
+        let current = current
+            .strip_suffix(EXITED)
+            .map(str::to_string)
+            .unwrap_or(current);
+        let this = cx.entity().downgrade();
+        crate::search::prompt_text(
+            "Rename Terminal Tab",
+            current,
+            window,
+            cx,
+            move |name, _, cx| {
+                _ = this.update(cx, |panel, cx| {
+                    if let Some(tab) = panel.tabs.iter_mut().find(|tab| tab.id == id) {
+                        tab.renamed = Some(name.into());
+                    }
+                    cx.notify();
+                });
+                true
+            },
+        );
     }
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -322,10 +357,56 @@ impl TerminalPanel {
     }
 
     fn on_close(&mut self, _: &CloseTerminalTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_active(cx);
+        if let Some(id) = self.tabs.get(self.active).map(|tab| tab.id) {
+            self.request_close(id, window, cx);
+        }
+    }
+
+    /// Closes a tab, after asking when a program still runs in it.
+    fn request_close(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        if !running(tab, cx) {
+            self.close_tab(id, window, cx);
+            return;
+        }
+        let label = self.tab_label(tab, cx);
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert
+                .title(format!("Close “{label}”?"))
+                .description(
+                    "A program is still running in this terminal. Closing the tab ends it.",
+                )
+                .confirm()
+                .ok_text("Close")
+                .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    _ = this.update(cx, |panel, cx| panel.close_tab(id, window, cx));
+                    true
+                })
+        });
+    }
+
+    fn close_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        self.remove_tab(ix, cx);
         if !self.tabs.is_empty() {
             self.activate(self.active, window, cx);
         }
+    }
+
+    /// The tabs in which a program still runs: a server, a build, an agent.
+    pub fn busy_tabs(&self, cx: &App) -> Vec<SharedString> {
+        self.tabs
+            .iter()
+            .filter(|tab| running(tab, cx))
+            .map(|tab| self.tab_label(tab, cx))
+            .collect()
     }
 
     /// Each tab's shell process and label, for the memory indicator.
@@ -340,49 +421,91 @@ impl TerminalPanel {
     }
 
     fn tab_label(&self, tab: &TerminalTab, cx: &App) -> SharedString {
-        let mut label = tab.name.clone().unwrap_or_else(|| {
-            let title = tab.view.read(cx).title();
-            shorten_title(&title).into()
-        });
-        if tab.view.read(cx).has_exited() {
-            label = format!("{label} (exited)").into();
-        }
-        label
+        let view = tab.view.read(cx);
+        label_of(
+            tab.renamed.as_deref(),
+            tab.name.as_deref(),
+            &view.title(),
+            view.has_exited(),
+        )
+        .into()
     }
+}
+
+const EXITED: &str = " (exited)";
+
+/// A tab's label: the user's name for it, else the task's, else the title
+/// the program sent.
+fn label_of(renamed: Option<&str>, name: Option<&str>, title: &str, exited: bool) -> String {
+    let mut label = match renamed.or(name) {
+        Some(name) => name.to_string(),
+        None => shorten_title(title),
+    };
+    if exited {
+        label.push_str(EXITED);
+    }
+    label
+}
+
+/// Whether a program other than the shell runs in the tab's foreground.
+/// Windows' console cannot tell: there it is never so.
+fn running(tab: &TerminalTab, cx: &App) -> bool {
+    let view = tab.view.read(cx);
+    // An ended shell's terminal may since be another's.
+    !view.has_exited() && view.is_busy()
 }
 
 impl Render for TerminalPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
+        let ids: Rc<Vec<u64>> = Rc::new(self.tabs.iter().map(|tab| tab.id).collect());
         let mut bar = TabBar::new("terminal-tabs")
             .small()
             .underline()
             .selected_index(self.active)
-            .on_click({
+            .context_menu({
                 let this = this.clone();
-                move |ix, window, cx| {
-                    let ix = *ix;
-                    _ = this.update(cx, |panel, cx| {
-                        panel.active = ix;
-                        if let Some(tab) = panel.tabs.get(ix) {
-                            tab.view.focus_handle(cx).focus(window, cx);
-                        }
-                        cx.notify();
-                    });
+                move |ix, menu, _, _| {
+                    let Some(&id) = ids.get(ix) else {
+                        return menu;
+                    };
+                    let item = |label: &'static str, f: fn(&mut Self, u64, &mut Window, &mut Context<Self>)| {
+                        let this = this.clone();
+                        PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                            _ = this.update(cx, |panel, cx| f(panel, id, window, cx));
+                        })
+                    };
+                    menu.item(item("Rename…", Self::rename_tab))
+                        .separator()
+                        .item(item("Close Tab   Ctrl+F4", Self::request_close))
                 }
             });
 
-        for (ix, tab) in self.tabs.iter().enumerate() {
+        for tab in &self.tabs {
             let label = self.tab_label(tab, cx);
-            let this = this.clone();
+            let (this, id) = (this.clone(), tab.id);
+            let on_click = {
+                let this = this.clone();
+                move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    _ = this.update(cx, |panel, cx| {
+                        if let Some(ix) = panel.tabs.iter().position(|tab| tab.id == id) {
+                            panel.activate(ix, window, cx);
+                        }
+                        // A double click renames, as in JetBrains IDEs.
+                        if event.click_count() >= 2 {
+                            panel.rename_tab(id, window, cx);
+                        }
+                    });
+                }
+            };
             bar = bar.child(
-                Tab::new().label(label).suffix(
+                Tab::new().label(label).on_click(on_click).suffix(
                     Button::new(("close-terminal", tab.id))
                         .icon(IconName::Close)
                         .ghost()
                         .xsmall()
-                        .on_click(move |_, _, cx| {
-                            _ = this.update(cx, |panel, cx| panel.remove_tab(ix, cx));
+                        .on_click(move |_, window, cx| {
+                            _ = this.update(cx, |panel, cx| panel.request_close(id, window, cx));
                         }),
                 ),
             );
@@ -419,7 +542,7 @@ impl Render for TerminalPanel {
                     .icon(IconName::Delete)
                     .ghost()
                     .xsmall()
-                    .tooltip("Clear")
+                    .tooltip("Clear the output and its scrollback")
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(tab) = this.tabs.get(this.active) {
                             tab.view.update(cx, |view, cx| view.clear(cx));
@@ -558,5 +681,34 @@ pub fn shell_quote(s: &str) -> String {
         s.to_string()
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{label_of, shorten_title};
+
+    #[test]
+    fn a_tab_is_called_what_the_user_named_it() {
+        assert_eq!(
+            label_of(Some("api"), Some("npm run dev"), "~/x", false),
+            "api"
+        );
+        assert_eq!(
+            label_of(None, Some("npm run dev"), "~/x", false),
+            "npm run dev"
+        );
+        assert_eq!(label_of(None, None, "user@host: ~/x", false), "~/x");
+        assert_eq!(label_of(Some("api"), None, "", true), "api (exited)");
+    }
+
+    #[test]
+    fn long_titles_keep_their_end() {
+        assert_eq!(shorten_title(""), "Local");
+        assert_eq!(shorten_title("user@host: ~/src"), "~/src");
+        let long = "/home/someone/projects/a/very/long/folder/name";
+        let short = shorten_title(long);
+        assert_eq!(short.chars().count(), 28);
+        assert!(short.starts_with('…') && short.ends_with("folder/name"));
     }
 }

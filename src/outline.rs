@@ -402,6 +402,24 @@ fn one_line(text: &str, max: usize) -> String {
 }
 
 /// Parses `text` and returns its symbols in document order, with depths.
+/// The syntax tree of `text` in a grammar, for commands that go by syntax.
+pub fn parse(grammar: &str, text: &str) -> Option<tree_sitter::Tree> {
+    let language = LanguageRegistry::singleton().language(grammar)?.language?;
+    let mut parser = Parser::new();
+    parser.set_language(&language).ok()?;
+    parser.parse(text, None)
+}
+
+/// The symbols around `offset`, outermost first: where the caret is.
+pub fn enclosing(symbols: &[Symbol], offset: usize) -> Vec<usize> {
+    symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.range.start <= offset && offset < s.range.end)
+        .map(|(ix, _)| ix)
+        .collect()
+}
+
 pub fn outline(grammar: &str, text: &str) -> Vec<Symbol> {
     let Some(compiled) = compiled(grammar) else {
         return Vec::new();
@@ -548,6 +566,22 @@ pub fn js_test_calls(grammar: &str, text: &str) -> Vec<TestCall> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_symbols_around_the_caret() {
+        let text = "mod m {\n    impl A {\n        fn f() {\n            x();\n        }\n    }\n}\nfn g() {}\n";
+        let symbols = outline("rust", text);
+        let names = |offset| {
+            enclosing(&symbols, offset)
+                .into_iter()
+                .map(|ix| symbols[ix].name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(text.find("x()").unwrap()), ["m", "impl A", "f"]);
+        assert_eq!(names(text.find("fn g").unwrap() + 4), ["g"]);
+        // After the last symbol, nothing.
+        assert!(names(text.len()).is_empty());
+    }
 
     #[test]
     fn rust_outline_nests_impl_methods() {
