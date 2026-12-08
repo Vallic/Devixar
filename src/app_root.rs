@@ -179,7 +179,7 @@ fn save_open_projects(cx: &App) {
 
 /// The window showing the project in `root`, if one does.
 pub fn window_of(root: &Path, cx: &App) -> Option<AnyWindowHandle> {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     entries(cx)
         .into_iter()
         .find(|e| e.root.as_ref() == Some(&root))
@@ -276,7 +276,7 @@ fn open_or_warn(project: Option<PathBuf>, cx: &mut App) -> Option<AnyWindowHandl
 }
 
 fn open_target(target: Target, cx: &mut App) {
-    let path = target.path.canonicalize().unwrap_or(target.path);
+    let path = dunce::canonicalize(&target.path).unwrap_or(target.path);
     let windows = entries(cx);
     let (root, file) = if path.is_file() {
         // The window whose project holds the file (the innermost project),

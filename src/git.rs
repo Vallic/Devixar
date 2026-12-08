@@ -413,7 +413,7 @@ pub fn path_log(
 pub fn toplevel(path: &Path) -> Option<PathBuf> {
     let out = git(path, &["rev-parse", "--show-toplevel"]).ok()?;
     let top = PathBuf::from(out.trim());
-    Some(top.canonicalize().unwrap_or(top))
+    Some(dunce::canonicalize(&top).unwrap_or(top))
 }
 
 /// How the project tree colors a file or folder.

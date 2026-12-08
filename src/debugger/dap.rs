@@ -566,7 +566,7 @@ fn frame(value: &Value) -> StackFrame {
     StackFrame {
         id: value["id"].as_i64().unwrap_or(0),
         name: value["name"].as_str().unwrap_or("").to_string(),
-        path: path.map(|p| p.canonicalize().unwrap_or(p)),
+        path: path.map(|p| dunce::canonicalize(&p).unwrap_or(p)),
         source,
         line: value["line"].as_u64().unwrap_or(1).saturating_sub(1) as u32,
     }
@@ -642,7 +642,7 @@ mod tests {
             "package main\n\nimport \"fmt\"\n\nfunc main() {\n\ttotal := 0\n\tfor i := 0; i < 5; i++ {\n\t\ttotal += i\n\t}\n\tfmt.Println(\"total\", total)\n}\n",
         )
         .unwrap();
-        let dir = dir.canonicalize().unwrap();
+        let dir = dunce::canonicalize(&dir).unwrap();
         let main = dir.join("main.go");
         let (events_tx, events) = smol::channel::unbounded();
         let launch = json!({"request": "launch", "mode": "debug", "program": dir, "cwd": dir, "outputMode": "remote"});
@@ -714,7 +714,7 @@ mod tests {
             "package main\n\nimport \"fmt\"\n\nfunc add(a, b int) int {\n\tc := a + b\n\treturn c\n}\n\nfunc main() {\n\tnames := []string{\"x\", \"y\"}\n\ttotal := add(2, 3)\n\tfmt.Println(\"total\", total, len(names))\n}\n",
         )
         .unwrap();
-        let dir = dir.canonicalize().unwrap();
+        let dir = dunce::canonicalize(&dir).unwrap();
         let main = dir.join("main.go");
         let (events_tx, events) = smol::channel::unbounded();
         let launch = json!({"request": "launch", "mode": "debug", "program": dir, "cwd": dir, "outputMode": "remote"});

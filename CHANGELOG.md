@@ -222,6 +222,12 @@ does the app when it offers the update (docs/releasing.md).
 - Windows: the file addresses Devixar sends language servers are written as
   they expect (`file:///C:/…`), and the ones they send back are read as
   Windows paths. Both were wrong (`file://C%3A%5C…`, `/C:/…`).
+- Windows: Devixar kept the project folder as `\\?\C:\…`, so a file a
+  language server pointed to (`C:\…`) didn't match its open tab, and Go to
+  Definition could open the file a second time.
+- Windows: Xdebug got wrong file addresses, both for PHP running on Windows
+  itself (`file://C%3A%5C…`) and through a path mapping (`/var/www/html/src\a.php`),
+  so breakpoints didn't stop and stops didn't open the file.
 - With TypeScript 7's language server, no errors were shown: it reports a
   file's problems only when asked, and Devixar did not ask. It now asks a
   moment after typing stops, for the open files.

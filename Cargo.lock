@@ -1393,6 +1393,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "dirs 6.0.0",
+ "dunce",
  "encoding_rs",
  "env_logger",
  "fontdb 0.24.0",

@@ -664,33 +664,52 @@ fn quote(value: &str) -> String {
 
 /// The local file for a `file://` URI from Xdebug.
 pub fn to_local(uri: &str, mappings: &[Mapping]) -> Option<PathBuf> {
+    local_path(uri, mappings, cfg!(windows))
+}
+
+/// [`to_local`]; `windows`: Devixar runs on Windows.
+fn local_path(uri: &str, mappings: &[Mapping], windows: bool) -> Option<PathBuf> {
     let path = percent_decode(uri.strip_prefix("file://")?);
     for mapping in mappings {
         let remote = mapping.remote.trim_end_matches('/');
         if let Some(rest) = path.strip_prefix(remote)
             && (rest.is_empty() || rest.starts_with('/'))
         {
-            return Some(mapping.local.join(rest.trim_start_matches('/')));
+            // Part by part, so the local separators are the system's own.
+            let mut local = mapping.local.clone();
+            local.extend(rest.split('/').filter(|part| !part.is_empty()));
+            return Some(local);
         }
     }
-    Some(PathBuf::from(path))
+    // PHP on this computer: `file:///C:/xampp/a.php` on Windows.
+    crate::lsp::path_text(uri, windows).map(PathBuf::from)
 }
 
 /// The `file://` URI Xdebug knows a local file by.
 pub fn to_remote(path: &Path, mappings: &[Mapping]) -> String {
+    remote_uri(path, mappings, cfg!(windows))
+}
+
+/// [`to_remote`]; `windows`: Devixar runs on Windows.
+fn remote_uri(path: &Path, mappings: &[Mapping], windows: bool) -> String {
     for mapping in mappings {
         if let Ok(rest) = path.strip_prefix(&mapping.local) {
-            let rest = rest.to_string_lossy();
+            // The server's `/` between the parts, whatever separates them
+            // here: `src\a.php` on Windows is `src/a.php` in the container.
+            let rest: Vec<String> = rest
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect();
             let remote = mapping.remote.trim_end_matches('/');
             let joined = if rest.is_empty() {
                 remote.to_string()
             } else {
-                format!("{remote}/{rest}")
+                format!("{remote}/{}", rest.join("/"))
             };
             return format!("file://{}", percent_encode(&joined));
         }
     }
-    format!("file://{}", percent_encode(&path.to_string_lossy()))
+    crate::lsp::uri_text(&path.to_string_lossy(), windows)
 }
 
 fn percent_encode(path: &str) -> String {
@@ -836,6 +855,24 @@ mod tests {
         assert_eq!(
             to_remote(Path::new("/tmp/a.php"), &maps),
             "file:///tmp/a.php"
+        );
+    }
+
+    #[test]
+    fn windows_paths_for_php_on_this_computer() {
+        use super::{local_path, remote_uri};
+        // XAMPP and the like: no mapping, Xdebug writes the drive.
+        assert_eq!(
+            remote_uri(Path::new(r"C:\xampp\htdocs\my file.php"), &[], true),
+            "file:///C:/xampp/htdocs/my%20file.php"
+        );
+        assert_eq!(
+            local_path("file:///C:/xampp/htdocs/my%20file.php", &[], true),
+            Some(PathBuf::from(r"C:\xampp\htdocs\my file.php"))
+        );
+        assert_eq!(
+            local_path("file:///c%3A/xampp/a.php", &[], true),
+            Some(PathBuf::from(r"C:\xampp\a.php"))
         );
     }
 

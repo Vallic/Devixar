@@ -179,7 +179,7 @@ fn main() {
         }
         let (path, at) = split_location(arg);
         targets.push(instance::Target {
-            path: path.canonicalize().unwrap_or(path),
+            path: dunce::canonicalize(&path).unwrap_or(path),
             at,
         });
     }

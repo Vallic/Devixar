@@ -57,6 +57,9 @@ alacritty_terminal = "0.26"
 
 anyhow = "1"
 dirs = "6"
+# Full paths without Windows' `\\?\` prefix, which `canonicalize` adds: the
+# paths language servers and debuggers send back have none.
+dunce = "1"
 ignore = "0.4"
 log = "0.4"
 env_logger = "0.11"

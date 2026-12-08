@@ -746,7 +746,7 @@ impl EditorPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let path = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         // Going to another file: Navigate Back returns to this place.
         if self.active_path() != Some(path.as_path())
             && let Some(place) = self.current_place(cx)

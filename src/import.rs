@@ -191,7 +191,7 @@ fn existing_projects(mut listed: Vec<Listed>, skip: impl Fn(&Path) -> bool) -> P
             out.gone += 1;
             continue;
         };
-        let root = root.canonicalize().unwrap_or(root);
+        let root = dunce::canonicalize(&root).unwrap_or(root);
         if skip(&root) || out.found.iter().any(|p| p.root == root) {
             continue;
         }
@@ -1851,7 +1851,7 @@ fn jetbrains_projects(dir: &Path, out: &mut Imported) {
     // default one, scratches); those are no folders of code.
     let own = dir
         .parent()
-        .and_then(|all| all.canonicalize().ok())
+        .and_then(|all| dunce::canonicalize(all).ok())
         .unwrap_or_else(|| dir.to_path_buf());
     out.add_projects(existing_projects(listed, |root| root.starts_with(&own)));
 }
@@ -3289,10 +3289,10 @@ mod tests {
                 listed("api", None, 5),
                 listed("ide/scratch", None, 50),
             ],
-            |path| path.starts_with(root.0.join("ide").canonicalize().unwrap()),
+            |path| path.starts_with(dunce::canonicalize(root.0.join("ide")).unwrap()),
         );
         assert_eq!(found.gone, 1);
-        let dir = |name: &str| root.0.join(name).canonicalize().unwrap();
+        let dir = |name: &str| dunce::canonicalize(root.0.join(name)).unwrap();
         assert_eq!(
             found.found,
             [
@@ -3338,7 +3338,7 @@ mod tests {
         );
         root.write("JetBrains/PhpStorm2031.1/options/recentProjects.xml", &xml);
         let imported = from_jetbrains(&root.0.join("JetBrains/PhpStorm2031.1"));
-        let dir = |name: &str| root.0.join(name).canonicalize().unwrap();
+        let dir = |name: &str| dunce::canonicalize(root.0.join(name)).unwrap();
         assert_eq!(
             imported.projects,
             [
@@ -3600,7 +3600,7 @@ mod tests {
         let imported = from_vscode(&user);
         let mut found = roots(&imported);
         found.sort();
-        let dir = |name: &str| root.0.join(name).canonicalize().unwrap();
+        let dir = |name: &str| dunce::canonicalize(root.0.join(name)).unwrap();
         assert_eq!(found, [dir("code/api"), dir("code/docs"), dir("code/shop")]);
         assert!(imported.projects.iter().all(|p| p.name.is_none()));
         assert_eq!(

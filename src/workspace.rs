@@ -404,7 +404,7 @@ impl Focusable for Workspace {
 
 impl Workspace {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let root = root.canonicalize().unwrap_or(root);
+        let root = dunce::canonicalize(&root).unwrap_or(root);
         crate::app_root::set_window_project(window.window_handle(), Some(root.clone()), cx);
         let session = Session::load();
         let saved = session.project(&root).cloned().unwrap_or_default();
@@ -855,7 +855,7 @@ impl Workspace {
     fn repo_path(path: &Path) -> Option<(PathBuf, String)> {
         let dir = if path.is_dir() { path } else { path.parent()? };
         let top = git::toplevel(dir)?;
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let path = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let rel = path
             .strip_prefix(&top)
             .ok()?
@@ -2321,7 +2321,7 @@ impl Workspace {
     /// Opens a project from this window. A window that shows it already
     /// comes to the front; otherwise `open_project_in` says where it goes.
     pub fn open_project(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let root = root.canonicalize().unwrap_or(root);
+        let root = dunce::canonicalize(&root).unwrap_or(root);
         if root == self.root {
             return;
         }
