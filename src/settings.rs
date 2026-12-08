@@ -135,6 +135,14 @@ pub struct Settings {
     pub agents: std::collections::BTreeMap<String, String>,
     /// List the local Ollama models in the + menu.
     pub ollama_models_in_menu: bool,
+    /// Claude Code started in this window's terminals (or connected with
+    /// /ide) shows its edits here as diffs to accept or reject, and sees the
+    /// selection and the errors the language servers report.
+    pub claude_code_ide: bool,
+    /// Gemini CLI started in this window's terminals, with its IDE mode on
+    /// (/ide enable), shows its edits here as diffs to accept or reject and
+    /// knows which files are open and what is selected.
+    pub gemini_cli_ide: bool,
     /// Ollama servers on other computers, such as "http://gpu-box:11434":
     /// their models are listed too and run with `ollama run` pointed there
     /// (OLLAMA_HOST).
@@ -199,6 +207,8 @@ impl Default for Settings {
             dlv_path: String::new(),
             agents: Default::default(),
             ollama_models_in_menu: true,
+            claude_code_ide: true,
+            gemini_cli_ide: true,
             ollama_hosts: Vec::new(),
             check_for_updates: true,
         }

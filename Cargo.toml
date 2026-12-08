@@ -1,6 +1,6 @@
 [package]
 name = "devixar"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 description = "A fast, native code editor: project tree, code editor, multi-tab terminal, structure view, debugger, LSP and offline docs."
 license = "GPL-3.0-or-later"
@@ -60,6 +60,12 @@ dirs = "6"
 # Full paths without Windows' `\\?\` prefix, which `canonicalize` adds: the
 # paths language servers and debuggers send back have none.
 dunce = "1"
+# Claude Code's editor connection (src/agent_ide.rs): a WebSocket on this
+# computer, and the random token that guards it. Gemini CLI's
+# (src/agent_ide/gemini.rs) is plain HTTP; httparse is tungstenite's own.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+httparse = "1"
+getrandom = "0.3"
 ignore = "0.4"
 log = "0.4"
 env_logger = "0.11"

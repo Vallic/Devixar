@@ -1343,6 +1343,11 @@ impl LspStore {
         problems_of(&self.raw_diagnostics, &self.root)
     }
 
+    /// What the servers reported, per file, as they reported it.
+    pub fn reported(&self) -> &HashMap<PathBuf, Vec<lsp::Diagnostic>> {
+        &self.raw_diagnostics
+    }
+
     /// Stops the servers of a window left in the background, for the memory
     /// they hold. Files that open meanwhile wait for [`Self::wake`].
     pub fn sleep(&mut self, cx: &mut Context<Self>) {

@@ -40,6 +40,7 @@ actions!(
     workspace,
     [
         OpenFolder,
+        MentionInClaude,
         ToggleSearch,
         ToggleNotifications,
         ToggleAgentSessions,
@@ -171,10 +172,13 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("escape", FocusEditor, Some("DocsPanel > Input")),
         KeyBinding::new("escape", FocusEditor, Some("Debugger")),
         KeyBinding::new("ctrl-alt-s", OpenSettings, ws),
+        KeyBinding::new("ctrl-alt-k", MentionInClaude, ws),
         KeyBinding::new("ctrl-alt-shift-insert", NewScratchFile, ws),
         KeyBinding::new("f1", ShowShortcuts, ws),
     ]);
 }
+
+mod ide;
 
 type MenuAction = Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
 
@@ -271,6 +275,8 @@ pub struct Workspace {
     blame_task: Task<()>,
     _background: Vec<Task<()>>,
     active_observer: Option<Subscription>,
+    /// Claude Code's connection to this window (src/agent_ide.rs).
+    ide: ide::Ide,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -625,6 +631,8 @@ impl Workspace {
             cx.on_focus_lost(window, |this, window, cx| this.recover_focus(window, cx)),
             cx.on_app_quit(|this, cx| {
                 this.save_session(cx);
+                // Claude Code's lock file goes with the window.
+                this.ide = Default::default();
                 async {}
             }),
         ];
@@ -738,6 +746,7 @@ impl Workspace {
             blame_task: Task::ready(()),
             _background: Vec::new(),
             active_observer: None,
+            ide: Default::default(),
             _subscriptions: subscriptions,
         };
 
@@ -772,6 +781,8 @@ impl Workspace {
             editor.clear_history()
         });
 
+        // Before the first terminal: its Claude Code finds this window.
+        this.refresh_ide(window, cx);
         this.terminal.update(cx, |terminal, cx| {
             terminal.new_terminal(None, None, None, window, cx);
         });
@@ -2500,6 +2511,7 @@ impl Workspace {
         match event {
             EditorPaneEvent::ActiveChanged => {
                 self.active_changed(window, cx);
+                self.selection_changed(window, cx);
                 if Settings::global(cx).select_opened_file
                     && let Some(path) = self.editor.read(cx).active_path().map(Path::to_path_buf)
                 {
@@ -2536,6 +2548,7 @@ impl Workspace {
                 self.lsp
                     .update(cx, |lsp, cx| lsp.signature_help(&editor, id, false, cx));
             }
+            EditorPaneEvent::SelectionChanged => self.selection_changed(window, cx),
             EditorPaneEvent::Saved(id, kind) => {
                 let (id, kind) = (*id, *kind);
                 let editor = self.editor.clone();
@@ -2596,6 +2609,7 @@ impl Workspace {
                 let path = path.clone();
                 self.lsp.update(cx, |lsp, cx| lsp.did_close(&path, cx));
                 self.save_session(cx);
+                self.selection_changed(window, cx);
                 crate::memory::hand_back_soon(cx);
             }
             EditorPaneEvent::RevealInProject(path) => {
@@ -4726,6 +4740,7 @@ impl Workspace {
             }
             "lsp-status" => self.open_settings_at(Page::LanguageServers, window, cx),
             "agent" => self.on_pick_agent(window, cx),
+            "mention-in-claude" => self.mention_in_claude(window, cx),
             "shortcuts" => crate::shortcuts::open(window, cx),
             "licenses" => crate::licenses::open(window, cx),
             "check-updates" => {
@@ -5000,6 +5015,7 @@ impl Workspace {
     /// Applies the settings global after it changed: theme, syntax colors,
     /// fonts, and what open editors can change in place.
     fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_ide(window, cx);
         let settings = Settings::global(cx).clone();
         crate::themes::apply(&settings, Some(window), cx);
         let problems = cx
@@ -6468,7 +6484,15 @@ impl Render for Workspace {
                 resizable_panel().size_range(px(240.)..Pixels::MAX).child(
                     v_flex()
                         .size_full()
-                        .child(div().flex_1().min_h_0().child(self.editor.clone()))
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
+                                .child(self.editor.clone())
+                                // Changes Claude Code proposes, over the editor.
+                                .children(self.render_proposal(cx)),
+                        )
                         .children(self.render_breadcrumbs(cx)),
                 ),
             )
@@ -6595,6 +6619,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_select_in_project))
             .on_action(cx.listener(Self::on_focus_editor))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(|this, _: &MentionInClaude, window, cx| {
+                this.mention_in_claude(window, cx)
+            }))
             .on_action(
                 cx.listener(|_, _: &ShowShortcuts, window, cx| crate::shortcuts::open(window, cx)),
             )
@@ -6993,6 +7020,7 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
         "Ctrl+Shift+B",
     ),
     ("agent", "Start Coding Agent…", ""),
+    ("mention-in-claude", "Mention in Claude Code", "Ctrl+Alt+K"),
     ("agents-settings", "Settings: Coding Agents", ""),
     ("about", "About Devixar", ""),
     ("check-updates", "Check for Updates", ""),

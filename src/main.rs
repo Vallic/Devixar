@@ -9,6 +9,7 @@ pub const VERSION: &str = match option_env!("DEVIXAR_VERSION") {
 };
 
 mod about;
+mod agent_ide;
 mod agent_sessions;
 mod agents;
 mod app_root;

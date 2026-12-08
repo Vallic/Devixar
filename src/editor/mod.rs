@@ -18,16 +18,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use gpui_kit::base::input::InputContextMenuCapabilities;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::highlighter::DiagnosticSeverity;
 use gpui_kit::component::input::{
     Copy as CopyText, Cut as CutText, Editor, EditorState, GoToDefinition, GutterColumn, Input,
     InputEdit, InputEditsEvent, InputEvent, InputHitArea, InputState, Paste as PasteText, Position,
-    RangeDecorationCollection, Redo, Replace, Rope, RopeExt as _, ShowCompletions, ShowHover,
-    TabSize, TextDecoration, TextDecorationCollection, default_context_menu,
+    RangeDecorationCollection, Redo, Replace, Rope, RopeExt as _, SelectAll, ShowCompletions,
+    ShowHover, TabSize, TextDecoration, TextDecorationCollection, ToggleCodeActions,
 };
 use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::text::{TextView, TextViewState};
@@ -345,6 +346,8 @@ pub struct EditorTab {
     /// Where the caret was when last looked at: from there a jump is told
     /// from a step, and the place before a jump kept for Navigate Back.
     last_caret: Position,
+    /// The selection last reported with [`EditorPaneEvent::SelectionChanged`].
+    last_selection: std::ops::Range<usize>,
     /// Long lines wrap: as the setting says, or as toggled for this tab.
     pub soft_wrap: bool,
     /// Too large for wrapping, folding and highlighting.
@@ -473,6 +476,8 @@ pub enum EditorPaneEvent {
     SaveAs(u64),
     /// The caret moved while Parameter Info is shown: it needs asking again.
     CaretMoved(u64),
+    /// The caret or the selection moved (for Claude Code, which follows it).
+    SelectionChanged,
 }
 
 pub struct EditorPane {
@@ -943,13 +948,21 @@ impl EditorPane {
         // Parameter Info follows the caret, and a jump of the caret leaves a
         // place for Navigate Back.
         let caret_subscription = cx.observe(&state, move |this, state, cx| {
-            let (cursor, position) = {
+            let (cursor, position, selection) = {
                 let state = state.read(cx);
-                (state.cursor(), state.cursor_position())
+                (
+                    state.cursor(),
+                    state.cursor_position(),
+                    state.selected_range(),
+                )
             };
             let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) else {
                 return;
             };
+            if tab.last_selection != selection {
+                tab.last_selection = selection;
+                cx.emit(EditorPaneEvent::SelectionChanged);
+            }
             let last = std::mem::replace(&mut tab.last_caret, position);
             let jumped_from = (last.line.abs_diff(position.line) > JUMP_LINES).then(|| Place {
                 path: tab.path.clone(),
@@ -1039,6 +1052,7 @@ impl EditorPane {
                 signature: None,
                 signature_cursor: None,
                 last_caret: Position::new(0, 0),
+                last_selection: 0..0,
                 soft_wrap,
                 large: loaded.large,
                 _subscriptions: subscriptions,
@@ -1224,6 +1238,21 @@ impl EditorPane {
         if let Some(ix) = (self.active < self.tabs.len()).then_some(self.active) {
             self.save_tab(ix, SaveKind::Explicit, window, cx);
         }
+    }
+
+    /// Saves the tab of `path`: whether it saved, None when it is not open.
+    pub fn save_path(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        let ix = self.tabs.iter().position(|tab| tab.path == path)?;
+        let tab = &self.tabs[ix];
+        if tab.conflict || tab.deleted || tab.image_only {
+            return Some(false);
+        }
+        Some(self.save_tab(ix, SaveKind::Explicit, window, cx))
     }
 
     /// Applies the settings an open editor can change in place.
@@ -2870,63 +2899,74 @@ impl EditorPane {
             .as_ref()
             .is_some_and(|l| l.block_comment.is_some());
         let editor = || {
-            // Weak: the editor keeps this closure in its state, so a strong
-            // handle here would be a cycle that never frees the buffer (nor
-            // the language server its providers hold).
-            let state = state.downgrade();
+            // The editor's own right-click menu opens when the button is
+            // let go, and not at all while any popover is open in any window
+            // (the memory popup or a dropdown left open in another project's
+            // window): so it gets nothing to show, and the menu below opens
+            // on the press instead, as the project tree's does. The press
+            // still places the caret first, unless it is in the selection.
             Editor::new(&tab.state)
                 .bordered(false)
                 .h_full()
-                .context_menu(move |menu, _, cx| {
-                    let Some(state) = state.upgrade() else {
-                        return menu;
-                    };
-                    let selection = !state.read(cx).selected_range().is_empty();
-                    // Paused in a debug session (here or in another window).
-                    let paused = cx
-                        .try_global::<crate::debugger::DebugState>()
-                        .is_some_and(|s| s.execution.is_some());
-                    let menu =
-                        default_context_menu(menu, state.read(cx).context_menu_capabilities())
-                            .separator()
-                            .menu("Go to Declaration", Box::new(GoToDefinition))
-                            .menu("Quick Documentation", Box::new(ShowHover))
-                            .menu("Parameter Info", Box::new(ParameterInfo))
-                            .separator()
-                            .menu(
-                                if selection {
-                                    "Reformat Lines"
-                                } else {
-                                    "Reformat File"
-                                },
-                                Box::new(crate::lsp::FormatDocument),
-                            )
-                            .menu("Optimize Imports", Box::new(OptimizeImports))
-                            .menu("Auto-Indent Lines", Box::new(AutoIndentLines))
-                            .menu("Comment with Line Comment", Box::new(ToggleLineComment));
-                    let menu = if has_block_comment {
-                        menu.menu("Comment with Block Comment", Box::new(ToggleBlockComment))
-                    } else {
-                        menu
-                    };
-                    let menu = if paused {
-                        menu.separator()
-                            .menu("Add to Watches", Box::new(crate::debugger::AddToWatches))
-                    } else {
-                        menu
-                    };
+                .context_menu(|menu, _, _| menu)
+        };
+        let context_menu = {
+            // Weak: the element keeps this closure, so a strong handle here
+            // would be a cycle that never frees the buffer (nor the language
+            // server its providers hold).
+            let state = state.downgrade();
+            move |menu: PopupMenu, _: &mut Window, cx: &mut Context<PopupMenu>| {
+                let Some(state) = state.upgrade() else {
+                    return menu;
+                };
+                let selection = !state.read(cx).selected_range().is_empty();
+                // Paused in a debug session (here or in another window).
+                let paused = cx
+                    .try_global::<crate::debugger::DebugState>()
+                    .is_some_and(|s| s.execution.is_some());
+                // Its commands go to the editor (Copy copies its selection),
+                // which is not on the menu's own way up to the window.
+                let menu = menu.action_context(state.read(cx).focus_handle(cx));
+                let menu = editing_menu(menu, state.read(cx).context_menu_capabilities())
+                    .separator()
+                    .menu("Go to Declaration", Box::new(GoToDefinition))
+                    .menu("Quick Documentation", Box::new(ShowHover))
+                    .menu("Parameter Info", Box::new(ParameterInfo))
+                    .separator()
+                    .menu(
+                        if selection {
+                            "Reformat Lines"
+                        } else {
+                            "Reformat File"
+                        },
+                        Box::new(crate::lsp::FormatDocument),
+                    )
+                    .menu("Optimize Imports", Box::new(OptimizeImports))
+                    .menu("Auto-Indent Lines", Box::new(AutoIndentLines))
+                    .menu("Comment with Line Comment", Box::new(ToggleLineComment));
+                let menu = if has_block_comment {
+                    menu.menu("Comment with Block Comment", Box::new(ToggleBlockComment))
+                } else {
+                    menu
+                };
+                let menu = if paused {
                     menu.separator()
-                        .menu("Copy Reference (path:line)", Box::new(CopyReference))
-                        .separator()
-                        .menu("Git: Show Changes", Box::new(ShowGitDiff))
-                        .menu("Git: Rollback Lines", Box::new(RollbackLines))
-                        .menu("Git: Resolve Conflicts…", Box::new(ResolveConflicts))
-                        .menu("Git: Show History", Box::new(ShowGitHistory))
-                        .menu("Local History…", Box::new(ShowLocalHistory))
-                        .separator()
-                        .menu("Compare with Clipboard", Box::new(CompareWithClipboard))
-                        .menu("Compare with File…", Box::new(CompareWithFile))
-                })
+                        .menu("Add to Watches", Box::new(crate::debugger::AddToWatches))
+                } else {
+                    menu
+                };
+                menu.separator()
+                    .menu("Copy Reference (path:line)", Box::new(CopyReference))
+                    .separator()
+                    .menu("Git: Show Changes", Box::new(ShowGitDiff))
+                    .menu("Git: Rollback Lines", Box::new(RollbackLines))
+                    .menu("Git: Resolve Conflicts…", Box::new(ResolveConflicts))
+                    .menu("Git: Show History", Box::new(ShowGitHistory))
+                    .menu("Local History…", Box::new(ShowLocalHistory))
+                    .separator()
+                    .menu("Compare with Clipboard", Box::new(CompareWithClipboard))
+                    .menu("Compare with File…", Box::new(CompareWithFile))
+            }
         };
         // A click in the gutter's icon or line number column toggles a
         // breakpoint; a right click on one edits its condition.
@@ -2995,6 +3035,17 @@ impl EditorPane {
             div()
                 .relative()
                 .size_full()
+                // The menu's layer is under the editor: the editor's own
+                // press handling (the caret to the click) still runs first,
+                // and Shift+F10 in the editor keeps meaning what the keymap
+                // says (Rerun Task) instead of opening this menu.
+                .child(
+                    div()
+                        .id(("editor-menu", state.entity_id()))
+                        .absolute()
+                        .size_full()
+                        .context_menu(context_menu.clone()),
+                )
                 .child(editor())
                 .children(margin.clone().map(|(column, state, color, family, size)| {
                     margin_line(column, state, color, family, size)
@@ -3572,6 +3623,31 @@ mod margin_tests {
 
 /// The right margin: a line over the editor at `column`. The widget draws
 /// none, so this reads where its text is once it has been laid out.
+/// The editing part of the editor's right-click menu, as the editor
+/// component has it: go to the definition, code actions, the clipboard.
+fn editing_menu(menu: PopupMenu, can: InputContextMenuCapabilities) -> PopupMenu {
+    let enabled = !can.is_disabled();
+    // A read-only file can still be read through: only what would change it
+    // is off.
+    let editable = enabled && !can.is_readonly();
+    menu.menu_with_disabled(
+        "Go to Definition",
+        Box::new(GoToDefinition),
+        !(enabled && can.has_definition()),
+    )
+    .menu_with_disabled(
+        "Show Code Actions",
+        Box::new(ToggleCodeActions),
+        !(editable && can.has_code_actions()),
+    )
+    .separator()
+    .menu_with_disabled("Cut", Box::new(CutText), !(editable && can.is_copyable()))
+    .menu_with_disabled("Copy", Box::new(CopyText), !can.is_copyable())
+    .menu_with_disabled("Paste", Box::new(PasteText), !editable)
+    .separator()
+    .menu("Select All", Box::new(SelectAll))
+}
+
 fn margin_line(
     column: usize,
     state: WeakEntity<EditorState>,

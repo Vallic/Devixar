@@ -21,6 +21,7 @@ searchable popup, with your own shortcuts included.
 | Build (the open file's project part) | Ctrl+F9 |
 | Project / Search / Structure / Documentation | Alt+1 / Alt+3 / Alt+7 / Alt+8 |
 | Terminal / new terminal or coding agent | Alt+F12 / Ctrl+Shift+T |
+| Mention the file and selected lines in Claude Code | Ctrl+Alt+K |
 | Git (changes and log) | Alt+9 |
 | Git: Commit / Push / Pull | Ctrl+K / Ctrl+Shift+K / Ctrl+T |
 | Hide all tool windows, and bring them back | Ctrl+Shift+F12 |
