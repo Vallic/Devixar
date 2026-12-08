@@ -3,7 +3,7 @@
 //! Completion, hover (Ctrl+Q), go to definition (Ctrl+B), diagnostics and
 //! formatting (Ctrl+Alt+L) go through the editor's provider hooks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 
 use crate::editor::{EditorPane, Edits};
 use crate::languages::{LanguageDef, Languages, ServerDef, which};
+use crate::matching::{self, Fit};
 use crate::settings::Settings;
 
 actions!(lsp, [FormatDocument]);
@@ -40,26 +41,56 @@ pub fn init(cx: &mut App) {
 // ------------------------------------------------------------------ uris
 
 pub fn path_to_uri(path: &Path) -> Uri {
-    let mut s = String::from("file://");
-    for b in path.to_string_lossy().bytes() {
-        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
-            s.push(b as char);
-        } else {
-            s.push_str(&format!("%{b:02X}"));
-        }
-    }
+    let s = uri_text(&path.to_string_lossy(), cfg!(windows));
     Uri::from_str(&s).unwrap_or_else(|_| Uri::from_str("file:///").unwrap())
 }
 
 pub fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
-    let s = uri.as_str().strip_prefix("file://")?;
-    let bytes = s.as_bytes();
+    path_text(uri.as_str(), cfg!(windows)).map(PathBuf::from)
+}
+
+/// A path's `file://` URI. `windows`: a Windows path, `C:\a\b.rs` →
+/// `file:///C:/a/b.rs`, `\\server\share\a` → `file://server/share/a`;
+/// the `\\?\` that canonical paths start with is left out.
+fn uri_text(path: &str, windows: bool) -> String {
+    let mut out = String::from("file://");
+    let mut path = path.to_string();
+    if windows {
+        if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+            path = format!(r"\\{rest}");
+        } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+            path = rest.to_string();
+        }
+        path = path.replace('\\', "/");
+        if let Some(unc) = path.strip_prefix("//") {
+            let (host, rest) = unc.split_once('/').unwrap_or((unc, ""));
+            out.push_str(host);
+            path = format!("/{rest}");
+        } else if path.as_bytes().get(1) == Some(&b':') {
+            path.insert(0, '/');
+        }
+    }
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) || (windows && b == b':') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The path a `file://` URI names; see [`uri_text`]. Servers on Windows
+/// write the drive as they like: `file:///c%3A/a`.
+fn path_text(uri: &str, windows: bool) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let bytes = rest.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && let Ok(b) = u8::from_str_radix(&rest[i + 1..i + 3], 16)
         {
             out.push(b);
             i += 3;
@@ -68,7 +99,21 @@ pub fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
         out.push(bytes[i]);
         i += 1;
     }
-    Some(PathBuf::from(String::from_utf8_lossy(&out).into_owned()))
+    let path = String::from_utf8_lossy(&out).into_owned();
+    if !windows {
+        return Some(path);
+    }
+    let drive = |p: &str| p.as_bytes().get(1) == Some(&b':');
+    let path = match path.strip_prefix('/') {
+        // `/C:/a` → `C:/a`; `/a` has no drive and stays.
+        Some(rest) if drive(rest) => rest.to_string(),
+        Some(_) => path,
+        // A host: `server/share/a` → `\\server\share\a`. A drive is an
+        // older form without the slash.
+        None if !path.is_empty() && !drive(&path) => format!("//{path}"),
+        None => path,
+    };
+    Some(path.replace('/', "\\"))
 }
 
 // ------------------------------------------------------- position encoding
@@ -137,6 +182,37 @@ fn from_server_range(rope: &Rope, range: lsp::Range, utf16: bool) -> lsp::Range 
 
 type Pending = Arc<Mutex<HashMap<i64, smol::channel::Sender<Result<Value>>>>>;
 
+/// A server's answer that it could not do what it was asked.
+#[derive(Debug)]
+struct ServerError {
+    code: i64,
+    message: String,
+}
+
+/// The server does not know the request.
+const METHOD_NOT_FOUND: i64 = -32601;
+
+impl std::fmt::Display for ServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ServerError {}
+
+impl ServerError {
+    fn of(error: &Value) -> Self {
+        Self {
+            code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
+            message: error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("request failed")
+                .to_string(),
+        }
+    }
+}
+
 /// Messages from the server that need the app: notifications and requests.
 enum Incoming {
     Notification {
@@ -169,6 +245,75 @@ pub struct Server {
     wait_for_index: bool,
     /// Between the server announcing work in progress (indexing) and its end.
     indexing: AtomicBool,
+    /// The files it asked to hear of when they change on disk, by the id
+    /// it registered them under.
+    watchers: Mutex<HashMap<String, Vec<Watcher>>>,
+}
+
+/// Files a server watches: a glob, against the path in `base` when it has
+/// one, else against the path in the project and the whole path.
+struct Watcher {
+    glob: globset::GlobMatcher,
+    base: Option<PathBuf>,
+    /// Which of creations (1), changes (2) and deletions (4).
+    kind: u8,
+}
+
+impl Watcher {
+    /// The watchers of a server's registration for watched files.
+    fn compile(options: Option<&Value>) -> Vec<Watcher> {
+        let Some(options) = options.and_then(|options| {
+            serde_json::from_value::<lsp::DidChangeWatchedFilesRegistrationOptions>(options.clone())
+                .ok()
+        }) else {
+            return Vec::new();
+        };
+        options
+            .watchers
+            .into_iter()
+            .filter_map(|watcher| {
+                let (pattern, base) = match watcher.glob_pattern {
+                    lsp::GlobPattern::String(pattern) => (pattern, None),
+                    lsp::GlobPattern::Relative(relative) => {
+                        let base = match relative.base_uri {
+                            lsp::OneOf::Left(folder) => uri_to_path(&folder.uri),
+                            lsp::OneOf::Right(uri) => uri_to_path(&uri),
+                        };
+                        (relative.pattern, Some(base?))
+                    }
+                };
+                let glob = globset::GlobBuilder::new(&pattern)
+                    .literal_separator(true)
+                    .build()
+                    .ok()?
+                    .compile_matcher();
+                let kind = watcher.kind.map_or(7, |kind| kind.bits());
+                Some(Watcher { glob, base, kind })
+            })
+            .collect()
+    }
+
+    fn matches(&self, path: &Path, root: &Path, change: lsp::FileChangeType) -> bool {
+        let bit = match change {
+            lsp::FileChangeType::CREATED => 1,
+            lsp::FileChangeType::DELETED => 4,
+            _ => 2,
+        };
+        if self.kind & bit == 0 {
+            return false;
+        }
+        match &self.base {
+            Some(base) => path
+                .strip_prefix(base)
+                .is_ok_and(|rest| self.glob.is_match(rest)),
+            None => {
+                self.glob.is_match(path)
+                    || path
+                        .strip_prefix(root)
+                        .is_ok_and(|rest| self.glob.is_match(rest))
+            }
+        }
+    }
 }
 
 impl Drop for Server {
@@ -279,6 +424,7 @@ impl Server {
                 stderr_tail,
                 wait_for_index: def.wait_for_index,
                 indexing: AtomicBool::new(false),
+                watchers: Mutex::default(),
             }),
             in_rx,
         ))
@@ -439,6 +585,16 @@ impl Server {
                         ..Default::default()
                     }),
                     execute_command: Some(lsp::DynamicRegistrationClientCapabilities::default()),
+                    symbol: Some(lsp::WorkspaceSymbolClientCapabilities::default()),
+                    did_change_watched_files: Some(lsp::DidChangeWatchedFilesClientCapabilities {
+                        dynamic_registration: Some(true),
+                        relative_pattern_support: Some(true),
+                    }),
+                    file_operations: Some(lsp::WorkspaceFileOperationsClientCapabilities {
+                        will_rename: Some(true),
+                        did_rename: Some(true),
+                        ..Default::default()
+                    }),
                     did_change_configuration: Some(
                         lsp::DynamicRegistrationClientCapabilities::default(),
                     ),
@@ -455,6 +611,11 @@ impl Server {
                             documentation_format: Some(markup.clone()),
                             insert_replace_support: Some(false),
                             label_details_support: Some(true),
+                            // The import a completion needs may come only
+                            // when the item chosen is asked about again.
+                            resolve_support: Some(lsp::CompletionItemCapabilityResolveSupport {
+                                properties: vec!["additionalTextEdits".into()],
+                            }),
                             ..Default::default()
                         }),
                         context_support: Some(true),
@@ -565,13 +726,7 @@ fn dispatch(message: Value, pending: &Pending, incoming: &smol::channel::Sender<
             };
             if let Some(tx) = pending.lock().unwrap().remove(&id) {
                 let result = match message.get("error") {
-                    Some(error) => Err(anyhow!(
-                        "{}",
-                        error
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("request failed")
-                    )),
+                    Some(error) => Err(anyhow::Error::new(ServerError::of(error))),
                     None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
                 };
                 let _ = tx.try_send(result);
@@ -598,6 +753,42 @@ struct OpenDoc {
     tagged: TextDecorationCollection,
     /// See [`DocProvider::calls`].
     calls: Arc<Mutex<Vec<String>>>,
+    /// See [`DocProvider::offered`].
+    offered: Arc<Mutex<Vec<Offered>>>,
+    /// Asking the server for the import of the completion chosen last.
+    resolve: Task<()>,
+}
+
+/// A completion that was offered without its import: what choosing it
+/// inserts and where, to know it was chosen, and the item as the server
+/// sent it, to ask for the rest.
+struct Offered {
+    start: usize,
+    inserted: String,
+    item: lsp::CompletionItem,
+}
+
+/// The one of `offered` that inserts `inserted` at `start`: `None` when
+/// none does or when two do, since then there is no telling which.
+fn picked(offered: &[Offered], start: usize, inserted: &str) -> Option<usize> {
+    let mut matches = offered
+        .iter()
+        .enumerate()
+        .filter(|(_, offered)| offered.start == start && offered.inserted == inserted);
+    let (ix, _) = matches.next()?;
+    matches.next().is_none().then_some(ix)
+}
+
+/// Where the caret at `cursor` is after edits were applied, each given as
+/// the bytes it replaced and how many it put there: the ones that end at
+/// or before the caret move it.
+fn shifted(cursor: usize, edits: &[(std::ops::Range<usize>, usize)]) -> usize {
+    edits
+        .iter()
+        .filter(|(range, _)| range.end <= cursor)
+        .fold(cursor, |at, (range, new_len)| {
+            (at + new_len).saturating_sub(range.len())
+        })
 }
 
 /// A file's text as the server has it. The editor asks for completions while
@@ -729,7 +920,7 @@ pub enum Health {
     Missing,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ServerStatus {
     pub language: String,
     pub health: Health,
@@ -755,6 +946,138 @@ pub enum LspEvent {
 
 impl EventEmitter<LspEvent> for LspStore {}
 
+/// What the servers report of the project's files changed: see
+/// [`LspStore::problems`].
+pub struct DiagnosticsChanged;
+
+impl EventEmitter<DiagnosticsChanged> for LspStore {}
+
+/// An error or a warning a language server reported. Line and column are
+/// 0-based, as the server counts them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Problem {
+    pub path: PathBuf,
+    pub line: u32,
+    pub column: u32,
+    pub error: bool,
+    /// The message's first line, and who says so.
+    pub message: String,
+}
+
+/// How long a rename waits for a server to say what changes with it.
+const RENAME_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What a server wants to hear of files created, renamed and deleted.
+fn file_operations(server: &Server) -> Option<lsp::WorkspaceFileOperationsServerCapabilities> {
+    server.capabilities()?.workspace?.file_operations
+}
+
+/// Whether a file or folder at `path` is one the server's `filters` name.
+fn file_operation_matches(filters: &[lsp::FileOperationFilter], path: &Path, is_dir: bool) -> bool {
+    filters.iter().any(|filter| {
+        if filter
+            .scheme
+            .as_deref()
+            .is_some_and(|scheme| scheme != "file")
+        {
+            return false;
+        }
+        match filter.pattern.matches {
+            Some(lsp::FileOperationPatternKind::File) if is_dir => return false,
+            Some(lsp::FileOperationPatternKind::Folder) if !is_dir => return false,
+            _ => {}
+        }
+        let ignore_case = filter
+            .pattern
+            .options
+            .as_ref()
+            .and_then(|options| options.ignore_case)
+            .unwrap_or(false);
+        globset::GlobBuilder::new(&filter.pattern.glob)
+            .literal_separator(true)
+            .case_insensitive(ignore_case)
+            .build()
+            .is_ok_and(|glob| glob.compile_matcher().is_match(path))
+    })
+}
+
+/// How long after an edit a server is asked for the file's problems, and
+/// how much later for those of the other open files.
+const PULL_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
+const PULL_OTHERS_AFTER: std::time::Duration = std::time::Duration::from_millis(1100);
+
+/// `textDocument/diagnostic`, with its parameters as they go out: see
+/// [`diagnostic_params`].
+enum DocumentDiagnostics {}
+
+impl lsp::request::Request for DocumentDiagnostics {
+    type Params = Value;
+    type Result = lsp::DocumentDiagnosticReportResult;
+    const METHOD: &'static str = "textDocument/diagnostic";
+}
+
+/// What asks a server for a file's problems. Written out by hand: the
+/// protocol's own type sends `null` for what is not set, and TypeScript's
+/// server refuses the request for it.
+fn diagnostic_params(uri: &Uri, identifier: Option<&str>) -> Value {
+    let mut params = json!({ "textDocument": { "uri": uri.as_str() } });
+    if let Some(identifier) = identifier {
+        params["identifier"] = json!(identifier);
+    }
+    params
+}
+
+/// What a server said of a file on its own and what it answered when
+/// asked, as one list without what is in both.
+fn merged(
+    pushed: Option<&Vec<lsp::Diagnostic>>,
+    pulled: Option<&Vec<lsp::Diagnostic>>,
+) -> Vec<lsp::Diagnostic> {
+    let mut all = pushed.cloned().unwrap_or_default();
+    for diagnostic in pulled.into_iter().flatten() {
+        if !all.contains(diagnostic) {
+            all.push(diagnostic.clone());
+        }
+    }
+    all
+}
+
+/// The errors and warnings among `reported` that are in `root`, by file
+/// and line. Hints and notes are left out, as in the status bar's count.
+fn problems_of(reported: &HashMap<PathBuf, Vec<lsp::Diagnostic>>, root: &Path) -> Vec<Problem> {
+    let mut problems: Vec<Problem> = reported
+        .iter()
+        .filter(|(path, _)| path.starts_with(root))
+        .flat_map(|(path, diagnostics)| {
+            diagnostics.iter().filter_map(move |diagnostic| {
+                let error = match diagnostic.severity {
+                    None | Some(lsp::DiagnosticSeverity::ERROR) => true,
+                    Some(lsp::DiagnosticSeverity::WARNING) => false,
+                    Some(_) => return None,
+                };
+                let mut message = diagnostic
+                    .message
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                if let Some(source) = diagnostic.source.as_ref().filter(|s| !s.is_empty()) {
+                    message.push_str(&format!(" · {source}"));
+                }
+                Some(Problem {
+                    path: path.clone(),
+                    line: diagnostic.range.start.line,
+                    column: diagnostic.range.start.character,
+                    error,
+                    message,
+                })
+            })
+        })
+        .collect();
+    problems.sort_by(|a, b| (&a.path, a.line, a.column).cmp(&(&b.path, b.line, b.column)));
+    problems
+}
+
 pub struct LspStore {
     root: PathBuf,
     /// By server command.
@@ -772,6 +1095,16 @@ pub struct LspStore {
     signature_task: Task<()>,
     /// The servers' diagnostics as sent, for code action requests.
     raw_diagnostics: HashMap<PathBuf, Vec<lsp::Diagnostic>>,
+    /// What makes up `raw_diagnostics`: what the servers said of a file on
+    /// their own, and what they answered when asked. Most servers say,
+    /// TypeScript 7's only answers.
+    pushed: HashMap<PathBuf, Vec<lsp::Diagnostic>>,
+    pulled: HashMap<PathBuf, Vec<lsp::Diagnostic>>,
+    /// Servers that say they can be asked for a file's problems and cannot
+    /// (the JSON, CSS and HTML ones, for an editor that did not offer to).
+    no_pull: HashSet<String>,
+    /// The next asking of each server, a moment after the last edit.
+    pulls: HashMap<String, Task<()>>,
     progress: HashMap<String, String>,
     editor: Option<WeakEntity<EditorPane>>,
     /// For edits the server sends on its own (workspace/applyEdit).
@@ -797,6 +1130,10 @@ impl LspStore {
             docs: HashMap::new(),
             signature_task: Task::ready(()),
             raw_diagnostics: HashMap::new(),
+            pushed: HashMap::new(),
+            pulled: HashMap::new(),
+            no_pull: HashSet::new(),
+            pulls: HashMap::new(),
             progress: HashMap::new(),
             editor: None,
             window: None,
@@ -930,7 +1267,42 @@ impl LspStore {
             "yaml": yaml,
             "json": json_section,
             "http": { "proxyStrictSSL": true },
+            // It keeps watching the files itself, also those outside the
+            // project (path dependencies), which Devixar does not watch.
+            "rust-analyzer": { "files": { "watcher": "server" } },
         })
+    }
+
+    /// Files of the project created, changed or deleted on disk, by the
+    /// editor or by anything else: to the servers that asked to hear of
+    /// them, which then see what an agent or a `git checkout` did.
+    pub fn files_changed(&self, changes: &[(PathBuf, lsp::FileChangeType)]) {
+        if changes.is_empty() {
+            return;
+        }
+        for state in self.servers.values() {
+            let ServerState::Running(server) = state else {
+                continue;
+            };
+            let events: Vec<lsp::FileEvent> = {
+                let watchers = server.watchers.lock().unwrap();
+                changes
+                    .iter()
+                    .filter(|(path, change)| {
+                        watchers
+                            .values()
+                            .flatten()
+                            .any(|watcher| watcher.matches(path, &self.root, *change))
+                    })
+                    .map(|(path, change)| lsp::FileEvent::new(path_to_uri(path), *change))
+                    .collect()
+            };
+            if !events.is_empty() {
+                server.notify::<lsp::notification::DidChangeWatchedFiles>(
+                    lsp::DidChangeWatchedFilesParams { changes: events },
+                );
+            }
+        }
     }
 
     /// Ends every server's process. An editor tab's providers hold their
@@ -950,7 +1322,21 @@ impl LspStore {
         self.docs.clear();
         self.progress.clear();
         self._tasks.clear();
+        // What the stopped servers reported goes with them.
+        self.raw_diagnostics.clear();
+        self.pushed.clear();
+        self.pulled.clear();
+        self.no_pull.clear();
+        self.pulls.clear();
+        cx.emit(DiagnosticsChanged);
         cx.notify();
+    }
+
+    /// The errors and warnings the servers have reported in the project's
+    /// files: for the files that are open, and for the rest where a server
+    /// checks the whole project (Rust's and Go's do).
+    pub fn problems(&self) -> Vec<Problem> {
+        problems_of(&self.raw_diagnostics, &self.root)
     }
 
     /// Stops the servers of a window left in the background, for the memory
@@ -1167,6 +1553,8 @@ impl LspStore {
                             init_command.clone(),
                             ServerState::Running(init_server.clone()),
                         );
+                        // The files opened while it started.
+                        this.pull_soon(&init_command, None, cx);
                     }
                     Err(err) => {
                         let said = init_server.stderr_tail.lock().unwrap().join("\n");
@@ -1274,6 +1662,40 @@ impl LspStore {
                         server.indexing.store(true, Ordering::SeqCst);
                         Value::Null
                     }
+                    "client/registerCapability" => {
+                        if let Ok(params) =
+                            serde_json::from_value::<lsp::RegistrationParams>(params)
+                        {
+                            let mut watchers = server.watchers.lock().unwrap();
+                            for registration in params.registrations {
+                                if registration.method
+                                    == lsp::notification::DidChangeWatchedFiles::METHOD
+                                {
+                                    watchers.insert(
+                                        registration.id,
+                                        Watcher::compile(registration.register_options.as_ref()),
+                                    );
+                                }
+                            }
+                        }
+                        Value::Null
+                    }
+                    "client/unregisterCapability" => {
+                        if let Ok(params) =
+                            serde_json::from_value::<lsp::UnregistrationParams>(params)
+                        {
+                            let mut watchers = server.watchers.lock().unwrap();
+                            for gone in params.unregisterations {
+                                watchers.remove(&gone.id);
+                            }
+                        }
+                        Value::Null
+                    }
+                    // What it found may have changed for every file.
+                    "workspace/diagnostic/refresh" => {
+                        self.pull_soon(command, None, cx);
+                        Value::Null
+                    }
                     "workspace/workspaceFolders" => json!([{
                         "uri": path_to_uri(&self.root).as_str(),
                         "name": self.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
@@ -1339,17 +1761,37 @@ impl LspStore {
         let Some(path) = uri_to_path(&params.uri) else {
             return;
         };
-        self.raw_diagnostics
-            .insert(path.clone(), params.diagnostics.clone());
-        let Some(state) = self.docs.get(&path).and_then(|d| d.state.upgrade()) else {
+        if params.diagnostics.is_empty() {
+            self.pushed.remove(&path);
+        } else {
+            self.pushed.insert(path.clone(), params.diagnostics);
+        }
+        self.show_diagnostics(&path, utf16, cx);
+    }
+
+    /// Shows what the servers say of `path` now, in its tab and in the
+    /// project's list of problems.
+    fn show_diagnostics(&mut self, path: &Path, utf16: bool, cx: &mut Context<Self>) {
+        let all = merged(self.pushed.get(path), self.pulled.get(path));
+        let changed = if all.is_empty() {
+            self.raw_diagnostics.remove(path).is_some()
+        } else {
+            self.raw_diagnostics
+                .insert(path.to_path_buf(), all.clone())
+                .as_ref()
+                != Some(&all)
+        };
+        if changed {
+            cx.emit(DiagnosticsChanged);
+        }
+        let Some(state) = self.docs.get(path).and_then(|d| d.state.upgrade()) else {
             return;
         };
         let grey = gpui_kit::component::Theme::global(cx).muted_foreground;
         let tagged = state.update(cx, |state, cx| {
             let rope = state.text().clone();
-            let tagged = tag_decorations(&rope, &params.diagnostics, utf16, grey);
-            let diagnostics: Vec<_> = params
-                .diagnostics
+            let tagged = tag_decorations(&rope, &all, utf16, grey);
+            let diagnostics: Vec<_> = all
                 .into_iter()
                 // An unused import is shown grey, not underlined too.
                 .filter(|d| {
@@ -1378,9 +1820,131 @@ impl LspStore {
             cx.notify();
             tagged
         });
-        if let Some(doc) = self.docs.get(&path) {
+        if let Some(doc) = self.docs.get(path) {
             doc.tagged.set(tagged, cx);
         }
+    }
+
+    /// Whether `command`'s server is one to ask for a file's problems.
+    fn pulls_from(&self, command: &str) -> Option<lsp::DiagnosticOptions> {
+        let Some(ServerState::Running(server)) = self.servers.get(command) else {
+            return None;
+        };
+        if !server.is_ready() || self.no_pull.contains(command) {
+            return None;
+        }
+        match server.capabilities()?.diagnostic_provider? {
+            lsp::DiagnosticServerCapabilities::Options(options) => Some(options),
+            lsp::DiagnosticServerCapabilities::RegistrationOptions(options) => {
+                Some(options.diagnostic_options)
+            }
+        }
+    }
+
+    /// Asks `command`'s server for the problems of its open files once
+    /// typing has paused: of `path`, the one edited, first, and of the
+    /// others, which may use what is in it, after a longer pause. Without a
+    /// `path`, of all of them.
+    fn pull_soon(&mut self, command: &str, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(options) = self.pulls_from(command) else {
+            return;
+        };
+        let name = command.to_string();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PULL_AFTER).await;
+            _ = this.update(cx, |this, cx| {
+                this.pull(
+                    &name,
+                    |open| path.as_deref().is_none_or(|path| path == open),
+                    cx,
+                )
+            });
+            if path.is_some() && options.inter_file_dependencies {
+                cx.background_executor().timer(PULL_OTHERS_AFTER).await;
+                _ = this.update(cx, |this, cx| {
+                    this.pull(&name, |open| path.as_deref() != Some(open), cx)
+                });
+            }
+        });
+        self.pulls.insert(command.to_string(), task);
+    }
+
+    /// Asks `command`'s server for the problems of its open files that
+    /// `wanted` chooses.
+    fn pull(&mut self, command: &str, wanted: impl Fn(&Path) -> bool, cx: &mut Context<Self>) {
+        let Some(options) = self.pulls_from(command) else {
+            return;
+        };
+        let Some(ServerState::Running(server)) = self.servers.get(command) else {
+            return;
+        };
+        for (path, doc) in &self.docs {
+            if doc.server != command || !wanted(path) {
+                continue;
+            }
+            let version = doc.sent.lock().unwrap().version;
+            let request = server.request::<DocumentDiagnostics>(diagnostic_params(
+                &path_to_uri(path),
+                options.identifier.as_deref(),
+            ));
+            let (name, path) = (command.to_string(), path.clone());
+            cx.spawn(async move |this, cx| {
+                let answer = request.await;
+                _ = this.update(cx, |this, cx| {
+                    this.pulled(&name, &path, version, answer, cx)
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// A server's answer to being asked for the problems of `path`, which
+    /// had `version` then.
+    fn pulled(
+        &mut self,
+        command: &str,
+        path: &Path,
+        version: i32,
+        answer: Result<lsp::DocumentDiagnosticReportResult>,
+        cx: &mut Context<Self>,
+    ) {
+        let report = match answer {
+            Ok(lsp::DocumentDiagnosticReportResult::Report(report)) => report,
+            // In parts, which was not asked for.
+            Ok(_) => return,
+            Err(error) => {
+                let unknown = error
+                    .downcast_ref::<ServerError>()
+                    .is_some_and(|error| error.code == METHOD_NOT_FOUND);
+                if unknown {
+                    self.no_pull.insert(command.to_string());
+                } else {
+                    log::debug!("{command}: textDocument/diagnostic: {error:#}");
+                }
+                return;
+            }
+        };
+        let lsp::DocumentDiagnosticReport::Full(report) = report else {
+            return;
+        };
+        let Some(doc) = self.docs.get(path) else {
+            return;
+        };
+        // Edited since: the asking that follows the edit answers.
+        if doc.server != command || doc.sent.lock().unwrap().version != version {
+            return;
+        }
+        let items = report.full_document_diagnostic_report.items;
+        if items.is_empty() {
+            self.pulled.remove(path);
+        } else {
+            self.pulled.insert(path.to_path_buf(), items);
+        }
+        let utf16 = match self.servers.get(command) {
+            Some(ServerState::Running(server)) => server.utf16.load(Ordering::SeqCst),
+            _ => true,
+        };
+        self.show_diagnostics(path, utf16, cx);
     }
 
     // ---------------------------------------------------- documents
@@ -1431,6 +1995,7 @@ impl LspStore {
             state.create_decorations_collection(Vec::new(), cx)
         });
         let calls = Arc::new(Mutex::new(Vec::new()));
+        let offered = Arc::new(Mutex::new(Vec::new()));
         self.docs.insert(
             path.clone(),
             OpenDoc {
@@ -1439,6 +2004,8 @@ impl LspStore {
                 sent: sent.clone(),
                 tagged,
                 calls: calls.clone(),
+                offered: offered.clone(),
+                resolve: Task::ready(()),
             },
         );
 
@@ -1450,6 +2017,8 @@ impl LspStore {
             sent,
             parens: CALL_PARENS.contains(&language.id.as_str()),
             calls,
+            offered,
+            comment: language.line_comment.clone(),
         });
         let editor = editor.downgrade();
         // Wide enough for a class with its namespace beside it.
@@ -1477,9 +2046,28 @@ impl LspStore {
             }));
         });
         let _ = window;
+        self.pull_soon(&server.name, None, cx);
     }
 
     pub fn did_change(
+        &mut self,
+        editor: &Entity<EditorPane>,
+        tab_id: u64,
+        edits: &Edits,
+        cx: &mut Context<Self>,
+    ) {
+        self.send_change(editor, tab_id, edits, cx);
+        let path = editor.read(cx).tab(tab_id).map(|tab| tab.path.clone());
+        let command = path
+            .as_ref()
+            .and_then(|path| self.docs.get(path))
+            .map(|doc| doc.server.clone());
+        if let Some(command) = command {
+            self.pull_soon(&command, path, cx);
+        }
+    }
+
+    fn send_change(
         &mut self,
         editor: &Entity<EditorPane>,
         tab_id: u64,
@@ -1510,7 +2098,8 @@ impl LspStore {
         let inserted = after
             .slice(edit.start_byte..edit.new_end_byte.min(after.len()))
             .to_string();
-        let cursor = tab.state.read(cx).cursor();
+        let state = tab.state.clone();
+        let cursor = state.read(cx).cursor();
         let chosen = {
             let mut calls = doc.calls.lock().unwrap();
             let chosen = cursor == edit.new_end_byte
@@ -1520,8 +2109,51 @@ impl LspStore {
             }
             chosen
         };
+        // A completion chosen that came without its import: the server,
+        // which has the text with the name in it by now, is asked for it.
+        let asked = {
+            let mut offered = doc.offered.lock().unwrap();
+            // One typed character where nothing was typed yet is typing,
+            // even when an item is just that character.
+            let typed = edit.old_end_byte == edit.start_byte && inserted.chars().count() < 2;
+            let ix = (cursor == edit.new_end_byte && !typed)
+                .then(|| picked(&offered, edit.start_byte, &inserted))
+                .flatten();
+            let item = ix.map(|ix| offered.swap_remove(ix).item);
+            if item.is_some() || !inserted.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                offered.clear();
+            }
+            item
+        };
+        if let Some(item) = asked {
+            let request = server.request::<lsp::request::ResolveCompletionItem>(item);
+            let utf16 = server.utf16.load(Ordering::SeqCst);
+            // What is above the line of the completion: the import goes
+            // there, and is only right while that is what it was.
+            let row = after.offset_to_position(edit.start_byte).line as usize;
+            let head = after.slice(0..after.line_start_offset(row)).to_string();
+            let (state, window) = (state.downgrade(), self.window);
+            doc.resolve = cx.spawn(async move |_, cx| {
+                let edits = match request.await {
+                    Ok(item) => item.additional_text_edits.unwrap_or_default(),
+                    Err(error) => {
+                        log::warn!("completionItem/resolve: {error}");
+                        return;
+                    }
+                };
+                let (Some(window), false) = (window, edits.is_empty()) else {
+                    return;
+                };
+                _ = cx.update_window(window, |_, window, cx| {
+                    if let Some(state) = state.upgrade() {
+                        state.update(cx, |state, cx| {
+                            apply_import(state, edits, &head, utf16, window, cx)
+                        });
+                    }
+                });
+            });
+        }
         if chosen {
-            let state = tab.state.clone();
             state.update(cx, |state, cx| {
                 state.set_selected_range(cursor - 1..cursor - 1, cx)
             });
@@ -1551,6 +2183,54 @@ impl LspStore {
         if chosen || (triggered && edit.new_end_byte > edit.start_byte) {
             self.signature_help(editor, tab_id, true, cx);
         }
+    }
+
+    /// Go to Symbol: what the running servers that know the whole project
+    /// find for `query`, the project's own files before the rest. `None`
+    /// when no running server can be asked.
+    pub fn workspace_symbols(
+        &self,
+        query: &str,
+        cx: &App,
+    ) -> Option<Task<Vec<crate::symbols::ProjectSymbol>>> {
+        let requests: Vec<_> = self
+            .servers
+            .values()
+            .filter_map(|state| match state {
+                ServerState::Running(server) => Some(server),
+                _ => None,
+            })
+            .filter(|server| {
+                server
+                    .capabilities()
+                    .and_then(|c| c.workspace_symbol_provider)
+                    .is_some_and(|p| !matches!(p, lsp::OneOf::Left(false)))
+            })
+            .map(|server| {
+                server.request::<lsp::request::WorkspaceSymbolRequest>(lsp::WorkspaceSymbolParams {
+                    query: query.to_string(),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        if requests.is_empty() {
+            return None;
+        }
+        let root = self.root.clone();
+        Some(cx.background_spawn(async move {
+            let mut found = Vec::new();
+            for request in requests {
+                match request.await {
+                    Ok(Some(response)) => found.extend(crate::symbols::from_response(response)),
+                    Ok(None) => {}
+                    Err(error) => log::warn!("workspace/symbol: {error}"),
+                }
+            }
+            // Each server's order is kept: it ranks its own way.
+            found.sort_by_key(|symbol| !symbol.path.starts_with(&root));
+            found.truncate(500);
+            found
+        }))
     }
 
     /// Asks for Parameter Info at the tab's caret and shows the answer; with
@@ -1641,10 +2321,14 @@ impl LspStore {
         }
     }
 
-    pub fn did_close(&mut self, path: &Path, _: &mut Context<Self>) {
+    pub fn did_close(&mut self, path: &Path, cx: &mut Context<Self>) {
         let Some(doc) = self.docs.remove(path) else {
             return;
         };
+        // What was answered for it while it was open is not kept up.
+        if self.pulled.remove(path).is_some() {
+            self.show_diagnostics(path, true, cx);
+        }
         if let Some(ServerState::Running(server)) = self.servers.get(&doc.server) {
             server.notify::<lsp::notification::DidCloseTextDocument>(
                 lsp::DidCloseTextDocumentParams {
@@ -1710,6 +2394,62 @@ impl LspStore {
             Err(err) => log::warn!("format: {err:#}"),
         })
         .detach();
+    }
+
+    /// Formats the document like [`Self::format`], without a word when it
+    /// cannot, and runs `then` once the text is formatted, or the server
+    /// said no or kept silent. False when no running server can format
+    /// the file: `then` is not run.
+    pub fn format_then(
+        &mut self,
+        state: Entity<EditorState>,
+        path: &Path,
+        options: lsp::FormattingOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Window, &mut App) + 'static,
+    ) -> bool {
+        let Some(ServerState::Running(server)) = self
+            .docs
+            .get(path)
+            .and_then(|doc| self.servers.get(&doc.server))
+        else {
+            return false;
+        };
+        let supported = server
+            .capabilities()
+            .and_then(|c| c.document_formatting_provider)
+            .is_some_and(|p| !matches!(p, lsp::OneOf::Left(false)));
+        if !supported {
+            return false;
+        }
+        let utf16 = server.utf16.load(Ordering::SeqCst);
+        let request = server.request::<lsp::request::Formatting>(lsp::DocumentFormattingParams {
+            text_document: lsp::TextDocumentIdentifier {
+                uri: path_to_uri(path),
+            },
+            options,
+            work_done_progress_params: Default::default(),
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            // A server that does not answer must not keep the file unsaved.
+            let patience = cx
+                .background_executor()
+                .timer(std::time::Duration::from_secs(3));
+            let answer = smol::future::or(async { request.await.ok().flatten() }, async {
+                patience.await;
+                None
+            })
+            .await;
+            if let Some(edits) = answer {
+                _ = state.update_in(cx, |state, window, cx| {
+                    apply_edits(state, edits, utf16, window, cx)
+                });
+            }
+            _ = cx.update(|window, cx| then(window, cx));
+        })
+        .detach();
+        true
     }
 
     /// Re-indents (formats) lines `rows` (0-based, inclusive), for Auto-Indent
@@ -2115,6 +2855,106 @@ impl LspStore {
         })
     }
 
+    /// Renames or moves a file or folder on disk, after the servers that
+    /// want to know have said what else changes with it: the imports that
+    /// name it, which are changed first. A server that does not answer in
+    /// time is passed over.
+    pub fn rename_file(
+        &mut self,
+        from: PathBuf,
+        to: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<EditSummary, String>> {
+        let is_dir = from.is_dir();
+        let params = lsp::RenameFilesParams {
+            files: vec![lsp::FileRename {
+                old_uri: path_to_uri(&from).as_str().to_string(),
+                new_uri: path_to_uri(&to).as_str().to_string(),
+            }],
+        };
+        let mut asked = Vec::new();
+        for (command, state) in &self.servers {
+            let ServerState::Running(server) = state else {
+                continue;
+            };
+            let wants = file_operations(server)
+                .and_then(|operations| operations.will_rename)
+                .is_some_and(|options| file_operation_matches(&options.filters, &from, is_dir));
+            if wants {
+                asked.push((
+                    command.clone(),
+                    server.utf16.load(Ordering::SeqCst),
+                    server.request::<lsp::request::WillRenameFiles>(params.clone()),
+                ));
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            let mut summary = EditSummary::default();
+            for (command, utf16, request) in asked {
+                let timer = cx.background_executor().timer(RENAME_WAIT);
+                let answer = smol::future::or(async { Some(request.await) }, async {
+                    timer.await;
+                    None
+                })
+                .await;
+                let edit = match answer {
+                    Some(Ok(Some(edit))) => edit,
+                    Some(Ok(None)) => continue,
+                    Some(Err(error)) => {
+                        log::warn!("{command}: workspace/willRenameFiles: {error:#}");
+                        continue;
+                    }
+                    None => {
+                        log::warn!("{command}: workspace/willRenameFiles: no answer in time");
+                        continue;
+                    }
+                };
+                // The edits name the files as they are, so they go first.
+                match this
+                    .update(cx, |this, cx| this.apply_edit(&edit, utf16, cx))
+                    .map_err(|e| e.to_string())?
+                {
+                    Ok(done) => {
+                        summary.files += done.files;
+                        summary.edits += done.edits;
+                    }
+                    Err(error) => log::warn!("{command}: edits for a rename: {error}"),
+                }
+            }
+            if let Err(error) = std::fs::rename(&from, &to) {
+                // The names were changed already: say so, for Undo in the
+                // open files and Local History in the others.
+                return Err(if summary.edits == 0 {
+                    error.to_string()
+                } else {
+                    format!(
+                        "{error}. The language servers had already changed {} place{} in {} file{} that name it.",
+                        summary.edits,
+                        if summary.edits == 1 { "" } else { "s" },
+                        summary.files,
+                        if summary.files == 1 { "" } else { "s" },
+                    )
+                });
+            }
+            _ = this.update(cx, |this, _| {
+                for state in this.servers.values() {
+                    let ServerState::Running(server) = state else {
+                        continue;
+                    };
+                    let wants = file_operations(server)
+                        .and_then(|operations| operations.did_rename)
+                        .is_some_and(|options| {
+                            file_operation_matches(&options.filters, &from, is_dir)
+                        });
+                    if wants {
+                        server.notify::<lsp::notification::DidRenameFiles>(params.clone());
+                    }
+                }
+            });
+            Ok(summary)
+        })
+    }
+
     /// Renames the symbol at `offset` everywhere the server knows of.
     pub fn rename(
         &mut self,
@@ -2386,7 +3226,69 @@ fn apply_edits(
     edits.sort_by_key(|e| std::cmp::Reverse((e.range.start.line, e.range.start.character)));
     let cursor = state.cursor_position();
     state.apply_lsp_edits(&edits, window, cx);
-    state.set_cursor_position(cursor, window, cx);
+    // Without taking the keyboard: the file may be in the background.
+    crate::editor::place_caret(state, cursor, cx);
+}
+
+/// Adds the import a chosen completion turned out to need. Only while the
+/// text above the completion's line is still `head`, where the edits must
+/// be: they were made for that text. The caret stays where it is in the
+/// text, and what is on screen stays there when lines are added above it.
+fn apply_import(
+    state: &mut EditorState,
+    edits: Vec<lsp::TextEdit>,
+    head: &str,
+    utf16: bool,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) {
+    let rope = state.text().clone();
+    if rope.len() < head.len() || rope.slice(0..head.len()) != head {
+        log::info!("the import of a completion was dropped: the text above it changed");
+        return;
+    }
+    let mut edits: Vec<lsp::TextEdit> = edits
+        .into_iter()
+        .map(|mut e| {
+            e.range = from_server_range(&rope, e.range, utf16);
+            e
+        })
+        .collect();
+    let spans: Vec<(std::ops::Range<usize>, usize)> = edits
+        .iter()
+        .map(|e| {
+            let range =
+                rope.position_to_offset(&e.range.start)..rope.position_to_offset(&e.range.end);
+            (range, e.new_text.len())
+        })
+        .collect();
+    if spans.iter().any(|(range, _)| range.end > head.len()) {
+        log::info!("the import of a completion was dropped: it is not above the completion");
+        return;
+    }
+    // Lines added above what is on screen push it down: scroll with them.
+    let (scroll, height) = (state.scroll_offset(), state.line_height());
+    let first_row = edits.iter().map(|e| e.range.start.line).min().unwrap_or(0);
+    let added: i64 = edits
+        .iter()
+        .map(|e| {
+            e.new_text.matches('\n').count() as i64
+                - (e.range.end.line as i64 - e.range.start.line as i64)
+        })
+        .sum();
+    let cursor = state.cursor();
+    // From the end, so earlier ranges stay valid.
+    edits.sort_by_key(|e| std::cmp::Reverse((e.range.start.line, e.range.start.character)));
+    state.apply_lsp_edits(&edits, window, cx);
+    let at = shifted(cursor, &spans);
+    state.set_selected_range(at..at, cx);
+    let mut scroll = scroll;
+    if let Some(height) = height
+        && (first_row as f32) < -scroll.y / height
+    {
+        scroll.y -= height * added as f32;
+    }
+    state.set_scroll_offset(scroll, cx);
 }
 
 /// A dotted section of the settings ("intelephense.files"), or all of them.
@@ -2483,6 +3385,11 @@ struct DocProvider {
     parens: bool,
     /// Shared with the store: completions after which the caret goes inside `()`.
     calls: Arc<Mutex<Vec<String>>>,
+    /// Shared with the store: the completions offered without their import,
+    /// which the server gives when the one chosen is asked about again.
+    offered: Arc<Mutex<Vec<Offered>>>,
+    /// What begins a comment to the end of the line in the file's language.
+    comment: Option<String>,
 }
 
 impl DocProvider {
@@ -2649,26 +3556,37 @@ fn prepare_completions(
     cursor: usize,
     utf16: bool,
 ) -> Vec<lsp::CompletionItem> {
-    prepare_calls(items, text, cursor, utf16, false).0
+    prepare_calls(items, text, cursor, utf16, false, false).0
 }
 
 /// [`prepare_completions`], and with `parens` a function or method gets `()`
 /// (unless they follow already): the texts whose caret then belongs between
 /// them, for taking parameters, are returned too.
+///
+/// Only the items that fit what is typed are kept, the best fits first.
+///
+/// With `resolve` (the server gives an item's import when asked about the
+/// item again) the items that came without one are returned as well, with
+/// what choosing each inserts: see [`Offered`].
 fn prepare_calls(
     items: Vec<lsp::CompletionItem>,
     text: &Rope,
     cursor: usize,
     utf16: bool,
     parens: bool,
-) -> (Vec<lsp::CompletionItem>, Vec<String>) {
+    resolve: bool,
+) -> (Vec<lsp::CompletionItem>, Vec<String>, Vec<Offered>) {
     let word = word_around(text, cursor).map_or(cursor..cursor, |w| w.start..cursor.max(w.start));
-    let mut inside = Vec::new();
-    let items = items
+    let row = text.offset_to_position(cursor).line;
+    // First what choosing each item replaces, which says what is typed of
+    // it, and so whether and how well it fits: servers send what there is,
+    // or what fits by their own measure, in no order.
+    let mut typed: Option<(usize, String)> = None;
+    let mut names_only = true;
+    let mut fitted: Vec<(Option<Fit>, lsp::CompletionItem, Option<lsp::TextEdit>)> = items
         .into_iter()
-        .map(|mut item| {
-            let call = parens.then(|| call_parameters(&item)).flatten();
-            let main = match item.text_edit.take() {
+        .map(|item| {
+            let main = match item.text_edit.clone() {
                 Some(lsp::CompletionTextEdit::Edit(edit)) => Some(lsp::TextEdit {
                     range: from_server_range(text, edit.range, utf16),
                     new_text: edit.new_text,
@@ -2684,16 +3602,92 @@ fn prepare_calls(
                         .is_some_and(|e| !e.is_empty());
                     item.insert_text
                         .clone()
-                        .or_else(|| extra.then(|| item.label.clone()))
-                        .map(|new_text| lsp::TextEdit {
-                            range: lsp::Range {
-                                start: text.offset_to_position(word.start),
-                                end: text.offset_to_position(word.end),
-                            },
-                            new_text,
+                        // What the editor would insert by itself, made an
+                        // edit to join the import to, or to know it by.
+                        .or_else(|| (extra || resolve).then(|| item.label.clone()))
+                        .map(|new_text| {
+                            // `$name` over a typed `$na`: the `$` is not
+                            // part of the word but is part of the name.
+                            let dollar = new_text.starts_with('$')
+                                && word.start > 0
+                                && text.slice(word.start - 1..word.start) == "$";
+                            let start = word.start - usize::from(dollar);
+                            lsp::TextEdit {
+                                range: lsp::Range {
+                                    start: text.offset_to_position(start),
+                                    end: text.offset_to_position(word.end),
+                                },
+                                new_text,
+                            }
                         })
                 }
             };
+            let from = main
+                .as_ref()
+                .filter(|main| main.range.start.line == row)
+                .map(|main| text.position_to_offset(&main.range.start))
+                .filter(|start| *start <= cursor)
+                .unwrap_or(word.start);
+            if typed.as_ref().is_none_or(|(at, _)| *at != from) {
+                let part = text.slice(from..cursor).to_string();
+                names_only &= part
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'));
+                typed = Some((from, part));
+            }
+            let part = typed.as_ref().map_or("", |(_, part)| part.as_str());
+            let fit = [item.filter_text.as_deref(), Some(item.label.as_str())]
+                .into_iter()
+                .flatten()
+                .filter_map(|name| matching::fit(part, name))
+                .min();
+            (fit, item, main)
+        })
+        .collect();
+    // Something other than a name is typed (a path, a qualified name) and
+    // nothing fits it: the server measures such its own way, and is trusted.
+    if !names_only && fitted.iter().all(|(fit, ..)| fit.is_none()) {
+        for (fit, ..) in &mut fitted {
+            *fit = Some(Fit::Scattered);
+        }
+    }
+    type Order = (Fit, String, String);
+    let mut fitted: Vec<(Order, lsp::CompletionItem, Option<lsp::TextEdit>)> = fitted
+        .into_iter()
+        .filter_map(|(fit, item, main)| {
+            let wanted = item.sort_text.clone().unwrap_or_else(|| item.label.clone());
+            Some(((fit?, wanted, item.label.to_lowercase()), item, main))
+        })
+        .collect();
+    // The best fit first, among equals the order the server wants, and by
+    // name where it wants none.
+    fitted.sort_by(|a, b| a.0.cmp(&b.0));
+    fitted.truncate(MOST_COMPLETIONS);
+
+    let mut inside = Vec::new();
+    let mut offered: Vec<Offered> = Vec::new();
+    let mut seen: HashMap<(usize, String), usize> = HashMap::new();
+    let items = fitted
+        .into_iter()
+        .map(|(_, mut item, main)| {
+            let call = parens.then(|| call_parameters(&item)).flatten();
+            // As the server sent it, for asking about it again.
+            let asked = (resolve
+                && item
+                    .additional_text_edits
+                    .as_ref()
+                    .is_none_or(|edits| edits.is_empty()))
+            .then(|| item.clone());
+            item.text_edit = None;
+            // The list shows an item's detail beside its name: where there
+            // is none, what the server says of it otherwise (TypeScript:
+            // the module a name comes from, which tells two alike apart).
+            if item.detail.is_none() {
+                item.detail = item
+                    .label_details
+                    .as_ref()
+                    .and_then(|details| details.description.clone().or(details.detail.clone()));
+            }
             let extra: Vec<lsp::TextEdit> = item
                 .additional_text_edits
                 .take()
@@ -2726,7 +3720,36 @@ fn prepare_calls(
                 }
                 main
             });
-            if let Some(main) = main {
+            if let Some(mut main) = main {
+                if let Some(asked) = asked {
+                    let mut start = text.position_to_offset(&main.range.start);
+                    // Two items that insert the same at the same place (a
+                    // name two modules export) could not be told apart
+                    // once one is chosen: each later one also rewrites one
+                    // more character in front of the word, to the same
+                    // text, which makes its edit its own. (ASCII ones: a
+                    // character is then a byte however it is counted.)
+                    let same = {
+                        let count = seen.entry((start, main.new_text.clone())).or_insert(0usize);
+                        *count += 1;
+                        *count - 1
+                    };
+                    let line_start = text.line_start_offset(main.range.start.line as usize);
+                    let before = text.slice(line_start..start).to_string();
+                    if same > 0
+                        && same <= before.len()
+                        && before.as_bytes()[before.len() - same..].is_ascii()
+                    {
+                        main.new_text.insert_str(0, &before[before.len() - same..]);
+                        main.range.start.character -= same as u32;
+                        start -= same;
+                    }
+                    offered.push(Offered {
+                        start,
+                        inserted: main.new_text.clone(),
+                        item: asked,
+                    });
+                }
                 let edit = if extra.is_empty() {
                     Some(main.clone())
                 } else {
@@ -2737,8 +3760,11 @@ fn prepare_calls(
             item
         })
         .collect();
-    (items, inside)
+    (items, inside, offered)
 }
+
+/// No more completions than this are listed: the best fits.
+const MOST_COMPLETIONS: usize = 300;
 
 /// For a function or method: whether it takes parameters (true when not known).
 fn call_parameters(item: &lsp::CompletionItem) -> Option<bool> {
@@ -2932,8 +3958,17 @@ impl CompletionProvider for DocProvider {
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
+        // The file's own words where the server has nothing to say.
+        let words = Settings::global(cx)
+            .word_completion
+            .then(|| crate::words::least(&trigger, text, offset, self.comment.as_deref()))
+            .flatten();
         if !self.server.is_ready() || self.server.completion_blocked() {
-            return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
+            let text = text.clone();
+            return cx.background_spawn(async move {
+                let items = words.map(|least| crate::words::items(&text, offset, least));
+                Ok(CompletionResponse::Array(items.unwrap_or_default()))
+            });
         }
         self.catch_up(text);
         let request = self
@@ -2944,20 +3979,33 @@ impl CompletionProvider for DocProvider {
                 work_done_progress_params: Default::default(),
                 partial_result_params: Default::default(),
             });
-        let (text, utf16, parens, calls) = (
+        let (text, utf16, parens, calls, offered) = (
             text.clone(),
             self.server.utf16.load(Ordering::SeqCst),
             self.parens,
             self.calls.clone(),
+            self.offered.clone(),
         );
+        let resolve = self
+            .server
+            .capabilities()
+            .and_then(|c| c.completion_provider)
+            .is_some_and(|provider| provider.resolve_provider == Some(true));
         cx.background_spawn(async move {
             let items = match request.await? {
                 Some(CompletionResponse::Array(items)) => items,
                 Some(CompletionResponse::List(list)) => list.items,
                 None => Vec::new(),
             };
-            let (items, inside) = prepare_calls(items, &text, offset, utf16, parens);
+            let (items, inside, unresolved) =
+                prepare_calls(items, &text, offset, utf16, parens, resolve);
             *calls.lock().unwrap() = inside;
+            *offered.lock().unwrap() = unresolved;
+            if let (true, Some(least)) = (items.is_empty(), words) {
+                return Ok(CompletionResponse::Array(crate::words::items(
+                    &text, offset, least,
+                )));
+            }
             Ok(CompletionResponse::Array(items))
         })
     }
@@ -3217,6 +4265,223 @@ mod tests {
             smol::block_on(incoming.recv()),
             Ok(Incoming::Exited)
         ));
+    }
+
+    #[test]
+    fn what_is_said_and_what_is_answered_make_one_list() {
+        use super::merged;
+        let diagnostic = |line: u32, message: &str| -> lsp::Diagnostic {
+            serde_json::from_value(serde_json::json!({
+                "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": 1}},
+                "severity": 1, "message": message,
+            }))
+            .unwrap()
+        };
+        let pushed = vec![diagnostic(1, "from a check"), diagnostic(2, "in both")];
+        let pulled = vec![diagnostic(2, "in both"), diagnostic(3, "when asked")];
+        let lines = |all: Vec<lsp::Diagnostic>| -> Vec<u32> {
+            all.iter().map(|d| d.range.start.line).collect()
+        };
+        assert_eq!(lines(merged(Some(&pushed), Some(&pulled))), [1, 2, 3]);
+        assert_eq!(lines(merged(None, Some(&pulled))), [2, 3]);
+        assert_eq!(lines(merged(Some(&pushed), None)), [1, 2]);
+        assert!(merged(None, None).is_empty());
+    }
+
+    #[test]
+    fn asks_for_a_files_problems_without_empty_fields() {
+        use super::{diagnostic_params, path_to_uri};
+        let uri = path_to_uri(std::path::Path::new("/work/a.ts"));
+        assert_eq!(
+            diagnostic_params(&uri, Some("typescript")),
+            serde_json::json!({"identifier": "typescript", "textDocument": {"uri": "file:///work/a.ts"}})
+        );
+        assert_eq!(
+            diagnostic_params(&uri, None),
+            serde_json::json!({"textDocument": {"uri": "file:///work/a.ts"}})
+        );
+        // TypeScript's answer, as its server sends it.
+        let answer: lsp::DocumentDiagnosticReportResult = serde_json::from_str(
+            r#"{"kind":"full","items":[{"range":{"start":{"line":0,"character":6},"end":{"line":0,"character":7}},"severity":1,"code":2322,"source":"ts","message":"Type 'string' is not assignable to type 'number'."}]}"#,
+        )
+        .unwrap();
+        let lsp::DocumentDiagnosticReportResult::Report(lsp::DocumentDiagnosticReport::Full(
+            report,
+        )) = answer
+        else {
+            panic!("not a full report");
+        };
+        assert_eq!(report.full_document_diagnostic_report.items.len(), 1);
+    }
+
+    #[test]
+    fn knows_which_renames_a_server_wants_to_hear_of() {
+        use super::file_operation_matches;
+        let filter = |glob: &str,
+                      matches: Option<&str>,
+                      ignore_case: bool|
+         -> lsp::FileOperationFilter {
+            serde_json::from_value(serde_json::json!({
+                "scheme": "file",
+                "pattern": {"glob": glob, "matches": matches, "options": {"ignoreCase": ignore_case}},
+            }))
+            .unwrap()
+        };
+        let path = std::path::Path::new;
+        // As typescript-language-server registers them.
+        let ts = [
+            filter("**/*.{ts,js,jsx,tsx,mjs,mts,cjs,cts}", Some("file"), false),
+            filter("**", Some("folder"), false),
+        ];
+        assert!(file_operation_matches(
+            &ts,
+            path("/work/web/src/cart.ts"),
+            false
+        ));
+        assert!(!file_operation_matches(
+            &ts,
+            path("/work/web/style.css"),
+            false
+        ));
+        assert!(file_operation_matches(&ts, path("/work/web/src"), true));
+        let rust = [filter("**/*.rs", Some("file"), false)];
+        assert!(!file_operation_matches(&rust, path("/work/src"), true));
+        assert!(!file_operation_matches(
+            &rust,
+            path("/work/src/MAIN.RS"),
+            false
+        ));
+        assert!(file_operation_matches(
+            &[filter("**/*.rs", None, true)],
+            path("/work/src/MAIN.RS"),
+            false
+        ));
+        let other: lsp::FileOperationFilter = serde_json::from_value(serde_json::json!({
+            "scheme": "untitled", "pattern": {"glob": "**"},
+        }))
+        .unwrap();
+        assert!(!file_operation_matches(&[other], path("/work/a.ts"), false));
+        assert!(!file_operation_matches(
+            &[filter("[", None, false)],
+            path("/work/a.ts"),
+            false
+        ));
+        assert!(!file_operation_matches(&[], path("/work/a.ts"), false));
+    }
+
+    #[test]
+    fn tells_servers_of_the_files_they_watch() {
+        use super::Watcher;
+        let compile = |options: serde_json::Value| Watcher::compile(Some(&options));
+        let root = std::path::Path::new("/work");
+        let path = std::path::Path::new;
+        let (created, changed, deleted) = (
+            lsp::FileChangeType::CREATED,
+            lsp::FileChangeType::CHANGED,
+            lsp::FileChangeType::DELETED,
+        );
+        // As intelephense and pyright register them.
+        let all = compile(serde_json::json!({"watchers": [{"globPattern": "**/*"}]}));
+        assert!(all[0].matches(path("/work/src/Order.php"), root, created));
+        let config = compile(serde_json::json!({"watchers": [
+            {"globPattern": "**/pyrightconfig.json", "kind": 2},
+            {"globPattern": "*.toml"},
+        ]}));
+        assert!(config[0].matches(path("/work/pyrightconfig.json"), root, changed));
+        assert!(!config[0].matches(path("/work/pyrightconfig.json"), root, deleted));
+        assert!(!config[0].matches(path("/work/app.py"), root, changed));
+        // A glob without folders names files in the project's own folder.
+        assert!(config[1].matches(path("/work/pyproject.toml"), root, changed));
+        assert!(!config[1].matches(path("/work/sub/pyproject.toml"), root, changed));
+        // gopls: relative to a folder, with alternatives.
+        let go = compile(serde_json::json!({"watchers": [{
+            "globPattern": {"baseUri": "file:///work", "pattern": "**/*.{go,mod,sum,work}"},
+            "kind": 7,
+        }]}));
+        assert!(go[0].matches(path("/work/cmd/main.go"), root, deleted));
+        assert!(go[0].matches(path("/work/go.mod"), root, created));
+        assert!(!go[0].matches(path("/elsewhere/main.go"), root, created));
+        assert!(compile(serde_json::json!({"watchers": [{"globPattern": "["}]})).is_empty());
+        assert!(Watcher::compile(None).is_empty());
+    }
+
+    #[test]
+    fn a_servers_refusal_keeps_its_code() {
+        use super::{METHOD_NOT_FOUND, ServerError};
+        let error = anyhow::Error::new(ServerError::of(&serde_json::json!({
+            "code": -32601, "message": "Unhandled method textDocument/diagnostic",
+        })));
+        assert_eq!(
+            format!("{error:#}"),
+            "Unhandled method textDocument/diagnostic"
+        );
+        assert_eq!(
+            error.downcast_ref::<ServerError>().map(|e| e.code),
+            Some(METHOD_NOT_FOUND)
+        );
+    }
+
+    #[test]
+    fn lists_the_errors_and_warnings_of_the_project() {
+        use super::{Problem, problems_of};
+        let diagnostic = |line: u32, severity: Option<i32>, message: &str| -> lsp::Diagnostic {
+            serde_json::from_value(serde_json::json!({
+                "range": {"start": {"line": line, "character": 4}, "end": {"line": line, "character": 9}},
+                "severity": severity, "message": message, "source": "rustc",
+            }))
+            .unwrap()
+        };
+        let reported = std::collections::HashMap::from([
+            (
+                std::path::PathBuf::from("/work/src/main.rs"),
+                vec![
+                    diagnostic(9, Some(2), "unused variable: `x`\nhelp: prefix it"),
+                    diagnostic(3, Some(1), "mismatched types"),
+                    diagnostic(5, Some(4), "a hint"),
+                    diagnostic(1, None, "no severity is an error"),
+                ],
+            ),
+            (
+                std::path::PathBuf::from("/work/a.rs"),
+                vec![diagnostic(0, Some(1), "first")],
+            ),
+            (
+                std::path::PathBuf::from("/home/me/.cargo/x.rs"),
+                vec![diagnostic(0, Some(1), "not ours")],
+            ),
+        ]);
+        let problems = problems_of(&reported, std::path::Path::new("/work"));
+        let seen: Vec<(&str, u32, bool, &str)> = problems
+            .iter()
+            .map(|p| {
+                (
+                    p.path.to_str().unwrap(),
+                    p.line,
+                    p.error,
+                    p.message.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("/work/a.rs", 0, true, "first · rustc"),
+                (
+                    "/work/src/main.rs",
+                    1,
+                    true,
+                    "no severity is an error · rustc"
+                ),
+                ("/work/src/main.rs", 3, true, "mismatched types · rustc"),
+                (
+                    "/work/src/main.rs",
+                    9,
+                    false,
+                    "unused variable: `x` · rustc"
+                ),
+            ]
+        );
+        let _: &Problem = &problems[0];
     }
 
     #[test]
@@ -3619,6 +4884,38 @@ mod tests {
     }
 
     #[test]
+    fn windows_paths_are_uris_as_servers_write_them() {
+        use super::{path_text, uri_text};
+        let both = |path: &str, uri: &str| {
+            assert_eq!(uri_text(path, true), uri, "{path}");
+            assert_eq!(
+                path_text(uri, true).as_deref(),
+                Some(path.trim_start_matches(r"\\?\")),
+                "{uri}"
+            );
+        };
+        both(
+            r"C:\Users\me\my app\a.rs",
+            "file:///C:/Users/me/my%20app/a.rs",
+        );
+        both(r"\\server\share\a.rs", "file://server/share/a.rs");
+        // A canonical path's verbatim prefix is left out.
+        assert_eq!(uri_text(r"\\?\C:\a\b.rs", true), "file:///C:/a/b.rs");
+        assert_eq!(
+            uri_text(r"\\?\UNC\server\share\a", true),
+            "file://server/share/a"
+        );
+        // As servers write it: a small drive letter, the colon escaped.
+        assert_eq!(
+            path_text("file:///c%3A/a/b.rs", true).as_deref(),
+            Some(r"c:\a\b.rs")
+        );
+        // Elsewhere nothing of this.
+        assert_eq!(uri_text("/C:/a", false), "file:///C%3A/a");
+        assert_eq!(path_text("file:///C:/a", false).as_deref(), Some("/C:/a"));
+    }
+
+    #[test]
     fn uri_roundtrip() {
         let path = Path::new("/home/u/my project/ü.rs");
         let uri = path_to_uri(path);
@@ -3638,8 +4935,8 @@ mod tests {
 #[cfg(test)]
 mod completion_tests {
     use super::{
-        changed_span, import_actions, lsp, path_to_uri, prepare_calls, prepare_completions,
-        trigger_context, word_around,
+        Offered, changed_span, import_actions, lsp, path_to_uri, picked, prepare_calls,
+        prepare_completions, shifted, trigger_context, word_around,
     };
     use gpui_kit::component::input::{Rope, RopeExt as _};
     use lsp_types::{CompletionContext, CompletionTriggerKind};
@@ -3739,6 +5036,214 @@ mod completion_tests {
         assert_eq!(accept(text, &items[0]), "$a = '🎉'; Order");
     }
 
+    /// A name the server offers without its import, as rust-analyzer and
+    /// TypeScript's server do when they may be asked about the item again.
+    fn unimported(label: &str, source: &str) -> lsp::CompletionItem {
+        lsp::CompletionItem {
+            label: label.into(),
+            kind: Some(lsp::CompletionItemKind::STRUCT),
+            data: Some(serde_json::json!({ "source": source })),
+            ..Default::default()
+        }
+    }
+
+    fn named(label: &str, sort: &str) -> lsp::CompletionItem {
+        lsp::CompletionItem {
+            label: label.into(),
+            sort_text: Some(sort.into()),
+            ..Default::default()
+        }
+    }
+
+    fn labels(items: &[lsp::CompletionItem]) -> Vec<&str> {
+        items.iter().map(|item| item.label.as_str()).collect()
+    }
+
+    #[test]
+    fn keeps_what_fits_the_best_fits_first() {
+        // TypeScript's server sends every name there is, in no order.
+        let items = vec![
+            named("PictureInPictureWindow", "16"),
+            named("TaskController", "16"),
+            named("basketCount", "16"),
+            named("Basket", "16"),
+            named("emptyBasket", "16"),
+            named("bask", "11"),
+        ];
+        let text = "const n = bask";
+        let kept = prepare_completions(items, &Rope::from(text), text.len(), true);
+        assert_eq!(
+            labels(&kept),
+            ["bask", "Basket", "basketCount", "emptyBasket"]
+        );
+        // pyright after `os.pa`: beginnings first, then the server's order.
+        let items = vec![
+            named("__package__", "14.9999.__package__"),
+            named("defpath", "12.9999.defpath"),
+            named("pathsep", "12.9999.pathsep"),
+            named("path", "12.9999.path"),
+            named("pardir", "12.9999.pardir"),
+            named("getpid", "12.9999.getpid"),
+        ];
+        let text = "os.pa";
+        let kept = prepare_completions(items.clone(), &Rope::from(text), text.len(), true);
+        assert_eq!(
+            labels(&kept),
+            ["pardir", "path", "pathsep", "__package__", "defpath"]
+        );
+        // Nothing typed yet: all of them, in the order the server wants.
+        let kept = prepare_completions(items, &Rope::from("os."), 3, true);
+        assert_eq!(kept.len(), 6);
+        assert_eq!(kept[0].label, "defpath");
+        // What is typed is measured from where the item's own edit begins.
+        let text = "$x = \\App\\Ent";
+        let qualified = |label: &str| lsp::CompletionItem {
+            text_edit: Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
+                range: lsp::Range::new(pos(0, 10), pos(0, 13)),
+                new_text: label.into(),
+            })),
+            ..named(label, label)
+        };
+        let items = vec![qualified("Entity\\OrderItem"), qualified("Entity\\Order")];
+        let kept = prepare_completions(items, &Rope::from(text), text.len(), true);
+        assert_eq!(labels(&kept), ["Entity\\Order", "Entity\\OrderItem"]);
+        // A server that names things its own way where more than a name
+        // is typed is not second-guessed...
+        let whole = |label: &str| lsp::CompletionItem {
+            text_edit: Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
+                range: lsp::Range::new(pos(0, 5), pos(0, 13)),
+                new_text: label.into(),
+            })),
+            ..named(label, label)
+        };
+        let kept = prepare_completions(
+            vec![whole("Order"), whole("OrderItem")],
+            &Rope::from(text),
+            text.len(),
+            true,
+        );
+        assert_eq!(kept.len(), 2);
+        // ...but a name that nothing fits has no completions.
+        let text = "const n = xyzq";
+        let items = vec![named("basketCount", "16"), named("Basket", "16")];
+        assert!(prepare_completions(items, &Rope::from(text), text.len(), true).is_empty());
+    }
+
+    #[test]
+    fn remembers_what_is_offered_without_its_import() {
+        let text = "fn main() {\n    let m = HashM\n}";
+        let cursor = text.find("HashM").unwrap() + 5;
+        let rope = Rope::from(text);
+        let with_edit = lsp::CompletionItem {
+            text_edit: Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
+                range: lsp::Range::new(pos(1, 12), pos(1, 17)),
+                new_text: "HashMap".into(),
+            })),
+            ..unimported("HashMap", "std::collections")
+        };
+        let inline = lsp::CompletionItem {
+            additional_text_edits: Some(vec![lsp::TextEdit {
+                range: lsp::Range::new(pos(0, 0), pos(0, 0)),
+                new_text: "use std::collections::HashSet;\n".into(),
+            }]),
+            ..unimported("HashSet", "std::collections")
+        };
+        let items = vec![with_edit, unimported("HashMapExt", "ext"), inline];
+        // A server that cannot be asked again: nothing to remember.
+        let (_, _, offered) = prepare_calls(items.clone(), &rope, cursor, true, false, false);
+        assert!(offered.is_empty());
+        let (prepared, _, offered) = prepare_calls(items, &rope, cursor, true, false, true);
+        let start = text.find("HashM").unwrap();
+        // With its own edit, with only a label, and not the one whose
+        // import came along.
+        let known: Vec<(usize, &str)> = offered
+            .iter()
+            .map(|o| (o.start, o.inserted.as_str()))
+            .collect();
+        assert_eq!(known, [(start, "HashMap"), (start, "HashMapExt")]);
+        // The item is kept as the server sent it.
+        assert!(offered[1].item.text_edit.is_none() && offered[1].item.data.is_some());
+        assert_eq!(
+            accept(text, &prepared[1]),
+            "fn main() {\n    let m = HashMapExt\n}"
+        );
+        assert_eq!(picked(&offered, start, "HashMap"), Some(0));
+        assert_eq!(picked(&offered, start, "HashMapExt"), Some(1));
+        assert_eq!(picked(&offered, start + 1, "HashMap"), None);
+        assert_eq!(picked(&offered, start, "HashM"), None);
+    }
+
+    #[test]
+    fn tells_apart_a_name_two_modules_export() {
+        let text = "const x = tot";
+        let rope = Rope::from(text);
+        let items = vec![
+            unimported("total", "./cart"),
+            unimported("total", "./basket"),
+            unimported("total", "./till"),
+        ];
+        let (prepared, _, offered) = prepare_calls(items, &rope, text.len(), true, false, true);
+        // Whichever is chosen, the text is the same...
+        for item in &prepared {
+            assert_eq!(accept(text, item), "const x = total");
+        }
+        // ...but each edit is its own, so the choice is known.
+        let start = text.find("tot").unwrap();
+        let chosen: Vec<Option<usize>> = [
+            (start, "total"),
+            (start - 1, " total"),
+            (start - 2, "= total"),
+        ]
+        .iter()
+        .map(|(start, inserted)| picked(&offered, *start, inserted))
+        .collect();
+        assert_eq!(chosen, [Some(0), Some(1), Some(2)]);
+        let sources: Vec<&str> = offered
+            .iter()
+            .map(|o| o.item.data.as_ref().unwrap()["source"].as_str().unwrap())
+            .collect();
+        assert_eq!(sources, ["./cart", "./basket", "./till"]);
+        // No room in front of the word: the two stay alike and neither is
+        // taken for chosen.
+        let rope = Rope::from("tot");
+        let items = vec![
+            unimported("total", "./cart"),
+            unimported("total", "./basket"),
+        ];
+        let (_, _, offered) = prepare_calls(items, &rope, 3, true, false, true);
+        assert_eq!(picked(&offered, 0, "total"), None);
+        // `$` in front of the word belongs to a name that begins with it.
+        let rope = Rope::from("x = $fo");
+        let (prepared, _, offered) = prepare_calls(
+            vec![unimported("$foo", "./jq")],
+            &rope,
+            7,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(accept("x = $fo", &prepared[0]), "x = $foo");
+        assert_eq!(
+            (offered[0].start, offered[0].inserted.as_str()),
+            (4, "$foo")
+        );
+    }
+
+    #[test]
+    fn the_caret_moves_with_what_is_added_above_it() {
+        // An import line at the top, 20 bytes long.
+        assert_eq!(shifted(50, &[(0..0, 20)]), 70);
+        // A replaced span before the caret, and one after it.
+        assert_eq!(shifted(50, &[(10..14, 1), (60..60, 9)]), 47);
+        assert_eq!(shifted(5, &[(5..5, 3)]), 8);
+        assert_eq!(shifted(5, &[]), 5);
+        let _ = Offered {
+            start: 0,
+            inserted: String::new(),
+            item: Default::default(),
+        };
+    }
+
     #[test]
     fn functions_get_parentheses() {
         let method = |label: &str, params: &str, kind| lsp::CompletionItem {
@@ -3762,9 +5267,15 @@ mod completion_tests {
             method("save", "()", lsp::CompletionItemKind::METHOD),
             method("total", "", lsp::CompletionItemKind::PROPERTY),
         ];
-        let text = "$o = Order::lo";
-        let (prepared, inside) =
-            prepare_calls(items.clone(), &Rope::from(text), text.len(), true, true);
+        let text = "$o = Order::";
+        let (prepared, inside, _) = prepare_calls(
+            items.clone(),
+            &Rope::from(text),
+            text.len(),
+            true,
+            true,
+            false,
+        );
         let new_texts: Vec<String> = prepared
             .iter()
             .map(|i| match &i.text_edit {
@@ -3780,13 +5291,14 @@ mod completion_tests {
         );
         // Not where parentheses follow already, nor in languages without them.
         let followed = "$o = Order::lo($id)";
-        let (prepared, inside) =
-            prepare_calls(items.clone(), &Rope::from(followed), 14, true, true);
+        let (prepared, inside, _) =
+            prepare_calls(items.clone(), &Rope::from(followed), 14, true, true, false);
         assert!(
             matches!(&prepared[0].text_edit, Some(lsp::CompletionTextEdit::Edit(e)) if e.new_text == "load")
                 && inside.is_empty()
         );
-        let (prepared, _) = prepare_calls(items, &Rope::from(text), text.len(), true, false);
+        let (prepared, _, _) =
+            prepare_calls(items, &Rope::from(text), text.len(), true, false, false);
         assert!(
             matches!(&prepared[0].text_edit, Some(lsp::CompletionTextEdit::Edit(e)) if e.new_text == "load")
         );

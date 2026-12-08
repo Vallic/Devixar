@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState, RopeExt as _};
+use gpui_kit::component::input::{Input, InputState, RopeExt as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{
@@ -23,9 +24,10 @@ use crate::docs::DocsPanel;
 use crate::editor::{EditorPane, EditorPaneEvent};
 use crate::git::{self, Branch};
 use crate::git_panel::{GitPanel, GitPanelEvent};
+use crate::locations_panel::{LocationsEvent, LocationsPanel, Mark, Place};
 use crate::lsp::LspStore;
 use crate::outline;
-use crate::project_panel::{ProjectPanel, ProjectPanelEvent};
+use crate::project_panel::{DraggedEntry, ProjectPanel, ProjectPanelEvent};
 use crate::run_context;
 use crate::search::{self, Pick, PickerItem};
 use crate::settings::{ProjectSession, Session, Settings};
@@ -52,8 +54,13 @@ actions!(
         NewTerminalOrAgent,
         GoToFile,
         RecentFiles,
+        SwitchFile,
         FindInFiles,
+        ReplaceInFiles,
+        PasteFromHistory,
+        InsertSnippet,
         FileStructure,
+        GoToSymbol,
         FindAction,
         RunTask,
         RerunTask,
@@ -73,7 +80,17 @@ actions!(
         OpenSettings,
         EditTasks,
         ToggleGit,
+        GitCommit,
+        GitPush,
+        GitPull,
+        ToggleProblems,
+        ToggleUsages,
         ShowShortcuts,
+        HideToolWindows,
+        SaveAs,
+        NewUntitledFile,
+        NewScratchFile,
+        ScratchFiles,
     ]
 );
 
@@ -101,8 +118,24 @@ pub fn init(cx: &mut App) {
             Some("SqlFile > Input"),
         ),
         KeyBinding::new("ctrl-e", RecentFiles, not_term),
+        KeyBinding::new("ctrl-tab", SwitchFile, not_term),
+        KeyBinding::new("ctrl-shift-f12", HideToolWindows, ws),
         KeyBinding::new("ctrl-shift-f", FindInFiles, not_term),
+        KeyBinding::new("ctrl-shift-r", ReplaceInFiles, not_term),
+        KeyBinding::new("ctrl-shift-v", PasteFromHistory, Some(crate::editor::TEXT)),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-j"
+            } else {
+                "ctrl-j"
+            },
+            InsertSnippet,
+            Some(crate::editor::TEXT),
+        ),
         KeyBinding::new("ctrl-f12", FileStructure, ws),
+        KeyBinding::new("ctrl-alt-shift-n", GoToSymbol, ws),
+        // Go to Class of the JetBrains keymap: the same list.
+        KeyBinding::new("ctrl-n", GoToSymbol, not_term),
         KeyBinding::new("ctrl-shift-a", FindAction, ws),
         KeyBinding::new("alt-shift-f10", RunTask, ws),
         KeyBinding::new("shift-f10", RerunTask, ws),
@@ -115,6 +148,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("alt-8", ToggleDocs, ws),
         KeyBinding::new("alt-f12", ToggleTerminal, ws),
         KeyBinding::new("alt-9", ToggleGit, ws),
+        KeyBinding::new("ctrl-k", GitCommit, not_term),
+        KeyBinding::new("ctrl-shift-k", GitPush, not_term),
+        KeyBinding::new("ctrl-t", GitPull, not_term),
+        KeyBinding::new("escape", FocusEditor, Some("GitPanel > Input")),
         // A picker: Terminal first (Enter), then the coding agents.
         KeyBinding::new("ctrl-shift-t", NewTerminalOrAgent, ws),
         KeyBinding::new("ctrl-=", ZoomIn, ws),
@@ -128,10 +165,13 @@ pub fn init(cx: &mut App) {
         // where it belongs to the shell or the agent running there.
         KeyBinding::new("escape", FocusEditor, Some("ProjectPanel")),
         KeyBinding::new("escape", FocusEditor, Some("GitPanel")),
+        KeyBinding::new("escape", FocusEditor, Some("Locations")),
+        KeyBinding::new("alt-6", ToggleProblems, ws),
         KeyBinding::new("escape", FocusEditor, Some("DocsPanel")),
         KeyBinding::new("escape", FocusEditor, Some("DocsPanel > Input")),
         KeyBinding::new("escape", FocusEditor, Some("Debugger")),
         KeyBinding::new("ctrl-alt-s", OpenSettings, ws),
+        KeyBinding::new("ctrl-alt-shift-insert", NewScratchFile, ws),
         KeyBinding::new("f1", ShowShortcuts, ws),
     ]);
 }
@@ -144,6 +184,8 @@ enum BottomTool {
     Terminal,
     Git,
     Debug,
+    Problems,
+    Usages,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -190,6 +232,10 @@ pub struct Workspace {
     /// to stop its language servers.
     idle_servers: Task<()>,
     git_panel: Entity<GitPanel>,
+    /// What the language servers report, and the usages found last.
+    problems_panel: Entity<LocationsPanel>,
+    usages_panel: Entity<LocationsPanel>,
+    problems_refresh: Task<()>,
     debugger: Entity<Debugger>,
     /// Local and remote branches, for the branch menu.
     branches: Rc<Vec<Branch>>,
@@ -202,7 +248,12 @@ pub struct Workspace {
     tasks: Rc<Vec<TaskDef>>,
     last_task: Option<TaskDef>,
     branch: Option<SharedString>,
+    /// The current branch's commits not pushed and not pulled: "↑1 ↓7".
+    branch_sync: Option<SharedString>,
     message: Option<SharedString>,
+    /// The tool windows Hide All Tool Windows closed (left, right, bottom):
+    /// the next press opens them again.
+    hidden_tools: Option<(bool, Option<RightTool>, bool)>,
     focus_handle: FocusHandle,
     _watcher: Option<notify::RecommendedWatcher>,
     /// Preview in Browser's web server, started the first time.
@@ -227,8 +278,123 @@ impl EventEmitter<WorkspaceEvent> for Workspace {}
 
 /// The Rollback dialog's list of files: a row's height, and how many rows
 /// show before it scrolls.
+/// How long a lost focus is left alone: a closing dialog returns it itself after
+/// its quarter-second fade.
+const FOCUS_RECOVERY: Duration = Duration::from_millis(400);
+
 const ROLLBACK_ROW: f32 = 26.;
 const ROLLBACK_ROWS: usize = 10;
+
+/// A dialog's list of files, each with a checkbox, a note on the right
+/// and All / None under it. `rows` are relative paths and their notes.
+fn file_choices(
+    id: &'static str,
+    rows: Rc<Vec<(String, String)>>,
+    chosen: Rc<std::cell::RefCell<Vec<bool>>>,
+    scroll: &UniformListScrollHandle,
+    cx: &App,
+) -> Div {
+    use gpui_kit::component::checkbox::Checkbox;
+    let muted = cx.theme().muted_foreground;
+    let total = rows.len();
+    let count = chosen.borrow().iter().filter(|c| **c).count();
+    let set_all = |to: bool| {
+        let chosen = chosen.clone();
+        move |_: &ClickEvent, window: &mut Window, _: &mut App| {
+            chosen.borrow_mut().fill(to);
+            window.refresh();
+        }
+    };
+    let list = uniform_list(SharedString::from(format!("{id}-files")), total, {
+        let chosen = chosen.clone();
+        move |range: std::ops::Range<usize>, _, cx| {
+            let muted = cx.theme().muted_foreground;
+            range
+                .filter_map(|ix| {
+                    let (path, note) = rows.get(ix)?;
+                    let (folder, file) = match path.rsplit_once('/') {
+                        Some((folder, file)) => (folder, file),
+                        None => ("", path.as_str()),
+                    };
+                    let ticked = chosen.borrow().get(ix).copied().unwrap_or(false);
+                    let chosen = chosen.clone();
+                    Some(
+                        h_flex().h(px(ROLLBACK_ROW)).w_full().px_0p5().child(
+                            Checkbox::new((SharedString::from(format!("{id}-file")), ix))
+                                .w_full()
+                                .small()
+                                .checked(ticked)
+                                .on_click(move |checked, window, _| {
+                                    if let Some(one) = chosen.borrow_mut().get_mut(ix) {
+                                        *one = *checked;
+                                    }
+                                    window.refresh();
+                                })
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .text_sm()
+                                        .child(div().flex_none().child(file.to_string()))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(muted)
+                                                .child(folder.to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .pr_3()
+                                                .text_color(muted)
+                                                .child(note.clone()),
+                                        ),
+                                ),
+                        ),
+                    )
+                })
+                .collect()
+        }
+    })
+    .track_scroll(scroll)
+    .size_full();
+    // The list first: the keyboard starts on its first file (Tab moves on,
+    // Space ticks), not on a button.
+    v_flex()
+        .gap_1()
+        .child(
+            div()
+                .h(px(ROLLBACK_ROW * total.min(ROLLBACK_ROWS) as f32))
+                .child(crate::scrollbar::list(list, scroll)),
+        )
+        .child(
+            h_flex()
+                .justify_between()
+                .text_sm()
+                .text_color(muted)
+                .child(format!("{count} of {total} selected"))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new(SharedString::from(format!("{id}-all")))
+                                .ghost()
+                                .xsmall()
+                                .label("All")
+                                .on_click(set_all(true)),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("{id}-none")))
+                                .ghost()
+                                .xsmall()
+                                .label("None")
+                                .on_click(set_all(false)),
+                        ),
+                ),
+        )
+}
 
 impl Focusable for Workspace {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -256,11 +422,28 @@ impl Workspace {
         let containers = cx.new(|cx| crate::containers::ContainersPanel::new(root.clone(), cx));
         let databases = cx.new(|cx| crate::databases::DatabasesPanel::new(root.clone(), cx));
         let lsp = cx.new(|cx| LspStore::new(root.clone(), cx));
-        let git_panel = cx.new(|cx| GitPanel::new(root.clone(), cx));
+        let git_panel = cx.new(|cx| GitPanel::new(root.clone(), window, cx));
+        let problems_panel = cx.new(|cx| {
+            LocationsPanel::new(
+                "Problems",
+                "The language servers report no errors or warnings. They report on the files that are open, and Rust's and Go's on the whole project.",
+                root.clone(),
+                cx,
+            )
+        });
+        let usages_panel = cx.new(|cx| {
+            LocationsPanel::new(
+                "Usages",
+                "Find Usages (Alt+F7) lists here where the name at the caret is used.",
+                root.clone(),
+                cx,
+            )
+        });
         let tree_search =
             cx.new(|cx| crate::tree_search::TreeSearch::new(root.clone(), window, cx));
-        let debugger = cx.new(|cx| Debugger::new(root.clone(), window, cx));
-        debugger::load_breakpoints(&root, &saved.breakpoints, cx);
+        let watches = saved.watches.clone();
+        let debugger = cx.new(|cx| Debugger::new(root.clone(), watches, window, cx));
+        debugger::load_breakpoints(&root, &saved.breakpoints, &saved.breakpoint_details, cx);
 
         let mut subscriptions = vec![
             cx.subscribe_in(
@@ -278,6 +461,19 @@ impl Workspace {
                         }
                         TreeSearchEvent::Cleared => cx.notify(),
                         TreeSearchEvent::GoToFile(query) => this.go_to_file(query, window, cx),
+                        TreeSearchEvent::Replace {
+                            query,
+                            options,
+                            mask,
+                            replacement,
+                        } => this.replace_in_files(
+                            query.clone(),
+                            *options,
+                            mask.clone(),
+                            replacement.clone(),
+                            window,
+                            cx,
+                        ),
                     }
                 },
             ),
@@ -288,11 +484,22 @@ impl Workspace {
                 window,
                 |this, _, event: &GitPanelEvent, window, cx| match event {
                     GitPanelEvent::OpenFile(path) => this.open_file(path, window, cx),
+                    GitPanelEvent::Resolve(path) => {
+                        this.resolve_conflicts(path.clone(), window, cx)
+                    }
                     GitPanelEvent::Hide => {
                         this.bottom_open = false;
                         this.focus_editor(window, cx);
                         cx.notify();
                     }
+                    GitPanelEvent::Stage { paths, stage } => {
+                        this.git_index(paths.clone(), *stage, window, cx)
+                    }
+                    GitPanelEvent::Commit {
+                        message,
+                        amend,
+                        push,
+                    } => this.git_commit(message.clone(), *amend, *push, window, cx),
                 },
             ),
             // Going to the terminal, where tools and agents read the files.
@@ -324,6 +531,16 @@ impl Workspace {
                         command,
                         code,
                     } => this.task_finished(name.to_string(), command.clone(), *code, window, cx),
+                    TerminalPanelEvent::OpenFile { path, line, column } => {
+                        match line {
+                            Some(line) => {
+                                let column = column.map_or(0, |column| column.saturating_sub(1));
+                                this.open_at(path, line.saturating_sub(1), column, window, cx)
+                            }
+                            None => this.open_file(path, window, cx),
+                        }
+                        this.focus_editor(window, cx);
+                    }
                 },
             ),
             cx.subscribe_in(
@@ -381,6 +598,11 @@ impl Workspace {
                 window,
                 |this, _, event: &crate::lsp::LspEvent, _, cx| this.lsp_event(event, cx),
             ),
+            cx.subscribe(&lsp, |this, _, _: &crate::lsp::DiagnosticsChanged, cx| {
+                this.problems_changed(cx)
+            }),
+            cx.subscribe_in(&problems_panel, window, Self::on_locations_event),
+            cx.subscribe_in(&usages_panel, window, Self::on_locations_event),
             cx.observe_global::<crate::update::Updater>(|this, cx| this.update_notice(cx)),
             // Save when switching to another app.
             cx.observe_window_activation(window, |this, window, cx| {
@@ -392,9 +614,15 @@ impl Workspace {
                 // Back from the terminal or another app: git may have moved on.
                 if window.is_window_active() {
                     this.refresh_git(cx);
+                } else {
+                    // Nobody is looking: the moment to tidy up.
+                    crate::memory::hand_back_soon(cx);
                 }
                 this.watch_idle_servers(window, cx);
             }),
+            // What had the focus can be gone when a dialog or a menu closes; with
+            // no focus, no shortcut works until a click.
+            cx.on_focus_lost(window, |this, window, cx| this.recover_focus(window, cx)),
             cx.on_app_quit(|this, cx| {
                 this.save_session(cx);
                 async {}
@@ -402,13 +630,39 @@ impl Workspace {
         ];
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            weak.update(cx, |this, cx| {
-                this.editor
-                    .update(cx, |editor, cx| editor.save_all(window, cx));
-                this.save_session(cx);
-            })
-            .ok();
-            true
+            let busy = weak
+                .update(cx, |this, cx| this.terminal.read(cx).busy_tabs(cx))
+                .unwrap_or_default();
+            let save = {
+                let weak = weak.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    weak.update(cx, |this, cx| {
+                        this.editor
+                            .update(cx, |editor, cx| editor.save_all(window, cx));
+                        this.save_session(cx);
+                    })
+                    .ok();
+                }
+            };
+            if busy.is_empty() {
+                save(window, cx);
+                return true;
+            }
+            // Asked already: the question is open.
+            if window.has_active_dialog(cx) {
+                return false;
+            }
+            window.activate_window();
+            let save = Rc::new(save);
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let save = save.clone();
+                busy_alert(alert, &busy, "Close Window").on_ok(move |_, window, cx| {
+                    save(window, cx);
+                    window.remove_window();
+                    true
+                })
+            });
+            false
         });
         subscriptions.push(cx.observe(&lsp, |_, _, cx| cx.notify()));
         let _ = &notifications;
@@ -428,6 +682,12 @@ impl Workspace {
                     cx.notify();
                 }
                 DebuggerEvent::Notify(message) => window.push_notification(message.clone(), cx),
+                DebuggerEvent::Watches(watches) => {
+                    let watches = watches.clone();
+                    let mut session = Session::load();
+                    session.update_project(&this.root, |project| project.watches = watches);
+                    session.save();
+                }
             },
         ));
         subscriptions.push(cx.observe_global_in::<Settings>(window, Self::apply_settings));
@@ -449,6 +709,9 @@ impl Workspace {
             lsp,
             idle_servers: Task::ready(()),
             git_panel,
+            problems_panel,
+            usages_panel,
+            problems_refresh: Task::ready(()),
             debugger,
             tree_search,
             branches: Rc::new(Vec::new()),
@@ -461,7 +724,9 @@ impl Workspace {
             tasks: Rc::new(Vec::new()),
             last_task: None,
             branch: read_branch(&root).map(Into::into),
+            branch_sync: None,
             message: None,
+            hidden_tools: None,
             focus_handle: cx.focus_handle(),
             _watcher: None,
             preview: None,
@@ -481,7 +746,9 @@ impl Workspace {
             this.watch_idle_servers(window, cx)
         });
 
-        // Restore the open files.
+        // Restore the open files, each where it was left.
+        this.editor
+            .update(cx, |editor, _| editor.set_places(saved.places.clone()));
         for file in &saved.open_files {
             if file.exists() {
                 this.editor.update(cx, |editor, cx| {
@@ -494,6 +761,16 @@ impl Workspace {
                 editor.open(active, window, cx);
             });
         }
+        // Reopening the session's files is not a path Navigate Back goes along.
+        this.editor.update(cx, |editor, cx| {
+            editor.restore_split(
+                saved.split.as_deref(),
+                &saved.split_files,
+                saved.split_shown.as_deref(),
+                cx,
+            );
+            editor.clear_history()
+        });
 
         this.terminal.update(cx, |terminal, cx| {
             terminal.new_terminal(None, None, None, window, cx);
@@ -521,12 +798,20 @@ impl Workspace {
         if !git::is_repo(&root) {
             return;
         }
-        let work = cx.background_spawn(async move { git::branches(&root) });
+        let work = cx.background_spawn(async move { (git::branches(&root), git::head_oid(&root)) });
         self._background.push(cx.spawn(async move |this, cx| {
-            if let Ok(branches) = work.await {
+            let (branches, head) = work.await;
+            // A commit, a switch or a pull moved HEAD: the gutter's marks
+            // compare with it.
+            _ = this.update(cx, |this, cx| {
+                this.editor
+                    .update(cx, |editor, cx| editor.set_git_head(head, cx));
+            });
+            if let Ok(branches) = branches {
                 _ = this.update(cx, |this, cx| {
                     if let Some(current) = branches.iter().find(|b| b.current) {
                         this.branch = Some(current.name.clone().into());
+                        this.branch_sync = sync_label(git::ahead_behind(&current.track));
                     }
                     this.branches = Rc::new(branches);
                     cx.notify();
@@ -657,89 +942,11 @@ impl Workspace {
                         .child(div().truncate().child(c.path.clone()))
                 }));
             } else {
-                let set_all = |to: bool| {
-                    let chosen = chosen.clone();
-                    move |_: &ClickEvent, window: &mut Window, _: &mut App| {
-                        chosen.borrow_mut().fill(to);
-                        window.refresh();
-                    }
-                };
-                let rows = uniform_list("rollback-files", total, {
-                    let (targets, chosen) = (targets.clone(), chosen.clone());
-                    move |range: std::ops::Range<usize>, _, cx| {
-                        let muted = cx.theme().muted_foreground;
-                        range
-                            .filter_map(|ix| {
-                                let change = targets.get(ix)?;
-                                let (folder, file) = match change.path.rsplit_once('/') {
-                                    Some((folder, file)) => (folder, file),
-                                    None => ("", change.path.as_str()),
-                                };
-                                let ticked = chosen.borrow().get(ix).copied().unwrap_or(false);
-                                let chosen = chosen.clone();
-                                Some(
-                                    h_flex().h(px(ROLLBACK_ROW)).w_full().px_0p5().child(
-                                        Checkbox::new(("rollback-file", ix))
-                                            .w_full()
-                                            .small()
-                                            .checked(ticked)
-                                            .on_click(move |checked, window, _| {
-                                                if let Some(one) = chosen.borrow_mut().get_mut(ix) {
-                                                    *one = *checked;
-                                                }
-                                                window.refresh();
-                                            })
-                                            .child(
-                                                h_flex()
-                                                    .w_full()
-                                                    .gap_2()
-                                                    .text_sm()
-                                                    .child(div().flex_none().child(file.to_string()))
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_color(muted)
-                                                            .child(folder.to_string()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_none()
-                                                            .pr_3()
-                                                            .text_color(muted)
-                                                            .child(what(change)),
-                                                    ),
-                                            ),
-                                    ),
-                                )
-                            })
-                            .collect()
-                    }
-                })
-                .track_scroll(&scroll)
-                .size_full();
-                // The list first: the keyboard starts on its first file
-                // (Tab moves on, Space ticks), not on a button.
-                body = body
-                    .child(
-                        div()
-                            .h(px(ROLLBACK_ROW * total.min(ROLLBACK_ROWS) as f32))
-                            .child(crate::scrollbar::list(rows, &scroll)),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(format!("{count} of {total} selected"))
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .child(Button::new("rollback-all").ghost().xsmall().label("All").on_click(set_all(true)))
-                                    .child(Button::new("rollback-none").ghost().xsmall().label("None").on_click(set_all(false))),
-                            ),
-                    );
+                let rows: Vec<(String, String)> = targets
+                    .iter()
+                    .map(|c| (c.path.clone(), what(c).to_string()))
+                    .collect();
+                body = body.child(file_choices("rollback", Rc::new(rows), chosen.clone(), &scroll, cx));
             }
             if untracked > 0 {
                 body = body.child(div().pt_1().text_xs().text_color(muted).child(if untracked == 1 {
@@ -803,6 +1010,242 @@ impl Workspace {
                     true
                 })
         });
+    }
+
+    /// Replace All in the Search tool window: saves the open files, lists
+    /// the files with matches to choose from, then replaces. An open file
+    /// changes in its tab (Ctrl+Z undoes), a closed one on disk after its
+    /// content went to Local History.
+    fn replace_in_files(
+        &mut self,
+        query: String,
+        options: search::FindOptions,
+        mask: String,
+        replacement: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(regex) = search::build_regex(&query, options) else {
+            window.push_notification("The search is not a valid regular expression.", cx);
+            return;
+        };
+        let mask = match search::parse_mask(&self.root, &mask) {
+            Ok(mask) => mask,
+            Err(err) => {
+                window.push_notification(err, cx);
+                return;
+            }
+        };
+        // What is searched is the files on disk: they hold the tabs' text.
+        self.editor.update(cx, |editor, cx| {
+            editor.autosave(crate::editor::SaveKind::Auto, window, cx)
+        });
+        let root = self.root.clone();
+        let expand = options.regex;
+        let work = cx.background_spawn({
+            let (regex, replacement) = (regex.clone(), replacement.clone());
+            async move {
+                search::replace_targets(
+                    &root,
+                    &regex,
+                    &replacement,
+                    expand,
+                    options.include_ignored,
+                    mask.as_ref(),
+                )
+            }
+        });
+        self._background
+            .push(cx.spawn_in(window, async move |this, cx| {
+                let (targets, skipped) = work.await;
+                _ = this.update_in(cx, |ws, window, cx| {
+                    ws.confirm_replace(
+                        query,
+                        replacement,
+                        regex,
+                        expand,
+                        targets,
+                        skipped,
+                        window,
+                        cx,
+                    )
+                });
+            }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn confirm_replace(
+        &mut self,
+        query: String,
+        replacement: String,
+        regex: regex::Regex,
+        expand: bool,
+        targets: Vec<search::ReplaceTarget>,
+        skipped: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let skipped_note = match skipped {
+            0 => String::new(),
+            1 => " 1 file with matches is too large or not UTF-8 and stays as it is.".to_string(),
+            n => {
+                format!(" {n} files with matches are too large or not UTF-8 and stay as they are.")
+            }
+        };
+        if targets.is_empty() {
+            window.push_notification(format!("Nothing to replace.{skipped_note}"), cx);
+            return;
+        }
+        let rows: Vec<(String, String)> = targets
+            .iter()
+            .map(|t| (t.rel.clone(), format!("{}×", t.count)))
+            .collect();
+        let rows = Rc::new(rows);
+        let targets = Rc::new(targets);
+        let chosen = Rc::new(std::cell::RefCell::new(vec![true; targets.len()]));
+        let scroll = UniformListScrollHandle::new();
+        let this = cx.entity().downgrade();
+        let shown = |text: &str| -> String {
+            let line = text.lines().next().unwrap_or("");
+            if line.chars().count() > 40 {
+                format!("{}…", line.chars().take(40).collect::<String>())
+            } else {
+                line.to_string()
+            }
+        };
+        let (query, with) = (shown(&query), shown(&replacement));
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let total: usize = targets
+                .iter()
+                .zip(chosen.borrow().iter())
+                .filter(|(_, on)| **on)
+                .map(|(t, _)| t.count)
+                .sum();
+            let files = chosen.borrow().iter().filter(|c| **c).count();
+            let title = format!(
+                "Replace “{query}” with “{with}”: {total} occurrence{} in {files} file{}?",
+                if total == 1 { "" } else { "s" },
+                if files == 1 { "" } else { "s" },
+            );
+            let (targets, chosen, this, regex, replacement) = (
+                targets.clone(),
+                chosen.clone(),
+                this.clone(),
+                regex.clone(),
+                replacement.clone(),
+            );
+            alert
+                .width(px(560.))
+                .title(title)
+                .description(format!(
+                    "Open files change in their tab, where Ctrl+Z undoes it. The others change on disk; their current content is kept in Local History.{skipped_note}"
+                ))
+                .child(file_choices("replace", rows.clone(), chosen.clone(), &scroll, cx))
+                .confirm()
+                .ok_text("Replace")
+                .on_ok(move |_, window, cx| {
+                    let picked: Vec<search::ReplaceTarget> = targets
+                        .iter()
+                        .zip(chosen.borrow().iter())
+                        .filter(|(_, on)| **on)
+                        .map(|(t, _)| t.clone())
+                        .collect();
+                    if picked.is_empty() {
+                        window.push_notification("No file is selected.", cx);
+                        return false;
+                    }
+                    let (regex, replacement) = (regex.clone(), replacement.clone());
+                    _ = this.update(cx, |ws, cx| {
+                        ws.apply_replace(picked, regex, replacement, expand, window, cx)
+                    });
+                    true
+                })
+        });
+    }
+
+    fn apply_replace(
+        &mut self,
+        targets: Vec<search::ReplaceTarget>,
+        regex: regex::Regex,
+        replacement: String,
+        expand: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open = self.editor.read(cx).open_paths();
+        let (in_tabs, on_disk): (Vec<_>, Vec<_>) =
+            targets.into_iter().partition(|t| open.contains(&t.path));
+        // The tabs were saved: Local History gets what is on disk now.
+        self.record_history(in_tabs.iter().map(|t| t.path.clone()).collect(), cx);
+        let (mut files, mut count, mut failed) = (0usize, 0usize, 0usize);
+        for target in &in_tabs {
+            let found = std::cell::Cell::new(0);
+            let changed = self.editor.update(cx, |editor, cx| {
+                editor.replace_in_open(
+                    &target.path,
+                    |text| {
+                        let (text, n) =
+                            search::replace_in_text(text, &regex, &replacement, expand)?;
+                        found.set(n);
+                        Some(text)
+                    },
+                    window,
+                    cx,
+                )
+            });
+            match changed {
+                Some(true) => {
+                    files += 1;
+                    count += found.get();
+                }
+                Some(false) => {}
+                None => failed += 1,
+            }
+        }
+        let root = self.root.clone();
+        let days = Settings::global(cx).local_history_days.max(1);
+        let work = cx.background_spawn(async move {
+            let (mut files, mut count, mut failed) = (0usize, 0usize, 0usize);
+            for target in on_disk {
+                crate::local_history::record(&root, &target.path, days);
+                let Ok(text) = std::fs::read_to_string(&target.path) else {
+                    failed += 1;
+                    continue;
+                };
+                let Some((text, n)) = search::replace_in_text(&text, &regex, &replacement, expand)
+                else {
+                    continue;
+                };
+                if std::fs::write(&target.path, text).is_err() {
+                    failed += 1;
+                    continue;
+                }
+                files += 1;
+                count += n;
+            }
+            (files, count, failed)
+        });
+        self._background
+            .push(cx.spawn_in(window, async move |this, cx| {
+                let (disk_files, disk_count, disk_failed) = work.await;
+                _ = this.update_in(cx, |ws, window, cx| {
+                    let (files, count, failed) =
+                        (files + disk_files, count + disk_count, failed + disk_failed);
+                    let mut note = format!(
+                        "Replaced {count} occurrence{} in {files} file{}.",
+                        if count == 1 { "" } else { "s" },
+                        if files == 1 { "" } else { "s" },
+                    );
+                    if failed > 0 {
+                        note.push_str(&format!(
+                            " {failed} file{} could not be changed.",
+                            if failed == 1 { "" } else { "s" }
+                        ));
+                    }
+                    window.push_notification(note, cx);
+                    ws.tree_search.update(cx, |search, cx| search.rerun(cx));
+                });
+            }));
     }
 
     /// Get from Branch: pick a branch, then replace the file or folder with
@@ -903,6 +1346,202 @@ impl Workspace {
     }
 
     /// Annotate with Git Blame. `line` is the 0-based line to show first.
+    fn resolve_active_conflicts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.text_tab(window, cx).map(|tab| tab.path.clone()) {
+            self.resolve_conflicts(path, window, cx);
+        }
+    }
+
+    /// The merge conflicts of a file, side by side: a side (or both) for
+    /// each, then Apply writes the result and marks the file resolved
+    /// (`git add`). The open tab's text is used, unsaved edits included.
+    fn resolve_conflicts(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let rel = self.rel_name(&path);
+        let open = self
+            .editor
+            .read(cx)
+            .tabs()
+            .iter()
+            .find(|tab| tab.path == path)
+            .map(|tab| tab.text(cx));
+        let text = match open {
+            Some(text) => text,
+            None => match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(err) => {
+                    window.push_notification(format!("Could not read {rel}: {err}"), cx);
+                    return;
+                }
+            },
+        };
+        let workspace = cx.entity().downgrade();
+        let target = path.clone();
+        let on_apply: crate::diff_view::OnResolved = Rc::new(move |text, window, cx| {
+            let target = target.clone();
+            _ = workspace.update(cx, |this, cx| {
+                this.apply_resolution(target, text, window, cx)
+            });
+        });
+        if !crate::diff_view::open_conflicts(rel.clone(), &text, on_apply, window, cx) {
+            window.push_notification(
+                format!("{rel} has no conflict markers left. Mark it resolved in the Git tool window (✓) when it is ready."),
+                cx,
+            );
+        }
+    }
+
+    fn apply_resolution(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Saved at once: git reads the file right after.
+        let in_tab = self.editor.update(cx, |editor, cx| {
+            editor.replace_and_save(&path, &text, window, cx)
+        });
+        let rel = self.rel_name(&path);
+        if in_tab == Some(false) {
+            return;
+        }
+        if in_tab.is_none() {
+            if self
+                .editor
+                .read(cx)
+                .tabs()
+                .iter()
+                .any(|tab| tab.path == path)
+            {
+                window.push_notification(
+                    format!("{rel} changed on disk while open: reload it, then resolve again."),
+                    cx,
+                );
+                return;
+            }
+            let days = Settings::global(cx).local_history_days;
+            crate::local_history::record(&self.root, &path, days);
+            if let Err(err) = std::fs::write(&path, &text) {
+                window.push_notification(format!("Could not write {rel}: {err}"), cx);
+                return;
+            }
+        }
+        let Some((top, repo_rel)) = Self::repo_path(&path) else {
+            self.editor.update(cx, |editor, cx| {
+                editor.autosave(crate::editor::SaveKind::Auto, window, cx)
+            });
+            return;
+        };
+        self.run_git(
+            "Marking as resolved",
+            move |_| git::stage(&top, &[repo_rel]),
+            window,
+            cx,
+        );
+    }
+
+    /// The open file (or its selection) against the clipboard's text.
+    fn compare_with_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.text_tab(window, cx) else {
+            return;
+        };
+        let (path, state) = (tab.path.clone(), tab.state.clone());
+        let name = self.rel_name(&path);
+        let state = state.read(cx);
+        let selected = state.selected_value();
+        let (mine, what) = if selected.is_empty() {
+            (state.value().to_string(), "File")
+        } else {
+            (selected.to_string(), "Selection")
+        };
+        let Some(clipboard) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|text| !text.is_empty())
+        else {
+            window.push_notification("The clipboard holds no text.", cx);
+            return;
+        };
+        let title = format!("Clipboard ↔ {what}: {name}");
+        self.compare_texts(title, name, clipboard, mine, window, cx);
+    }
+
+    fn on_compare_with_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.text_tab(window, cx).is_none() {
+            return;
+        }
+        let workspace = cx.entity().downgrade();
+        let on_pick: search::OnPick = Rc::new(move |pick, _, window, cx| {
+            let path = match pick {
+                Pick::File(path) | Pick::Location { path, .. } => path,
+                _ => return,
+            };
+            _ = workspace.update(cx, |this, cx| this.compare_with_path(path, window, cx));
+        });
+        self.pick_file("Compare with File", "", on_pick, window, cx);
+    }
+
+    /// The open file against another one, as it is on disk.
+    fn compare_with_path(&mut self, other: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.text_tab(window, cx) else {
+            return;
+        };
+        let (path, state) = (tab.path.clone(), tab.state.clone());
+        let name = self.rel_name(&path);
+        let mine = state.read(cx).value().to_string();
+        let other_name = self.rel_name(&other);
+        let title = format!("{other_name} ↔ {name}");
+        let work = cx.background_spawn(async move {
+            let meta = std::fs::metadata(&other).map_err(|err| err.to_string())?;
+            if meta.len() > crate::editor::LARGE_FILE {
+                return Err(format!("{other_name} is too large to compare."));
+            }
+            let theirs = std::fs::read_to_string(&other)
+                .map_err(|_| format!("{other_name} is not a text file in UTF-8."))?;
+            Ok(crate::diff_view::patch_of(&name, &theirs, &mine))
+        });
+        Self::show_patch(title, work, window, cx);
+    }
+
+    /// Two texts, compared in the background, then shown in the diff dialog.
+    fn compare_texts(
+        &mut self,
+        title: String,
+        name: String,
+        old: String,
+        new: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let work =
+            cx.background_spawn(async move { Ok(crate::diff_view::patch_of(&name, &old, &new)) });
+        Self::show_patch(title, work, window, cx);
+    }
+
+    fn show_patch(
+        title: String,
+        work: Task<Result<String, String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |_, cx| {
+            let result = work.await;
+            _ = cx.update(|window, cx| match result {
+                Ok(patch) => crate::diff_view::open(title, &patch, window, cx),
+                Err(err) => window.push_notification(err, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// A path as the project names it.
+    fn rel_name(&self, path: &Path) -> String {
+        path.strip_prefix(&self.root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+
     fn show_git_blame(
         &mut self,
         path: PathBuf,
@@ -937,6 +1576,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.run_git_then(what, f, |_, _, _, _| {}, window, cx);
+    }
+
+    /// [`Self::run_git`], then `then` with whether git succeeded.
+    fn run_git_then(
+        &mut self,
+        what: &'static str,
+        f: impl FnOnce(&Path) -> Result<String, String> + Send + 'static,
+        then: impl FnOnce(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.editor.update(cx, |editor, cx| {
             editor.autosave(crate::editor::SaveKind::Auto, window, cx)
         });
@@ -949,6 +1600,7 @@ impl Workspace {
                 let result = work.await;
                 _ = this.update_in(cx, |this, window, cx| {
                     this.message = None;
+                    let ok = result.is_ok();
                     match result {
                         Ok(message) => {
                             if !message.is_empty() {
@@ -957,12 +1609,117 @@ impl Workspace {
                         }
                         Err(err) => window.push_notification(format!("{what} failed: {err}"), cx),
                     }
+                    then(this, ok, window, cx);
                     this.refresh_git(cx);
                     this.reload_tasks(cx);
                     this.project.update(cx, |project, cx| project.refresh(cx));
                     cx.notify();
                 });
             }));
+    }
+
+    /// A checkbox of the Git tool window: stage or unstage, saved first.
+    fn git_index(
+        &mut self,
+        paths: Vec<String>,
+        stage: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |editor, cx| {
+            editor.autosave(crate::editor::SaveKind::Auto, window, cx)
+        });
+        let root = self.root.clone();
+        let work = cx.background_spawn(async move {
+            // `git status` names files from the repository's top folder,
+            // which is above the project when it is a part of a repository.
+            let top = git::toplevel(&root).unwrap_or(root);
+            if stage {
+                git::stage(&top, &paths)
+            } else {
+                git::unstage(&top, &paths)
+            }
+        });
+        self._background
+            .push(cx.spawn_in(window, async move |this, cx| {
+                let result = work.await;
+                _ = this.update_in(cx, |this, window, cx| {
+                    if let Err(err) = result {
+                        window.push_notification(format!("Git: {err}"), cx);
+                    }
+                    this.git_panel
+                        .update(cx, |panel, cx| panel.finished(false, window, cx));
+                    this.refresh_tree_git(cx);
+                });
+            }));
+    }
+
+    fn git_commit(
+        &mut self,
+        message: String,
+        amend: bool,
+        push: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_git_then(
+            if amend { "Amending" } else { "Committing" },
+            move |root| git::commit(root, &message, amend),
+            move |this, ok, window, cx| {
+                this.git_panel
+                    .update(cx, |panel, cx| panel.finished(ok, window, cx));
+                if ok && push {
+                    this.git_push(window, cx);
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Push and Pull run in a terminal tab: passwords, key passphrases and
+    /// host-key questions are asked there, and Ctrl+C stops them.
+    fn git_terminal(
+        &mut self,
+        name: &str,
+        command: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |editor, cx| {
+            editor.autosave(crate::editor::SaveKind::Auto, window, cx)
+        });
+        let root = self.root.clone();
+        self.bottom_open = true;
+        self.bottom_tool = BottomTool::Terminal;
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.run_task(name, command, Some(root), window, cx)
+        });
+        cx.notify();
+    }
+
+    fn git_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let command = git::push_command(self.branches.iter().find(|b| b.current));
+        self.git_terminal("Git: Push", command, window, cx);
+    }
+
+    fn on_git_push(&mut self, _: &GitPush, window: &mut Window, cx: &mut Context<Self>) {
+        self.git_push(window, cx);
+    }
+
+    fn on_git_pull(&mut self, _: &GitPull, window: &mut Window, cx: &mut Context<Self>) {
+        self.git_terminal("Git: Pull", "git pull", window, cx);
+    }
+
+    /// Ctrl+K: the Git tool window, with the commit message to write.
+    fn on_git_commit(&mut self, _: &GitCommit, window: &mut Window, cx: &mut Context<Self>) {
+        self.bottom_open = true;
+        self.bottom_tool = BottomTool::Git;
+        self.git_panel.update(cx, |panel, cx| {
+            panel.refresh(cx);
+            panel.focus_message(window, cx);
+        });
+        cx.notify();
     }
 
     fn switch_branch(&mut self, branch: Branch, window: &mut Window, cx: &mut Context<Self>) {
@@ -978,7 +1735,7 @@ impl Workspace {
 
     fn on_new_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("feature/name"));
-        input.update(cx, |state, cx| state.focus(window, cx));
+        let field = input.clone();
         let this = cx.entity().downgrade();
         let submit = {
             let input = input.clone();
@@ -998,17 +1755,8 @@ impl Workspace {
                 true
             }
         };
-        let subscription = cx.subscribe_in(&input, window, {
-            let submit = submit.clone();
-            move |_, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event
-                    && submit(window, cx)
-                {
-                    window.close_dialog(cx);
-                }
-            }
-        });
-        self._subscriptions.push(subscription);
+        // Enter in the field confirms through the dialog, whose own Enter is
+        // its OK button: see `ProjectPanel::prompt_name`.
         let from = self.branch.clone().unwrap_or_default();
         window.open_dialog(cx, move |dialog, _, _| {
             let submit = submit.clone();
@@ -1022,6 +1770,9 @@ impl Workspace {
                         .on_ok(move |_, window, cx| submit(window, cx)),
                 )
         });
+        // After the dialog is open: it gives the focus back, on closing, to what
+        // had it when it opened, which must not be its own field.
+        field.update(cx, |state, cx| state.focus(window, cx));
     }
 
     fn on_pick_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1119,7 +1870,10 @@ impl Workspace {
         let this = this.clone();
         Some(
             Button::new("branch-menu")
-                .label(branch)
+                .label(match &self.branch_sync {
+                    Some(sync) => format!("{branch}  {sync}"),
+                    None => branch.to_string(),
+                })
                 .icon(IconName::GitBranch)
                 .ghost()
                 .small()
@@ -1134,6 +1888,15 @@ impl Workspace {
                         }))
                         .item(menu_item(&this, "Search Branches…", |ws, w, cx| {
                             ws.on_pick_branch(w, cx)
+                        }))
+                        .item(menu_item(&this, "Commit…  (Ctrl+K)", |ws, w, cx| {
+                            ws.on_git_commit(&GitCommit, w, cx)
+                        }))
+                        .item(menu_item(&this, "Pull  (Ctrl+T)", |ws, w, cx| {
+                            ws.on_git_pull(&GitPull, w, cx)
+                        }))
+                        .item(menu_item(&this, "Push  (Ctrl+Shift+K)", |ws, w, cx| {
+                            ws.git_push(w, cx)
                         }))
                         .item(menu_item(&this, "Fetch", |ws, w, cx| {
                             ws.run_git("Fetching", git::fetch, w, cx)
@@ -1263,15 +2026,127 @@ impl Workspace {
         cx.notify();
     }
 
+    /// A place chosen in the Problems or the Usages list.
+    fn on_locations_event(
+        &mut self,
+        _: &Entity<LocationsPanel>,
+        event: &LocationsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            LocationsEvent::Open { path, line, column } => {
+                self.open_at(&path.clone(), *line, *column, window, cx)
+            }
+            LocationsEvent::Hide => {
+                self.bottom_open = false;
+                self.focus_editor(window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// The servers reported something else: the Problems list follows,
+    /// once they have gone quiet for a moment (a check reports in bursts).
+    fn problems_changed(&mut self, cx: &mut Context<Self>) {
+        self.problems_refresh = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            _ = this.update(cx, |this, cx| this.show_problems(cx));
+        });
+    }
+
+    fn show_problems(&mut self, cx: &mut Context<Self>) {
+        let problems = self.lsp.read(cx).problems();
+        let errors = problems.iter().filter(|p| p.error).count();
+        let mut files: Vec<&Path> = problems.iter().map(|p| p.path.as_path()).collect();
+        files.dedup();
+        let count = |n: usize, one: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            n => Some(format!("{n} {one}s")),
+        };
+        let found: Vec<String> = [
+            count(errors, "error"),
+            count(problems.len() - errors, "warning"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let title = match count(files.len(), "file") {
+            Some(files) => format!("{} in {files}", found.join(", ")),
+            None => String::new(),
+        };
+        let places = problems
+            .into_iter()
+            .map(|problem| Place {
+                path: problem.path,
+                line: problem.line,
+                column: problem.column,
+                text: problem.message,
+                mark: if problem.error {
+                    Mark::Error
+                } else {
+                    Mark::Warning
+                },
+            })
+            .collect();
+        self.problems_panel
+            .update(cx, |panel, cx| panel.set(title, places, cx));
+    }
+
+    /// Shows a list of the bottom area with the keyboard in it, or hides
+    /// it when it has the keyboard already.
+    fn toggle_locations(&mut self, tool: BottomTool, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = match tool {
+            BottomTool::Usages => self.usages_panel.clone(),
+            _ => self.problems_panel.clone(),
+        };
+        let focused = panel.focus_handle(cx).contains_focused(window, cx);
+        if self.bottom_open && self.bottom_tool == tool && focused {
+            self.bottom_open = false;
+            self.focus_editor(window, cx);
+        } else {
+            self.bottom_open = true;
+            self.bottom_tool = tool;
+            if tool == BottomTool::Problems {
+                self.show_problems(cx);
+            }
+            panel.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_toggle_problems(
+        &mut self,
+        _: &ToggleProblems,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_locations(BottomTool::Problems, window, cx);
+    }
+
+    fn on_toggle_usages(&mut self, _: &ToggleUsages, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_locations(BottomTool::Usages, window, cx);
+    }
+
     fn save_session(&self, cx: &App) {
         let editor = self.editor.read(cx);
+        let (split, split_files, split_shown) = editor.split_state();
         let mut session = Session::load();
         session.remember(ProjectSession {
+            split,
+            split_files,
+            split_shown,
             root: self.root.clone(),
             open_files: editor.open_paths(),
             active_file: editor.active_path().map(Path::to_path_buf),
             expanded_dirs: self.project.read(cx).expanded_dirs(),
             breakpoints: debugger::saved_breakpoints(&self.root, cx),
+            breakpoint_details: debugger::saved_details(&self.root, cx),
+            watches: self.debugger.read(cx).watches(),
+            places: editor.places(cx),
             ..Default::default()
         });
         session.save();
@@ -1281,8 +2156,12 @@ impl Workspace {
     fn breakpoints_changed(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.debugger.read(cx).breakpoints_changed(path, cx);
         let breakpoints = debugger::saved_breakpoints(&self.root, cx);
+        let details = debugger::saved_details(&self.root, cx);
         let mut session = Session::load();
-        session.update_project(&self.root, |project| project.breakpoints = breakpoints);
+        session.update_project(&self.root, |project| {
+            project.breakpoints = breakpoints;
+            project.breakpoint_details = details;
+        });
         session.save();
     }
 
@@ -1369,6 +2248,60 @@ impl Workspace {
         self.breakpoints_changed(&path, cx);
     }
 
+    /// Ctrl+Shift+F8: the condition, hit count and log message of the
+    /// breakpoint on the cursor's line (adding one when there is none).
+    fn on_edit_breakpoint(
+        &mut self,
+        _: &debugger::EditBreakpoint,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.editor.read(cx).active_tab() else {
+            return;
+        };
+        let path = tab.path.clone();
+        let row = tab.state.read(cx).cursor_position().line;
+        let workspace = cx.entity().downgrade();
+        let changed = path.clone();
+        debugger::edit_breakpoint(path, row, window, cx, move |_, cx| {
+            _ = workspace.update(cx, |this, cx| this.breakpoints_changed(&changed, cx));
+        });
+    }
+
+    /// The selection, or the expression at the caret, becomes a watch in
+    /// the Debug window.
+    fn on_add_to_watches(
+        &mut self,
+        _: &debugger::AddToWatches,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.text_tab(window, cx).map(|tab| tab.state.clone()) else {
+            return;
+        };
+        let state = state.read(cx);
+        let selected = state.selected_value().trim().to_string();
+        let expression = if !selected.is_empty() && selected.len() <= 1000 {
+            Some(selected)
+        } else {
+            let text = state.text();
+            let cursor = state.cursor();
+            let row = text.offset_to_position(cursor).line as usize;
+            let start = text.line_start_offset(row);
+            let line = text.slice(start..text.line_end_offset(row)).to_string();
+            debugger::expression_at(&line, cursor - start)
+        };
+        let Some(expression) = expression else {
+            window.push_notification("Put the caret on a variable, or select an expression.", cx);
+            return;
+        };
+        self.debugger
+            .update(cx, |debugger, cx| debugger.add_watch(expression, cx));
+        self.bottom_open = true;
+        self.bottom_tool = BottomTool::Debug;
+        cx.notify();
+    }
+
     fn on_toggle_debug_window(
         &mut self,
         _: &debugger::ToggleDebugWindow,
@@ -1421,6 +2354,12 @@ impl Workspace {
 
     /// This window shows `root` instead of its project.
     fn replace_project(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.when_terminals_idle("Open Project", window, cx, move |ws, window, cx| {
+            ws.replace_project_now(root.clone(), window, cx)
+        });
+    }
+
+    fn replace_project_now(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.editor
             .update(cx, |editor, cx| editor.save_all(window, cx));
         self.save_session(cx);
@@ -1495,7 +2434,60 @@ impl Workspace {
             ProjectPanelEvent::FilesChanged => {
                 self.rescan_files(cx);
             }
+            ProjectPanelEvent::Rename { from, to } => {
+                self.rename_path(from.clone(), to.clone(), window, cx)
+            }
         }
+    }
+
+    /// Renames or moves a file or folder: the language servers change what
+    /// names it first, and its open tabs follow it.
+    fn rename_path(
+        &mut self,
+        from: PathBuf,
+        to: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = self
+            .lsp
+            .update(cx, |lsp, cx| lsp.rename_file(from.clone(), to.clone(), cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            _ = this.update_in(cx, |ws, window, cx| match result {
+                Ok(summary) => {
+                    let open = ws.editor.read(cx).open_paths();
+                    ws.editor.update(cx, |editor, cx| {
+                        for path in open {
+                            if let Some(new) = crate::project_panel::moved(&path, &from, &to) {
+                                editor.file_renamed(&path, &new, window, cx);
+                            }
+                        }
+                    });
+                    ws.project
+                        .update(cx, |project, cx| project.renamed(&from, &to, cx));
+                    if summary.edits > 0 {
+                        window.push_notification(
+                            format!(
+                                "Renamed, and {} change{} in {} file{} that name it.",
+                                summary.edits,
+                                if summary.edits == 1 { "" } else { "s" },
+                                summary.files,
+                                if summary.files == 1 { "" } else { "s" }
+                            ),
+                            cx,
+                        );
+                    }
+                }
+                Err(err) => {
+                    window.push_notification(format!("Could not rename: {err}"), cx);
+                    ws.project.update(cx, |project, cx| {
+                        project.refresh_paths(&[from.clone(), to.clone()], cx)
+                    });
+                }
+            });
+        })
+        .detach();
     }
 
     fn on_editor_event(
@@ -1508,11 +2500,19 @@ impl Workspace {
         match event {
             EditorPaneEvent::ActiveChanged => {
                 self.active_changed(window, cx);
+                if Settings::global(cx).select_opened_file
+                    && let Some(path) = self.editor.read(cx).active_path().map(Path::to_path_buf)
+                {
+                    self.project
+                        .update(cx, |project, cx| project.follow(&path, cx));
+                }
                 self.save_session(cx);
             }
             EditorPaneEvent::BreakpointsChanged(path) => {
                 self.breakpoints_changed(&path.clone(), cx)
             }
+            EditorPaneEvent::FormatAndSave(id) => self.format_and_save(*id, window, cx),
+            EditorPaneEvent::SaveAs(id) => self.save_as(*id, window, cx),
             EditorPaneEvent::Opened(id) => {
                 let id = *id;
                 let editor = self.editor.clone();
@@ -1574,6 +2574,12 @@ impl Workspace {
                 let theme_file = saved
                     .as_ref()
                     .is_some_and(|p| p.starts_with(crate::themes::themes_dir()));
+                if saved.as_deref() == Some(crate::snippet::path().as_path()) {
+                    let problems = crate::snippet::load(cx);
+                    if !problems.is_empty() {
+                        window.push_notification(problems.join("\n"), cx);
+                    }
+                }
                 if saved.as_deref() == Some(crate::keymap::keymap_path().as_path()) {
                     let problems = crate::keymap::apply(cx);
                     if !problems.is_empty() {
@@ -1590,6 +2596,7 @@ impl Workspace {
                 let path = path.clone();
                 self.lsp.update(cx, |lsp, cx| lsp.did_close(&path, cx));
                 self.save_session(cx);
+                crate::memory::hand_back_soon(cx);
             }
             EditorPaneEvent::RevealInProject(path) => {
                 self.left_open = true;
@@ -1703,6 +2710,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         use crate::notifications::{Level, Notice, NoticeAction};
+        // A push or pull moved the branch, or its upstream.
+        if name.starts_with("Git: ") {
+            self.refresh_git(cx);
+        }
         let key = format!("task:{name}");
         if code == 0 {
             self.notifications
@@ -1831,7 +2842,7 @@ impl Workspace {
             editor.autosave(crate::editor::SaveKind::Auto, window, cx)
         });
         if !serve {
-            crate::platform::open(&path);
+            cx.open_with_system(&path);
             return;
         }
         if self.preview.is_none() {
@@ -1844,9 +2855,9 @@ impl Workspace {
             }
         }
         match self.preview.as_ref().and_then(|server| server.url(&path)) {
-            Some(url) => crate::platform::open(url),
+            Some(url) => cx.open_url(&url),
             // Outside the project, or hidden: only as a file.
-            None => crate::platform::open(&path),
+            None => cx.open_with_system(&path),
         }
     }
 
@@ -2018,6 +3029,28 @@ impl Workspace {
         self.schemas.as_ref()?.find(&rel).map(|e| e.name.clone())
     }
 
+    /// Files or a folder dropped on the window, from a file manager: the
+    /// files open in tabs, a folder opens as a project (after the files: in
+    /// this window it replaces the workspace).
+    fn on_drop_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let (files, folder) = split_drop(paths);
+        if files.len() > MAX_DROPPED_FILES {
+            window.push_notification(
+                format!(
+                    "Opened the first {MAX_DROPPED_FILES} of the {} files dropped.",
+                    files.len()
+                ),
+                cx,
+            );
+        }
+        for file in files.iter().take(MAX_DROPPED_FILES) {
+            self.open_file(file, window, cx);
+        }
+        if let Some(folder) = folder {
+            self.open_project(folder, window, cx);
+        }
+    }
+
     pub fn open_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |editor, cx| {
             editor.open(path, window, cx);
@@ -2037,9 +3070,46 @@ impl Workspace {
         });
     }
 
+    /// Opens a file in the editor group beside the active one, at a line
+    /// when one is given.
+    fn open_beside(
+        &mut self,
+        path: &Path,
+        at: Option<(u32, u32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |editor, cx| {
+            editor.open_beside(path, window, cx);
+            if let Some((line, column)) = at {
+                editor.open_at(path, line, column, window, cx);
+            }
+        });
+    }
+
     fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = self.editor.focus_handle(cx);
         handle.focus(window, cx);
+    }
+
+    /// Gives the keyboard focus to the editor when the window is left with none.
+    ///
+    /// A closing dialog hands the focus back itself, to where it was (the terminal,
+    /// say), once it has faded out: so this waits for that, and acts only when the
+    /// focus is still nowhere.
+    fn recover_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(FOCUS_RECOVERY).await;
+            _ = this.update_in(cx, |this, window, cx| {
+                let placed = this.focus_handle.contains_focused(window, cx)
+                    || window.has_active_dialog(cx)
+                    || window.has_active_sheet(cx);
+                if !placed {
+                    this.focus_editor(window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     // ------------------------------------------------------ file system
@@ -2108,7 +3178,7 @@ impl Workspace {
             );
             for path in event.paths {
                 if path.starts_with(&git_dir) {
-                    branch_changed |= path.ends_with("HEAD");
+                    branch_changed |= moves_branches(path.strip_prefix(&git_dir).unwrap_or(&path));
                     git_changed |= !path.starts_with(git_dir.join("objects"));
                     continue;
                 }
@@ -2150,6 +3220,13 @@ impl Workspace {
             })
             .cloned()
             .collect();
+        // To the language servers: what changed of the project's files.
+        let contents: Vec<(PathBuf, lsp_types::FileChangeType)> = history
+            .iter()
+            .filter(|path| path.is_file())
+            .map(|path| (path.clone(), lsp_types::FileChangeType::CHANGED))
+            .collect();
+        self.lsp.read(cx).files_changed(&contents);
         self.record_history(history, cx);
         self.editor.update(cx, |editor, cx| {
             for path in &changed {
@@ -2219,16 +3296,35 @@ impl Workspace {
 
     fn rescan_files(&mut self, cx: &mut Context<Self>) {
         let root = self.root.clone();
+        let old = self.files.clone();
         self.scan = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(200))
                 .await;
-            let files = Arc::new(
-                cx.background_spawn(async move { search::scan_files(&root) })
-                    .await,
-            );
-            _ = this.update(cx, |this, _| {
+            let (files, changes) = cx
+                .background_spawn(async move {
+                    let files = search::scan_files(&root, false);
+                    // Files created and deleted, for the language servers;
+                    // the first reading has nothing to compare with.
+                    let changes =
+                        if old.is_empty() {
+                            Vec::new()
+                        } else {
+                            let (created, deleted) = search::added_and_removed(&old, &files);
+                            created
+                                .into_iter()
+                                .map(|rel| (root.join(rel), lsp_types::FileChangeType::CREATED))
+                                .chain(deleted.into_iter().map(|rel| {
+                                    (root.join(rel), lsp_types::FileChangeType::DELETED)
+                                }))
+                                .collect()
+                        };
+                    (Arc::new(files), changes)
+                })
+                .await;
+            _ = this.update(cx, |this, cx| {
                 this.files = files;
+                this.lsp.read(cx).files_changed(&changes);
             });
         });
     }
@@ -2504,10 +3600,36 @@ impl Workspace {
     }
 
     fn close_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor
-            .update(cx, |editor, cx| editor.save_all(window, cx));
-        self.save_session(cx);
-        cx.emit(WorkspaceEvent::CloseProject);
+        self.when_terminals_idle("Close Project", window, cx, |ws, window, cx| {
+            ws.editor
+                .update(cx, |editor, cx| editor.save_all(window, cx));
+            ws.save_session(cx);
+            cx.emit(WorkspaceEvent::CloseProject);
+        });
+    }
+
+    /// Does `proceed` now, or, when programs still run in the terminal,
+    /// once it is confirmed that they may end. `what` names the button.
+    fn when_terminals_idle(
+        &mut self,
+        what: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        proceed: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let busy = self.terminal.read(cx).busy_tabs(cx);
+        if busy.is_empty() {
+            proceed(self, window, cx);
+            return;
+        }
+        let (weak, proceed) = (cx.entity().downgrade(), Rc::new(proceed));
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (weak, proceed) = (weak.clone(), proceed.clone());
+            busy_alert(alert, &busy, what).on_ok(move |_, window, cx| {
+                _ = weak.update(cx, |ws, cx| proceed(ws, window, cx));
+                true
+            })
+        });
     }
 
     fn on_edit_tasks(&mut self, _: &EditTasks, window: &mut Window, cx: &mut Context<Self>) {
@@ -2523,8 +3645,15 @@ impl Workspace {
 
     fn on_pick(&self, cx: &mut Context<Self>) -> search::OnPick {
         let this = cx.entity().downgrade();
-        Rc::new(move |pick, _secondary, window, cx| {
-            _ = this.update(cx, |this, cx| this.handle_pick(pick, window, cx));
+        Rc::new(move |pick, secondary, window, cx| {
+            _ = this.update(cx, |this, cx| match pick {
+                // Ctrl+Enter, or a click with Ctrl: beside the file shown.
+                Pick::File(path) if secondary => this.open_beside(&path, None, window, cx),
+                Pick::Location { path, line, column } if secondary => {
+                    this.open_beside(&path, Some((line, column)), window, cx)
+                }
+                pick => this.handle_pick(pick, window, cx),
+            });
         })
     }
 
@@ -2582,6 +3711,350 @@ impl Workspace {
                 }
                 self.reload_settings(window, cx);
             }
+            Pick::Encoding { encoding, save } => self.editor.update(cx, |editor, cx| {
+                if save {
+                    editor.save_with_encoding(encoding, window, cx)
+                } else {
+                    editor.reopen_with_encoding(encoding, window, cx)
+                }
+            }),
+            Pick::LineEndings(crlf) => self
+                .editor
+                .update(cx, |editor, cx| editor.set_line_endings(crlf, window, cx)),
+            Pick::Language(id) => self
+                .editor
+                .update(cx, |editor, cx| editor.set_language(id.as_deref(), cx)),
+            Pick::NewScratch(extension) => self.new_scratch("scratch", &extension, window, cx),
+            Pick::Paste(ix) => self.paste_from_history(ix, window, cx),
+            Pick::Snippet(prefix) => self
+                .editor
+                .update(cx, |editor, cx| editor.insert_snippet(&prefix, window, cx)),
+        }
+    }
+
+    // ------------------------------------------------- what a file is
+
+    /// The picker's rows for `choices`, the one in use marked.
+    fn choice_items<T: PartialEq>(
+        choices: Vec<(String, String, T)>,
+        current: Option<&T>,
+        pick: impl Fn(T) -> Pick,
+    ) -> Vec<PickerItem> {
+        choices
+            .into_iter()
+            .map(|(label, detail, value)| PickerItem {
+                label: if current == Some(&value) {
+                    format!("{label}  ✓").into()
+                } else {
+                    label.into()
+                },
+                detail: detail.into(),
+                highlights: Vec::new(),
+                pick: pick(value),
+            })
+            .collect()
+    }
+
+    /// The active text file's tab, or a word that there is none.
+    fn text_tab<'a>(
+        &self,
+        window: &mut Window,
+        cx: &'a mut App,
+    ) -> Option<&'a crate::editor::EditorTab> {
+        if self
+            .editor
+            .read(cx)
+            .active_tab()
+            .is_none_or(|tab| tab.image_only)
+        {
+            window.push_notification("Open a text file first.", cx);
+            return None;
+        }
+        self.editor.read(cx).active_tab()
+    }
+
+    /// Reopen with Encoding and Save with Encoding: the encodings to pick.
+    fn pick_encoding(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::editor::encoding::FileEncoding;
+        let Some(tab) = self.text_tab(window, cx) else {
+            return;
+        };
+        let current = tab.encoding;
+        let choices = FileEncoding::choices()
+            .into_iter()
+            .filter(|(_, encoding)| save || !encoding.is_marked_utf8())
+            .map(|(label, encoding)| (label.to_string(), String::new(), encoding))
+            .collect();
+        let mut items = Self::choice_items(choices, Some(&current), |encoding| Pick::Encoding {
+            encoding,
+            save,
+        });
+        items.push(PickerItem {
+            label: if save {
+                "Read the file in another encoding instead…"
+            } else {
+                "Save the file in another encoding instead…"
+            }
+            .into(),
+            detail: "".into(),
+            highlights: Vec::new(),
+            pick: Pick::Action(if save {
+                "reopen-with-encoding"
+            } else {
+                "save-with-encoding"
+            }),
+        });
+        search::open_picker(
+            if save {
+                "Save with Encoding"
+            } else {
+                "Reopen with Encoding"
+            },
+            "Encoding",
+            "",
+            filtered_source(items),
+            self.on_pick(cx),
+            window,
+            cx,
+        );
+    }
+
+    fn pick_line_endings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.text_tab(window, cx) else {
+            return;
+        };
+        let current = tab.crlf;
+        let choices = vec![
+            ("LF".to_string(), "Linux, macOS, git".to_string(), false),
+            ("CRLF".to_string(), "Windows".to_string(), true),
+        ];
+        let items = Self::choice_items(choices, Some(&current), Pick::LineEndings);
+        search::open_picker(
+            "Line Endings",
+            "LF or CRLF",
+            "",
+            filtered_source(items),
+            self.on_pick(cx),
+            window,
+            cx,
+        );
+    }
+
+    fn pick_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.text_tab(window, cx) else {
+            return;
+        };
+        let current = tab.language.as_ref().map(|language| language.id.clone());
+        let path = tab.path.clone();
+        let by_name = crate::languages::Languages::global(cx)
+            .for_path(&path)
+            .map_or("Plain Text".to_string(), |l| l.display_name().to_string());
+        let mut choices: Vec<(String, String, Option<String>)> =
+            crate::languages::Languages::global(cx)
+                .all()
+                .iter()
+                .map(|language| {
+                    (
+                        language.display_name().to_string(),
+                        extensions_note(language),
+                        Some(language.id.clone()),
+                    )
+                })
+                .collect();
+        choices.sort_by_key(|(name, _, _)| name.to_lowercase());
+        let mut items = vec![PickerItem {
+            label: format!("By the file's name: {by_name}").into(),
+            detail: "".into(),
+            highlights: Vec::new(),
+            pick: Pick::Language(None),
+        }];
+        items.extend(Self::choice_items(choices, Some(&current), Pick::Language));
+        search::open_picker(
+            "Language of This File",
+            "Language",
+            "",
+            filtered_source(items),
+            self.on_pick(cx),
+            window,
+            cx,
+        );
+    }
+
+    // ------------------------------------------- scratch files, Save As
+
+    fn on_new_untitled_file(
+        &mut self,
+        _: &NewUntitledFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_scratch("untitled", "txt", window, cx);
+    }
+
+    fn new_scratch(
+        &mut self,
+        stem: &str,
+        extension: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match crate::scratch::create(stem, extension) {
+            Ok(path) => self.open_file(&path, window, cx),
+            Err(err) => window.push_notification(format!("Could not make the file: {err}"), cx),
+        }
+    }
+
+    /// New Scratch File: asks for the language, the active file's first.
+    fn on_new_scratch_file(
+        &mut self,
+        _: &NewScratchFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let here = self
+            .editor
+            .read(cx)
+            .active_tab()
+            .and_then(|tab| tab.language.as_ref().map(|language| language.id.clone()));
+        let mut languages: Vec<(bool, String, String)> = crate::languages::Languages::global(cx)
+            .all()
+            .iter()
+            .filter_map(|language| {
+                let extension = language.extensions.first()?;
+                Some((
+                    Some(&language.id) != here.as_ref(),
+                    language.display_name().to_string(),
+                    extension.clone(),
+                ))
+            })
+            .collect();
+        languages.push((true, "Plain Text".to_string(), "txt".to_string()));
+        languages.sort_by_key(|(other, name, _)| (*other, name.to_lowercase()));
+        let items: Vec<PickerItem> = languages
+            .into_iter()
+            .map(|(_, name, extension)| PickerItem {
+                label: name.into(),
+                detail: format!("scratch.{extension}").into(),
+                highlights: Vec::new(),
+                pick: Pick::NewScratch(extension),
+            })
+            .collect();
+        search::open_picker(
+            "New Scratch File",
+            "Language",
+            "",
+            filtered_source(items),
+            self.on_pick(cx),
+            window,
+            cx,
+        );
+    }
+
+    /// Scratch Files: the files kept outside projects, the latest first.
+    fn on_scratch_files(&mut self, _: &ScratchFiles, window: &mut Window, cx: &mut Context<Self>) {
+        let files = crate::scratch::list();
+        if files.is_empty() {
+            window.push_notification("No scratch files yet: New Scratch File makes one.", cx);
+            return;
+        }
+        let items: Vec<PickerItem> = files
+            .into_iter()
+            .map(|path| PickerItem {
+                label: path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default()
+                    .into(),
+                detail: std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|since| git::ago(since.as_secs() as i64))
+                    .unwrap_or_default()
+                    .into(),
+                highlights: Vec::new(),
+                pick: Pick::File(path),
+            })
+            .collect();
+        search::open_picker(
+            "Scratch Files",
+            "File name",
+            "",
+            filtered_source(items),
+            self.on_pick(cx),
+            window,
+            cx,
+        );
+    }
+
+    fn on_save_as(&mut self, _: &SaveAs, window: &mut Window, cx: &mut Context<Self>) {
+        match self.editor.read(cx).active_tab().map(|tab| tab.id) {
+            Some(id) => self.save_as(id, window, cx),
+            None => window.push_notification("Open a file first.", cx),
+        }
+    }
+
+    /// Save As: asks where the tab's file goes, in the system's dialog, or
+    /// in a field where there is none.
+    fn save_as(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.tab_path(id, cx) else {
+            return;
+        };
+        // A scratch file's own folder is not where it is wanted.
+        let dir = path
+            .parent()
+            .filter(|_| !crate::scratch::is_scratch(&path))
+            .unwrap_or(&self.root)
+            .to_path_buf();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let chosen = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            let chosen = chosen.await;
+            _ = this.update_in(cx, |this, window, cx| match chosen {
+                Ok(Ok(Some(new))) => this.save_tab_as(id, &new, window, cx),
+                Ok(Ok(None)) => {}
+                _ => this.type_save_as(id, dir.join(name), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn type_save_as(
+        &mut self,
+        id: u64,
+        suggested: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity().downgrade();
+        let root = self.root.clone();
+        search::prompt_text(
+            "Save As",
+            suggested.to_string_lossy().to_string(),
+            window,
+            cx,
+            move |value, window, cx| {
+                let new = typed_path(&root, &value);
+                // After the dialog has closed: it takes the focus back.
+                let this = this.clone();
+                window.defer(cx, move |window, cx| {
+                    _ = this.update(cx, |this, cx| this.save_tab_as(id, &new, window, cx));
+                });
+                true
+            },
+        );
+    }
+
+    fn save_tab_as(&mut self, id: u64, new: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = self
+            .editor
+            .update(cx, |editor, cx| editor.save_as(id, new, window, cx));
+        if saved {
+            self.project.update(cx, |project, cx| project.refresh(cx));
+            self.focus_editor(window, cx);
         }
     }
 
@@ -2591,29 +4064,59 @@ impl Workspace {
 
     /// Go to File, starting with `query`.
     fn go_to_file(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let on_pick = self.on_pick(cx);
+        self.pick_file("Go to File", query, on_pick, window, cx);
+    }
+
+    /// The Go to File list, for any use of the file picked.
+    fn pick_file(
+        &mut self,
+        title: &'static str,
+        query: &str,
+        on_pick: search::OnPick,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let files = self.files.clone();
         let root = self.root.clone();
         let recent = self.recent_items(cx);
-        let source: search::Source = Rc::new(move |query: String, cx: &mut App| {
-            if query.trim().is_empty() {
-                return Task::ready(recent.clone());
+        let include = Rc::new(std::cell::Cell::new(false));
+        // With the ignored files: read once, when first asked for, and
+        // kept only while the picker is open.
+        let all: Arc<std::sync::OnceLock<Arc<Vec<String>>>> = Arc::default();
+        let source: search::Source = Rc::new({
+            let include = include.clone();
+            move |query: String, cx: &mut App| {
+                if query.trim().is_empty() {
+                    return Task::ready(recent.clone());
+                }
+                let (files, all, include) = (files.clone(), all.clone(), include.get());
+                let root = root.clone();
+                cx.background_spawn(async move {
+                    let files = if include {
+                        all.get_or_init(|| Arc::new(search::scan_files(&root, true)))
+                            .clone()
+                    } else {
+                        files
+                    };
+                    let (line, column) = search::parse_line_suffix(&query);
+                    search::fuzzy_files(&files, &query, 100)
+                        .into_iter()
+                        .map(|(rel, hl)| search::file_item(&root, &rel, hl, line, column))
+                        .collect()
+                })
             }
-            let files = files.clone();
-            let root = root.clone();
-            cx.background_spawn(async move {
-                let (line, column) = search::parse_line_suffix(&query);
-                search::fuzzy_files(&files, &query, 100)
-                    .into_iter()
-                    .map(|(rel, hl)| search::file_item(&root, &rel, hl, line, column))
-                    .collect()
-            })
         });
-        search::open_picker(
-            "Go to File",
+        search::open_picker_with(
+            title,
             "File name, path or file:line",
             query,
             source,
-            self.on_pick(cx),
+            on_pick,
+            Some(search::PickerToggle {
+                label: "Include ignored files",
+                on: include,
+            }),
             window,
             cx,
         );
@@ -2635,6 +4138,20 @@ impl Workspace {
                 search::file_item(&self.root, &rel, Vec::new(), None, None)
             })
             .collect()
+    }
+
+    /// Ctrl+Tab: a quick press goes back to the file used before; held,
+    /// it lists the recent ones.
+    fn on_switch_file(&mut self, _: &SwitchFile, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.recent_items(cx);
+        search::open_switcher(
+            "Switch File",
+            "Filter recent files",
+            filtered_source(items),
+            self.on_pick(cx),
+            window,
+            cx,
+        );
     }
 
     fn on_recent_files(&mut self, _: &RecentFiles, window: &mut Window, cx: &mut Context<Self>) {
@@ -2662,6 +4179,144 @@ impl Workspace {
         self.find_in(self.root.clone(), selection, window, cx);
     }
 
+    /// Ctrl+Shift+V: the texts copied or cut lately, to paste one.
+    fn on_paste_from_history(
+        &mut self,
+        _: &PasteFromHistory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.text_tab(window, cx).is_none() {
+            return;
+        }
+        let entries = cx
+            .try_global::<crate::clipboard_history::ClipboardHistory>()
+            .map(|history| history.entries().to_vec())
+            .unwrap_or_default();
+        if entries.is_empty() {
+            window.push_notification(
+                "Nothing copied yet: texts you copy or cut in the editor show here.",
+                cx,
+            );
+            return;
+        }
+        let items = entries
+            .iter()
+            .enumerate()
+            .map(|(ix, text)| {
+                let (label, detail) = crate::clipboard_history::label(text);
+                PickerItem {
+                    label: label.into(),
+                    detail: detail.into(),
+                    highlights: Vec::new(),
+                    pick: Pick::Paste(ix),
+                }
+            })
+            .collect();
+        search::open_picker(
+            "Paste from History",
+            "Copied text",
+            "",
+            filtered_source(items),
+            self.on_pick(cx),
+            window,
+            cx,
+        );
+    }
+
+    /// The snippets of the open file's language, to insert one at the caret.
+    fn on_insert_snippet(
+        &mut self,
+        _: &InsertSnippet,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.text_tab(window, cx) else {
+            return;
+        };
+        let language = tab
+            .language
+            .as_ref()
+            .map(|l| l.id.clone())
+            .unwrap_or_default();
+        let snippets = cx
+            .try_global::<crate::snippet::Library>()
+            .map(|library| library.all(&language))
+            .unwrap_or_default();
+        if snippets.is_empty() {
+            window.push_notification(
+                "No snippets for this language. Add some in snippets.toml (Find Action: Edit snippets.toml).",
+                cx,
+            );
+            return;
+        }
+        let items = snippets
+            .into_iter()
+            .map(|(prefix, def)| PickerItem {
+                label: prefix.clone().into(),
+                detail: def.description.into(),
+                highlights: Vec::new(),
+                pick: Pick::Snippet(prefix),
+            })
+            .collect();
+        search::open_picker(
+            "Insert Snippet",
+            "Type a prefix or description; Tab after a prefix in the editor does the same",
+            "",
+            filtered_source(items),
+            self.on_pick(cx),
+            window,
+            cx,
+        );
+    }
+
+    fn paste_from_history(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx
+            .try_global::<crate::clipboard_history::ClipboardHistory>()
+            .and_then(|history| history.entries().get(ix).cloned())
+        else {
+            return;
+        };
+        let Some(tab) = self.text_tab(window, cx) else {
+            return;
+        };
+        if tab.read_only {
+            window.push_notification("This file is read-only.", cx);
+            return;
+        }
+        let state = tab.state.clone();
+        // It is the clipboard again, and first in the list.
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        crate::clipboard_history::record(cx);
+        state.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.replace(text, window, cx);
+        });
+    }
+
+    /// The Search tool window with its Replace row; a selection in the
+    /// editor becomes what to look for.
+    fn on_replace_in_files(
+        &mut self,
+        _: &ReplaceInFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selection = self
+            .editor
+            .read(cx)
+            .active_tab()
+            .map(|tab| tab.state.read(cx).selected_value().to_string())
+            .filter(|s| !s.is_empty() && !s.contains('\n'));
+        self.open_search(window, cx);
+        self.tree_search.update(cx, |search, cx| {
+            if let Some(selection) = selection {
+                search.set_query(&selection, window, cx);
+            }
+            search.show_replace(window, cx);
+        });
+    }
+
     fn find_in(
         &mut self,
         scope: PathBuf,
@@ -2669,13 +4324,23 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let source = search::find_source(self.root.clone(), scope, search::FindOptions::default());
-        search::open_picker(
+        let include = Rc::new(std::cell::Cell::new(false));
+        let source = search::find_source(
+            self.root.clone(),
+            scope,
+            search::FindOptions::default(),
+            include.clone(),
+        );
+        search::open_picker_with(
             "Find in Files",
             "Text to find (re: for regex, w: for whole words)",
             &query,
             source,
             self.on_pick(cx),
+            Some(search::PickerToggle {
+                label: "Include ignored files",
+                on: include,
+            }),
             window,
             cx,
         );
@@ -2730,6 +4395,67 @@ impl Workspace {
         search::open_picker(
             "File Structure",
             "Filter symbols",
+            "",
+            source,
+            self.on_pick(cx),
+            window,
+            cx,
+        );
+    }
+
+    /// Go to Symbol: a class, function or method of the whole project by
+    /// name. The running language servers are asked; where none knows,
+    /// the project's files are read once for as long as the list is open.
+    fn on_go_to_symbol(&mut self, _: &GoToSymbol, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::symbols::{self, ProjectSymbol};
+        let (lsp, root, files) = (self.lsp.clone(), self.root.clone(), self.files.clone());
+        let languages = crate::languages::Languages::global(cx).clone();
+        let index: Arc<std::sync::OnceLock<Arc<Vec<ProjectSymbol>>>> = Default::default();
+        let source: search::Source = Rc::new(move |query: String, cx: &mut App| {
+            let query = query.trim().to_string();
+            if query.is_empty() {
+                return Task::ready(Vec::new());
+            }
+            let executor = cx.background_executor().clone();
+            let (lsp, root, files) = (lsp.clone(), root.clone(), files.clone());
+            let (languages, index) = (languages.clone(), index.clone());
+            cx.spawn(async move |cx| {
+                // Wait for typing to pause; a newer query drops this task.
+                executor.timer(Duration::from_millis(150)).await;
+                let asked = lsp.read_with(cx, |lsp, cx| lsp.workspace_symbols(&query, cx));
+                let mut found = match asked {
+                    Some(answer) => answer.await,
+                    None => Vec::new(),
+                };
+                if found.is_empty() {
+                    let (root, query) = (root.clone(), query.clone());
+                    found = executor
+                        .spawn(async move {
+                            let all = index
+                                .get_or_init(|| Arc::new(symbols::index(&root, &files, &languages)))
+                                .clone();
+                            symbols::fitting(&all, &query, 300)
+                        })
+                        .await;
+                }
+                found
+                    .into_iter()
+                    .map(|symbol| PickerItem {
+                        detail: symbol.detail(&root).into(),
+                        highlights: Vec::new(),
+                        pick: Pick::Location {
+                            path: symbol.path,
+                            line: symbol.line,
+                            column: symbol.column,
+                        },
+                        label: symbol.name.into(),
+                    })
+                    .collect()
+            })
+        });
+        search::open_picker(
+            "Go to Symbol",
+            "Class, function or method name",
             "",
             source,
             self.on_pick(cx),
@@ -2808,8 +4534,24 @@ impl Workspace {
             "open-folder" => self.on_open_folder(&OpenFolder, window, cx),
             "go-to-file" => self.on_go_to_file(&GoToFile, window, cx),
             "recent-files" => self.on_recent_files(&RecentFiles, window, cx),
+            "switch-file" => self.on_switch_file(&SwitchFile, window, cx),
             "find-in-files" => self.on_find_in_files(&FindInFiles, window, cx),
+            "replace-in-files" => self.on_replace_in_files(&ReplaceInFiles, window, cx),
+            "paste-from-history" => self.on_paste_from_history(&PasteFromHistory, window, cx),
+            "insert-snippet" => self.on_insert_snippet(&InsertSnippet, window, cx),
+            "snippets-file" => {
+                let path = crate::snippet::path();
+                if !path.exists() {
+                    let _ = std::fs::create_dir_all(path.parent().unwrap_or(&path));
+                    let _ = std::fs::write(&path, crate::snippet::TEMPLATE);
+                }
+                self.open_file(&path, window, cx);
+            }
+            "compare-clipboard" => self.compare_with_clipboard(window, cx),
+            "git-resolve" => self.resolve_active_conflicts(window, cx),
+            "compare-file" => self.on_compare_with_file(window, cx),
             "file-structure" => self.on_file_structure(&FileStructure, window, cx),
+            "go-to-symbol" => self.on_go_to_symbol(&GoToSymbol, window, cx),
             "run-task" => self.on_run_task(&RunTask, window, cx),
             "rerun" => self.on_rerun(&RerunTask, window, cx),
             "run-file" => self.on_run_current_file(&RunCurrentFile, window, cx),
@@ -2827,12 +4569,19 @@ impl Workspace {
             "toggle-docs" => self.on_toggle_docs(&ToggleDocs, window, cx),
             "toggle-terminal" => self.on_toggle_terminal(&ToggleTerminal, window, cx),
             "toggle-git" => self.on_toggle_git(&ToggleGit, window, cx),
+            "toggle-problems" => self.on_toggle_problems(&ToggleProblems, window, cx),
+            "toggle-usages" => self.on_toggle_usages(&ToggleUsages, window, cx),
+            "show-usages" => {
+                self.show_locations(crate::lsp::LocationKind::Usages, false, window, cx)
+            }
             "debug" => self.on_debug(&debugger::Debug, window, cx),
             "debug-resume" => self.on_resume(&debugger::Resume, window, cx),
             "step-over" => self.on_step_over(&debugger::StepOver, window, cx),
             "step-into" => self.on_step_into(&debugger::StepInto, window, cx),
             "step-out" => self.on_step_out(&debugger::StepOut, window, cx),
             "debug-stop" => self.on_stop_debug(&debugger::StopDebug, window, cx),
+            "edit-breakpoint" => self.on_edit_breakpoint(&debugger::EditBreakpoint, window, cx),
+            "add-to-watches" => self.on_add_to_watches(&debugger::AddToWatches, window, cx),
             "toggle-breakpoint" => {
                 self.on_toggle_breakpoint(&debugger::ToggleBreakpoint, window, cx)
             }
@@ -2849,6 +4598,9 @@ impl Workspace {
             "git-branches" => self.on_pick_branch(window, cx),
             "git-new-branch" => self.on_new_branch(window, cx),
             "git-fetch" => self.run_git("Fetching", git::fetch, window, cx),
+            "git-commit" => self.on_git_commit(&GitCommit, window, cx),
+            "git-push" => self.git_push(window, cx),
+            "git-pull" => self.on_git_pull(&GitPull, window, cx),
             "new-terminal" => self.on_new_terminal(&NewTerminal, window, cx),
             "new-terminal-or-agent" => {
                 self.on_new_terminal_or_agent(&NewTerminalOrAgent, window, cx)
@@ -2868,12 +4620,14 @@ impl Workspace {
             "preview-in-browser" => self.on_preview_in_browser(&PreviewInBrowser, window, cx),
             "zoom-out" => self.on_zoom_out(&ZoomOut, window, cx),
             "reset-zoom" => self.on_reset_zoom(&ResetZoom, window, cx),
-            "find-usages" => self.show_locations(crate::lsp::LocationKind::Usages, window, cx),
+            "find-usages" => {
+                self.show_locations(crate::lsp::LocationKind::Usages, true, window, cx)
+            }
             "go-to-implementation" => {
-                self.show_locations(crate::lsp::LocationKind::Implementations, window, cx)
+                self.show_locations(crate::lsp::LocationKind::Implementations, false, window, cx)
             }
             "go-to-type-declaration" => {
-                self.show_locations(crate::lsp::LocationKind::TypeDefinition, window, cx)
+                self.show_locations(crate::lsp::LocationKind::TypeDefinition, false, window, cx)
             }
             "rename-symbol" => self.on_rename_symbol(&crate::editor::RenameSymbol, window, cx),
             "code-actions" => {
@@ -2915,7 +4669,7 @@ impl Workspace {
             "themes-folder" => {
                 let dir = crate::themes::themes_dir();
                 let _ = std::fs::create_dir_all(&dir);
-                crate::platform::open(&dir);
+                cx.open_with_system(&dir);
             }
             "format" => self.on_format(&crate::lsp::FormatDocument, window, cx),
             "parameter-info" => {
@@ -2929,10 +4683,24 @@ impl Workspace {
                 self.on_optimize_imports(&crate::editor::OptimizeImports, window, cx)
             }
             "auto-indent" => window.dispatch_action(Box::new(crate::editor::AutoIndentLines), cx),
+            "hide-tool-windows" => self.on_hide_tool_windows(&HideToolWindows, window, cx),
+            "save-as" => self.on_save_as(&SaveAs, window, cx),
+            "new-untitled-file" => self.on_new_untitled_file(&NewUntitledFile, window, cx),
+            "new-scratch-file" => self.on_new_scratch_file(&NewScratchFile, window, cx),
+            "scratch-files" => self.on_scratch_files(&ScratchFiles, window, cx),
+            "scratch-folder" => {
+                let dir = crate::scratch::dir();
+                let _ = std::fs::create_dir_all(&dir);
+                cx.open_with_system(&dir);
+            }
+            "reopen-with-encoding" => self.pick_encoding(false, window, cx),
+            "save-with-encoding" => self.pick_encoding(true, window, cx),
+            "line-endings" => self.pick_line_endings(window, cx),
+            "change-language" => self.pick_language(window, cx),
             "extensions-folder" => {
                 let dir = crate::settings::extensions_dir();
                 let _ = std::fs::create_dir_all(&dir);
-                crate::platform::open(&dir);
+                cx.open_with_system(&dir);
             }
             "docs-manage" => {
                 self.right = Some(RightTool::Docs);
@@ -3026,8 +4794,69 @@ impl Workspace {
                 });
                 self.open_documents_on_servers(window, cx);
             }
-            _ => {}
+            "select-in-project" => self.on_select_in_project(&SelectInProject, window, cx),
+            // The editor's own commands: they act on the active tab whatever
+            // has the focus, which then goes to the editor, unless the command
+            // opened a dialog of its own (Go to Line, the save question).
+            _ => {
+                let ran = self
+                    .editor
+                    .update(cx, |editor, cx| editor.run_command(id, window, cx));
+                if ran && !window.has_active_dialog(cx) {
+                    self.focus_editor(window, cx);
+                }
+            }
         }
+    }
+
+    /// Ctrl+Shift+F12: closes the tool windows around the editor, and opens
+    /// the same ones again on the next press.
+    fn on_hide_tool_windows(
+        &mut self,
+        _: &HideToolWindows,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.left_open || self.right.is_some() || self.bottom_open {
+            self.hidden_tools = Some((self.left_open, self.right, self.bottom_open));
+            self.left_open = false;
+            self.right = None;
+            self.bottom_open = false;
+            self.focus_editor(window, cx);
+        } else if let Some((left, right, bottom)) = self.hidden_tools.take() {
+            self.left_open = left;
+            self.right = right;
+            self.bottom_open = bottom;
+        }
+        self.save_session(cx);
+        cx.notify();
+    }
+
+    fn on_navigate_back(
+        &mut self,
+        _: &crate::editor::NavigateBack,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_action("navigate-back", window, cx);
+    }
+
+    fn on_navigate_forward(
+        &mut self,
+        _: &crate::editor::NavigateForward,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_action("navigate-forward", window, cx);
+    }
+
+    fn on_reopen_closed_tab(
+        &mut self,
+        _: &crate::editor::ReopenClosedTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_action("reopen-closed-tab", window, cx);
     }
 
     /// Opens every tab's file on its language server, starting the servers
@@ -3189,6 +5018,9 @@ impl Workspace {
             self.lsp
                 .update(cx, |lsp, cx| lsp.did_open(&editor, id, window, cx));
         }
+        self.project.update(cx, |project, cx| {
+            project.set_compact(settings.compact_folders, cx)
+        });
         cx.notify();
     }
 
@@ -3420,6 +5252,76 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The line under the editor: the folders and the file, then the
+    /// symbols around the caret. A folder or the file shows in the project
+    /// tree; a symbol moves the caret to its name.
+    fn render_breadcrumbs(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if !Settings::global(cx).breadcrumbs {
+            return None;
+        }
+        let tab = self.editor.read(cx).active_tab()?;
+        let state = tab.state.clone();
+        let path = tab.path.clone();
+        let rel = path.strip_prefix(&self.root).ok()?.to_path_buf();
+        let crumbs = self.structure.read(cx).crumbs().to_vec();
+        let workspace = cx.entity().downgrade();
+        let reveal = |target: PathBuf| {
+            let workspace = workspace.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                _ = workspace.update(cx, |this, cx| {
+                    this.left_open = true;
+                    this.left_tool = LeftTool::Project;
+                    this.project
+                        .update(cx, |project, cx| project.reveal(&target, cx));
+                    this.project.focus_handle(cx).focus(window, cx);
+                    cx.notify();
+                });
+            }
+        };
+        let (cut, folders) = crumb_folders(&rel, CRUMB_FOLDERS);
+        let mut items = Vec::new();
+        if cut {
+            items.push(BreadcrumbItem::new("…"));
+        }
+        for folder in folders {
+            let label = folder
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            items.push(BreadcrumbItem::new(label).on_click(reveal(self.root.join(&folder))));
+        }
+        if let Some(name) = rel.file_name() {
+            let name = name.to_string_lossy().to_string();
+            items.push(BreadcrumbItem::new(name).on_click(reveal(path.clone())));
+        }
+        for (name, offset) in crumbs {
+            let state = state.clone();
+            items.push(BreadcrumbItem::new(name).on_click(move |_, window, cx| {
+                state.update(cx, |state, cx| {
+                    let position = state.text().offset_to_position(offset);
+                    state.set_cursor_position(position, window, cx);
+                    state.focus(window, cx);
+                });
+            }));
+        }
+        let theme = cx.theme();
+        Some(
+            div()
+                .id("breadcrumbs")
+                .flex_none()
+                .h(px(24.))
+                .px_3()
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .border_t_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .child(Breadcrumb::new().text_xs().children(items)),
+        )
+    }
+
     fn on_select_in_project(
         &mut self,
         _: &SelectInProject,
@@ -3472,6 +5374,38 @@ impl Workspace {
             None => self
                 .lsp
                 .update(cx, |lsp, cx| lsp.format(state, &path, options, window, cx)),
+        }
+    }
+
+    /// Save in a file whose code style reformats on save: the formatter
+    /// runs on the saved file; without one the language server formats the
+    /// text, which is saved then. Whatever fails, the file is saved.
+    fn format_and_save(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = self.editor.read(cx);
+        let Some(tab) = editor.tabs().iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        let (state, path, style) = (tab.state.clone(), tab.path.clone(), tab.style.clone());
+        if let Some(formatter) = style.formatter.clone().filter(|f| !f.trim().is_empty()) {
+            self.run_formatter(formatter, path, window, cx);
+            return;
+        }
+        let options = lsp_types::FormattingOptions {
+            tab_size: style.indent_size.unwrap_or(Settings::global(cx).tab_size) as u32,
+            insert_spaces: !tab.hard_tabs,
+            trim_trailing_whitespace: style.trim_trailing_whitespace,
+            insert_final_newline: style.insert_final_newline,
+            ..Default::default()
+        };
+        let pane = self.editor.downgrade();
+        let save = move |window: &mut Window, cx: &mut App| {
+            _ = pane.update(cx, |pane, cx| pane.save_id(id, window, cx));
+        };
+        let asked = self.lsp.update(cx, |lsp, cx| {
+            lsp.format_then(state, &path, options, window, cx, save.clone())
+        });
+        if !asked {
+            save(window, cx);
         }
     }
 
@@ -3607,9 +5541,13 @@ impl Workspace {
 
     /// Alt+F7, Ctrl+Alt+B, Ctrl+Shift+B: usages, implementations or the type
     /// of the symbol at the cursor; one result opens right away.
+    /// The usages, implementations or type declarations of the name at the
+    /// caret: in a list to choose from, or with `keep` in the Usages tool
+    /// window, which stays while one goes through them.
     fn show_locations(
         &mut self,
         kind: crate::lsp::LocationKind,
+        keep: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3660,6 +5598,26 @@ impl Workspace {
                     files.len(),
                     if files.len() == 1 { "" } else { "s" }
                 );
+                if keep {
+                    let places = usages
+                        .iter()
+                        .map(|u| Place {
+                            path: u.path.clone(),
+                            line: u.line,
+                            column: u.column,
+                            text: u.preview.trim().to_string(),
+                            mark: Mark::None,
+                        })
+                        .collect();
+                    let title = title.strip_prefix("Usages ").unwrap_or(&title).to_string();
+                    ws.usages_panel
+                        .update(cx, |panel, cx| panel.set(title, places, cx));
+                    ws.bottom_open = true;
+                    ws.bottom_tool = BottomTool::Usages;
+                    ws.usages_panel.focus_handle(cx).focus(window, cx);
+                    cx.notify();
+                    return;
+                }
                 let items: Vec<PickerItem> = usages
                     .iter()
                     .map(|u| {
@@ -3708,6 +5666,18 @@ impl Workspace {
         cx: &mut Context<Self>,
         on_hide: fn(&mut Self, &mut Window, &mut Context<Self>),
     ) -> impl IntoElement {
+        self.tool_header_with(id, title, None, cx, on_hide)
+    }
+
+    /// A tool window's header, with buttons of its own before Hide.
+    fn tool_header_with(
+        &self,
+        id: &'static str,
+        title: impl Into<SharedString>,
+        extra: Option<AnyElement>,
+        cx: &mut Context<Self>,
+        on_hide: fn(&mut Self, &mut Window, &mut Context<Self>),
+    ) -> impl IntoElement {
         let theme = cx.theme();
         h_flex()
             .h(px(30.))
@@ -3721,12 +5691,16 @@ impl Workspace {
             .font_weight(FontWeight::SEMIBOLD)
             .child(title.into())
             .child(
-                Button::new(id)
-                    .icon(IconName::Minus)
-                    .ghost()
-                    .xsmall()
-                    .tooltip("Hide")
-                    .on_click(cx.listener(move |this, _, window, cx| on_hide(this, window, cx))),
+                h_flex().gap_1().children(extra).child(
+                    Button::new(id)
+                        .icon(IconName::Minus)
+                        .ghost()
+                        .xsmall()
+                        .tooltip("Hide")
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| on_hide(this, window, cx)),
+                        ),
+                ),
             )
     }
 
@@ -3984,8 +5958,47 @@ impl Workspace {
         let theme = cx.theme();
         let mut right = h_flex().gap_3();
         let mut blame_note: Option<(String, String)> = None;
+        let mut problem_note: Option<String> = None;
         // An image's size and format are in its own toolbar.
         if let Some(tab) = self.editor.read(cx).active_tab().filter(|t| !t.image_only) {
+            let problems = tab.problems(cx);
+            problem_note = problems.at_caret;
+            if problems.errors + problems.warnings > 0 {
+                let count = |n: usize, one: &str| match n {
+                    0 => None,
+                    1 => Some(format!("1 {one}")),
+                    n => Some(format!("{n} {one}s")),
+                };
+                let label: Vec<String> = [
+                    count(problems.errors, "error"),
+                    count(problems.warnings, "warning"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                right = right.child(
+                    div()
+                        .id("status-problems")
+                        .cursor_pointer()
+                        .text_color(if problems.errors > 0 {
+                            theme.danger
+                        } else {
+                            theme.warning
+                        })
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(
+                                "Problems in this file: F2 goes to the next one, a click lists the project's (Alt+6)",
+                            )
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if !(this.bottom_open && this.bottom_tool == BottomTool::Problems) {
+                                this.toggle_locations(BottomTool::Problems, window, cx);
+                            }
+                        }))
+                        .child(label.join(", ")),
+                );
+            }
             let state = tab.state.read(cx);
             let pos = state.cursor_position();
             if let Some((path, lines)) = &self.line_blame
@@ -4024,16 +6037,46 @@ impl Workspace {
             let indent = if tab.hard_tabs {
                 "Tab".to_string()
             } else {
-                format!("{} spaces", Settings::global(cx).tab_size)
+                format!(
+                    "{} spaces",
+                    tab.style
+                        .indent_size
+                        .unwrap_or(Settings::global(cx).tab_size)
+                )
             };
+            // What the file is, each a click away from changing it.
+            let chooser =
+                |id: &'static str, label: String, tip: &'static str, action: &'static str| {
+                    div()
+                        .id(id)
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme.foreground))
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.run_action(action, window, cx)
+                        }))
+                        .child(label)
+                };
             let lsp = tab
                 .language
                 .as_ref()
                 .and_then(|l| self.lsp.read(cx).server_label(&l.id));
             right = right
                 .child(position)
-                .child(if tab.crlf { "CRLF" } else { "LF" })
-                .child("UTF-8")
+                .child(chooser(
+                    "status-line-endings",
+                    if tab.crlf { "CRLF" } else { "LF" }.to_string(),
+                    "Line endings: click to change",
+                    "line-endings",
+                ))
+                .child(chooser(
+                    "status-encoding",
+                    tab.encoding.name(),
+                    "Encoding: click to read the file in another, or to save it in another",
+                    "reopen-with-encoding",
+                ))
                 .child(
                     div()
                         .id("status-indent")
@@ -4044,12 +6087,15 @@ impl Workspace {
                         }))
                         .child(indent),
                 )
-                .child(
+                .child(chooser(
+                    "status-language",
                     tab.language
                         .as_ref()
                         .map_or("Plain Text", |l| l.display_name())
                         .to_string(),
-                )
+                    "Language: click to change it for this file",
+                    "change-language",
+                ))
                 .when_some(runtime, |this, runtime| {
                     let tip = format!("{}: {}", runtime.label, runtime.source);
                     this.child(
@@ -4140,24 +6186,37 @@ impl Workspace {
                     })
                     .when_some(self.message.clone(), |this, m| this.child(m))
                     .when_some(self.docs.read(cx).status(), |this, m| this.child(m))
-                    .when_some(blame_note, |this, (who, summary)| {
+                    // The problem the caret is in, instead of who changed the line.
+                    .when_some(problem_note.clone(), |this, problem| {
                         this.child(
                             div()
-                                .id("status-blame")
-                                .max_w(px(420.))
+                                .max_w(px(560.))
                                 .truncate()
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(theme.foreground))
-                                .child(if summary.is_empty() {
-                                    who
-                                } else {
-                                    format!("{who} · {summary}")
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.run_action("git-blame", window, cx)
-                                })),
+                                .text_color(theme.foreground)
+                                .child(problem),
                         )
-                    }),
+                    })
+                    .when_some(
+                        blame_note.filter(|_| problem_note.is_none()),
+                        |this, (who, summary)| {
+                            this.child(
+                                div()
+                                    .id("status-blame")
+                                    .max_w(px(420.))
+                                    .truncate()
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(theme.foreground))
+                                    .child(if summary.is_empty() {
+                                        who
+                                    } else {
+                                        format!("{who} · {summary}")
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_action("git-blame", window, cx)
+                                    })),
+                            )
+                        },
+                    ),
             )
             .child(right)
     }
@@ -4208,6 +6267,15 @@ impl Render for Workspace {
                 bottom_open && self.bottom_tool == BottomTool::Git,
                 cx,
                 |this, window, cx| this.on_toggle_git(&ToggleGit, window, cx),
+            ))
+            .child(Self::stripe_button(
+                "stripe-problems",
+                IconName::TriangleAlert,
+                "Problems",
+                &ToggleProblems,
+                bottom_open && self.bottom_tool == BottomTool::Problems,
+                cx,
+                |this, window, cx| this.on_toggle_problems(&ToggleProblems, window, cx),
             ))
             .child(Self::stripe_button(
                 "stripe-debug",
@@ -4330,15 +6398,30 @@ impl Render for Workspace {
             LeftTool::Project => "Project",
             LeftTool::Search => "Search",
         };
+        let locate = (left_tool == LeftTool::Project).then(|| {
+            Button::new("select-opened-file")
+                .icon(IconName::LocateFixed)
+                .ghost()
+                .xsmall()
+                .tooltip_with_action("Select Opened File", &SelectInProject, Some(CONTEXT))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.on_select_in_project(&SelectInProject, window, cx)
+                }))
+                .into_any_element()
+        });
         let project_tool = v_flex()
             .size_full()
-            .child(
-                self.tool_header("hide-project", left_title, cx, |this, window, cx| {
+            .child(self.tool_header_with(
+                "hide-project",
+                left_title,
+                locate,
+                cx,
+                |this, window, cx| {
                     this.left_open = false;
                     this.focus_editor(window, cx);
                     cx.notify();
-                }),
-            )
+                },
+            ))
             .map(|this| match left_tool {
                 LeftTool::Project => {
                     this.child(div().flex_1().min_h_0().child(self.project.clone()))
@@ -4382,9 +6465,12 @@ impl Render for Workspace {
                 )
             })
             .child(
-                resizable_panel()
-                    .size_range(px(240.)..Pixels::MAX)
-                    .child(self.editor.clone()),
+                resizable_panel().size_range(px(240.)..Pixels::MAX).child(
+                    v_flex()
+                        .size_full()
+                        .child(div().flex_1().min_h_0().child(self.editor.clone()))
+                        .children(self.render_breadcrumbs(cx)),
+                ),
             )
             .when_some(right_tool, |this, tool| {
                 this.child(
@@ -4399,6 +6485,8 @@ impl Render for Workspace {
             BottomTool::Terminal => self.terminal.clone().into(),
             BottomTool::Git => self.git_panel.clone().into(),
             BottomTool::Debug => self.debugger.clone().into(),
+            BottomTool::Problems => self.problems_panel.clone().into(),
+            BottomTool::Usages => self.usages_panel.clone().into(),
         };
         let main = v_resizable("workspace-rows")
             .child(
@@ -4420,11 +6508,48 @@ impl Render for Workspace {
             .id("workspace")
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.on_drop_paths(paths.paths(), window, cx)
+            }))
+            // A tree row let go over the editor opens the file.
+            .on_drop(cx.listener(|this, entry: &DraggedEntry, window, cx| {
+                if entry.path().is_file() {
+                    this.open_file(entry.path(), window, cx);
+                }
+            }))
             .on_action(cx.listener(Self::on_open_folder))
             .on_action(cx.listener(Self::on_go_to_file))
             .on_action(cx.listener(Self::on_recent_files))
+            .on_action(cx.listener(Self::on_switch_file))
+            .on_action(cx.listener(Self::on_hide_tool_windows))
+            .on_action(cx.listener(Self::on_save_as))
+            .on_action(cx.listener(Self::on_new_untitled_file))
+            .on_action(cx.listener(Self::on_new_scratch_file))
+            .on_action(cx.listener(Self::on_scratch_files))
+            .on_action(cx.listener(Self::on_navigate_back))
+            .on_action(cx.listener(Self::on_navigate_forward))
+            .on_action(cx.listener(Self::on_reopen_closed_tab))
             .on_action(cx.listener(Self::on_find_in_files))
+            .on_action(cx.listener(Self::on_replace_in_files))
+            .on_action(cx.listener(Self::on_paste_from_history))
+            .on_action(cx.listener(Self::on_insert_snippet))
+            .on_action(
+                cx.listener(|this, _: &crate::editor::ResolveConflicts, window, cx| {
+                    this.resolve_active_conflicts(window, cx)
+                }),
+            )
+            .on_action(cx.listener(
+                |this, _: &crate::editor::CompareWithClipboard, window, cx| {
+                    this.compare_with_clipboard(window, cx)
+                },
+            ))
+            .on_action(
+                cx.listener(|this, _: &crate::editor::CompareWithFile, window, cx| {
+                    this.on_compare_with_file(window, cx)
+                }),
+            )
             .on_action(cx.listener(Self::on_file_structure))
+            .on_action(cx.listener(Self::on_go_to_symbol))
             .on_action(cx.listener(Self::on_find_action))
             .on_action(cx.listener(Self::on_run_task))
             .on_action(cx.listener(Self::on_rerun))
@@ -4441,6 +6566,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_toggle_docs))
             .on_action(cx.listener(Self::on_toggle_terminal))
             .on_action(cx.listener(Self::on_toggle_git))
+            .on_action(cx.listener(Self::on_git_commit))
+            .on_action(cx.listener(Self::on_git_push))
+            .on_action(cx.listener(Self::on_git_pull))
             .on_action(cx.listener(Self::on_debug))
             .on_action(cx.listener(Self::on_resume))
             .on_action(cx.listener(Self::on_step_over))
@@ -4449,6 +6577,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_stop_debug))
             .on_action(cx.listener(Self::on_listen_xdebug))
             .on_action(cx.listener(Self::on_toggle_breakpoint))
+            .on_action(cx.listener(Self::on_edit_breakpoint))
+            .on_action(cx.listener(Self::on_add_to_watches))
             .on_action(cx.listener(Self::on_toggle_debug_window))
             .on_action(cx.listener(Self::on_new_terminal))
             .on_action(cx.listener(Self::on_new_terminal_or_agent))
@@ -4474,9 +6604,16 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_rename_symbol))
             .on_action(
                 cx.listener(|this, _: &crate::editor::FindUsages, window, cx| {
-                    this.show_locations(crate::lsp::LocationKind::Usages, window, cx)
+                    this.show_locations(crate::lsp::LocationKind::Usages, true, window, cx)
                 }),
             )
+            .on_action(
+                cx.listener(|this, _: &crate::editor::ShowUsages, window, cx| {
+                    this.show_locations(crate::lsp::LocationKind::Usages, false, window, cx)
+                }),
+            )
+            .on_action(cx.listener(Self::on_toggle_problems))
+            .on_action(cx.listener(Self::on_toggle_usages))
             .on_action(
                 cx.listener(|this, _: &crate::editor::ParameterInfo, _, cx| {
                     let editor = this.editor.clone();
@@ -4488,12 +6625,17 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|this, _: &crate::editor::GoToImplementation, window, cx| {
-                    this.show_locations(crate::lsp::LocationKind::Implementations, window, cx)
+                    this.show_locations(
+                        crate::lsp::LocationKind::Implementations,
+                        false,
+                        window,
+                        cx,
+                    )
                 }),
             )
             .on_action(
                 cx.listener(|this, _: &crate::editor::GoToTypeDeclaration, window, cx| {
-                    this.show_locations(crate::lsp::LocationKind::TypeDefinition, window, cx)
+                    this.show_locations(crate::lsp::LocationKind::TypeDefinition, false, window, cx)
                 }),
             )
             .on_action(
@@ -4548,11 +6690,31 @@ fn menu_item(
 }
 
 /// Items filtered by every word of the query.
+/// The path typed in a field: in the project unless it is a full one;
+/// "~/" is the home folder.
+fn typed_path(root: &Path, typed: &str) -> PathBuf {
+    match typed.strip_prefix("~/").zip(dirs::home_dir()) {
+        Some((rest, home)) => home.join(rest),
+        None => root.join(typed),
+    }
+}
+
+/// A language's file extensions, for a list: ".js, .mjs, .cjs".
+fn extensions_note(language: &crate::languages::LanguageDef) -> String {
+    language
+        .extensions
+        .iter()
+        .take(4)
+        .map(|extension| format!(".{extension}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn filtered_source(items: Vec<PickerItem>) -> search::Source {
     let items = Rc::new(items);
     Rc::new(move |query: String, _: &mut App| {
         let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-        let filtered = items
+        let mut filtered: Vec<PickerItem> = items
             .iter()
             .filter(|item| {
                 let hay = format!("{} {}", item.label, item.detail).to_lowercase();
@@ -4560,8 +6722,27 @@ fn filtered_source(items: Vec<PickerItem>) -> search::Source {
             })
             .cloned()
             .collect();
+        // The list's own order within a rank: the sort is stable.
+        filtered.sort_by_key(|item| label_rank(&item.label, &query));
         Task::ready(filtered)
     })
+}
+
+/// How well a picker entry's label answers what was typed; lower is first.
+/// "find in file" is Find in File before Find in Files…, whichever the list
+/// names first.
+fn label_rank(label: &str, query: &str) -> u8 {
+    let query = query.trim().to_lowercase();
+    let label = label.trim_end_matches('…').to_lowercase();
+    if query.is_empty() || label == query {
+        0
+    } else if label.starts_with(&query) {
+        1
+    } else if label.contains(&query) {
+        2
+    } else {
+        3
+    }
 }
 
 /// A new project's `.devixar/debug.toml`.
@@ -4578,6 +6759,7 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("go-to-file", "Go to File…", "Ctrl+Shift+N"),
     ("recent-files", "Recent Files", "Ctrl+E"),
     ("find-in-files", "Find in Files…", "Ctrl+Shift+F"),
+    ("replace-in-files", "Replace in Files…", "Ctrl+Shift+R"),
     ("search-tree", "Search in Project Tree", ""),
     ("code-style-settings", "Settings: Code Style", ""),
     ("editor-settings", "Settings: Editor (File Types)", ""),
@@ -4606,6 +6788,124 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("parameter-info", "Parameter Info", "Ctrl+P"),
     ("optimize-imports", "Optimize Imports", "Ctrl+Alt+O"),
     ("auto-indent", "Auto-Indent Lines", "Ctrl+Alt+I"),
+    ("navigate-back", "Navigate Back", "Ctrl+Alt+Left"),
+    ("navigate-forward", "Navigate Forward", "Ctrl+Alt+Right"),
+    ("reopen-closed-tab", "Reopen Closed Tab", ""),
+    ("join-lines", "Join Lines", "Ctrl+Shift+J"),
+    ("toggle-case", "Toggle Case", "Ctrl+Shift+U"),
+    ("sort-lines", "Sort Lines", ""),
+    ("start-new-line", "Start New Line", "Shift+Enter"),
+    (
+        "start-new-line-above",
+        "Start New Line Before Current",
+        "Ctrl+Alt+Enter",
+    ),
+    ("soft-wrap", "Soft Wrap in This Tab: On/Off", ""),
+    ("next-problem", "Next Problem in File", "F2"),
+    ("previous-problem", "Previous Problem in File", "Shift+F2"),
+    ("collapse", "Collapse", "Ctrl+Shift+["),
+    ("expand", "Expand", "Ctrl+Shift+]"),
+    ("collapse-all", "Collapse All", ""),
+    ("expand-all", "Expand All", ""),
+    ("find", "Find in File", "Ctrl+F"),
+    ("git-resolve", "Git: Resolve Conflicts…", ""),
+    ("compare-file", "Compare with File…", ""),
+    ("compare-clipboard", "Compare with Clipboard", ""),
+    ("paste-from-history", "Paste from History…", "Ctrl+Shift+V"),
+    ("insert-snippet", "Insert Snippet…", "Ctrl+J"),
+    ("snippets-file", "Edit snippets.toml", ""),
+    ("rollback-lines", "Git: Rollback Lines", "Ctrl+Alt+Z"),
+    (
+        "previous-change",
+        "Previous Change",
+        "Ctrl+Alt+Shift+Up, Alt+Shift+F5",
+    ),
+    ("next-change", "Next Change", "Ctrl+Alt+Shift+Down, Alt+F5"),
+    ("git-pull", "Git: Pull", "Ctrl+T"),
+    ("git-push", "Git: Push", "Ctrl+Shift+K"),
+    ("git-commit", "Git: Commit…", "Ctrl+K"),
+    ("switch-file", "Switch File", "Ctrl+Tab"),
+    ("toggle-problems", "Problems Tool Window", "Alt+6"),
+    ("toggle-usages", "Usages Tool Window", ""),
+    (
+        "show-usages",
+        "Show Usages (in a list to choose from)",
+        "Ctrl+Alt+F7",
+    ),
+    ("go-to-symbol", "Go to Symbol…", "Ctrl+Alt+Shift+N"),
+    ("copy-path", "Copy Path", "Ctrl+Shift+C"),
+    ("copy-relative-path", "Copy Path in Project", ""),
+    (
+        "copy-reference",
+        "Copy Reference (path:line)",
+        "Ctrl+Alt+Shift+C",
+    ),
+    ("split-right", "Split Right", ""),
+    ("split-down", "Split Down", ""),
+    (
+        "move-tab-to-other-group",
+        "Move Tab to the Other Editor Group",
+        "",
+    ),
+    ("focus-other-group", "Go to the Other Editor Group", ""),
+    ("unsplit", "Unsplit the Editor", ""),
+    ("save-as", "Save As…", ""),
+    ("new-untitled-file", "New Untitled File", ""),
+    (
+        "new-scratch-file",
+        "New Scratch File…",
+        "Ctrl+Alt+Shift+Insert",
+    ),
+    ("scratch-files", "Scratch Files…", ""),
+    ("reopen-with-encoding", "Reopen with Encoding…", ""),
+    ("save-with-encoding", "Save with Encoding…", ""),
+    ("line-endings", "Change Line Endings (LF, CRLF)…", ""),
+    ("change-language", "Change Language of This File…", ""),
+    ("scratch-folder", "Scratch Files: Show Folder", ""),
+    ("select-next-occurrence", "Select Next Occurrence", "Alt+J"),
+    ("unselect-occurrence", "Unselect Occurrence", "Alt+Shift+J"),
+    (
+        "select-all-occurrences",
+        "Select All Occurrences",
+        "Ctrl+Alt+Shift+J",
+    ),
+    ("expand-selection", "Expand Selection", "Alt+Up"),
+    ("shrink-selection", "Shrink Selection", "Alt+Down"),
+    ("find-next", "Find Next", "F3"),
+    ("find-previous", "Find Previous", "Shift+F3"),
+    (
+        "go-to-matching-bracket",
+        "Go to Matching Bracket",
+        "Ctrl+Shift+\\",
+    ),
+    ("add-caret-above", "Add Caret Above", "Ctrl+Alt+Up"),
+    ("add-caret-below", "Add Caret Below", "Ctrl+Alt+Down"),
+    ("replace", "Replace in File", "Ctrl+R"),
+    ("go-to-line", "Go to Line…", "Ctrl+G"),
+    ("go-to-definition", "Go to Definition", "Ctrl+B"),
+    ("completion", "Completion", "Ctrl+Space"),
+    ("quick-docs", "Quick Documentation", "Ctrl+Q"),
+    ("comment-line", "Comment Line", "Ctrl+/"),
+    ("comment-block", "Comment Block", "Ctrl+Shift+/"),
+    ("duplicate-line", "Duplicate Line", "Ctrl+D"),
+    ("delete-line", "Delete Line", "Ctrl+Y"),
+    ("move-line-up", "Move Line Up", "Alt+Shift+Up"),
+    ("move-line-down", "Move Line Down", "Alt+Shift+Down"),
+    ("save", "Save", "Ctrl+S"),
+    ("save-all", "Save All", "Ctrl+Shift+S"),
+    ("close-tab", "Close Tab", "Ctrl+F4"),
+    ("next-tab", "Next Editor Tab", "Alt+Right"),
+    ("previous-tab", "Previous Editor Tab", "Alt+Left"),
+    (
+        "select-in-project",
+        "Select Current File in Project",
+        "Alt+F1",
+    ),
+    (
+        "hide-tool-windows",
+        "Hide All Tool Windows",
+        "Ctrl+Shift+F12",
+    ),
     ("local-history", "Local History of Current File…", ""),
     ("git-file-history", "Git: History of Current File", ""),
     ("git-file-diff", "Git: Changes in Current File", ""),
@@ -4636,6 +6936,12 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("step-out", "Debug: Step Out", "Shift+F8"),
     ("debug-stop", "Debug: Stop", "Ctrl+F2"),
     ("toggle-breakpoint", "Toggle Line Breakpoint", "Ctrl+F8"),
+    (
+        "edit-breakpoint",
+        "Edit Breakpoint (Condition, Hit Count, Log)…",
+        "Ctrl+Shift+F8",
+    ),
+    ("add-to-watches", "Debug: Add to Watches", ""),
     ("toggle-debug", "Debug Tool Window", "Alt+5"),
     (
         "listen-xdebug",
@@ -4718,11 +7024,156 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("refresh-tree", "Reload Project Tree", ""),
 ];
 
+/// The arrows beside the branch: commits to push and to pull.
+fn sync_label((ahead, behind): (u32, u32)) -> Option<SharedString> {
+    match (ahead, behind) {
+        (0, 0) => None,
+        (ahead, 0) => Some(format!("↑{ahead}").into()),
+        (0, behind) => Some(format!("↓{behind}").into()),
+        (ahead, behind) => Some(format!("↑{ahead} ↓{behind}").into()),
+    }
+}
+
+/// Whether a change in `.git` (`rel`, inside it) moves a branch: a switch,
+/// a commit, a push, a fetch. Objects alone do not.
+fn moves_branches(rel: &Path) -> bool {
+    rel.ends_with("HEAD")
+        || rel.starts_with("refs")
+        || rel == Path::new("packed-refs")
+        || rel == Path::new("FETCH_HEAD")
+}
+
+/// The question before ending programs that run in the terminal.
+fn busy_alert(
+    alert: gpui_kit::component::dialog::AlertDialog,
+    busy: &[SharedString],
+    what: &'static str,
+) -> gpui_kit::component::dialog::AlertDialog {
+    let names: Vec<String> = busy.iter().map(|name| format!("“{name}”")).collect();
+    alert
+        .title("Programs are still running")
+        .description(format!(
+            "In the terminal: {}. {what} ends them.",
+            names.join(", ")
+        ))
+        .confirm()
+        .ok_text(what)
+        .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+}
+
 fn read_branch(root: &Path) -> Option<String> {
     let head = std::fs::read_to_string(root.join(".git/HEAD")).ok()?;
     let head = head.trim();
     match head.strip_prefix("ref: refs/heads/") {
         Some(branch) => Some(branch.to_string()),
         None => Some(head.chars().take(8).collect()),
+    }
+}
+
+/// Folders a breadcrumb shows before the file; more are cut to "…".
+const CRUMB_FOLDERS: usize = 3;
+
+/// The folders above a file, relative to the project: the last `keep`, and
+/// whether any were cut.
+fn crumb_folders(rel: &Path, keep: usize) -> (bool, Vec<PathBuf>) {
+    let mut folders: Vec<PathBuf> = rel.ancestors().skip(1).map(Path::to_path_buf).collect();
+    folders.retain(|folder| !folder.as_os_str().is_empty());
+    folders.reverse();
+    let cut = folders.len() > keep;
+    let start = folders.len().saturating_sub(keep);
+    (cut, folders.split_off(start))
+}
+
+/// The most files one drop opens.
+const MAX_DROPPED_FILES: usize = 20;
+
+/// What a drop opens: its files, and the first folder.
+fn split_drop(paths: &[PathBuf]) -> (Vec<PathBuf>, Option<PathBuf>) {
+    let files = paths
+        .iter()
+        .filter(|path| path.is_file())
+        .cloned()
+        .collect();
+    let folder = paths.iter().find(|path| path.is_dir()).cloned();
+    (files, folder)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::label_rank;
+
+    #[test]
+    fn breadcrumbs_show_the_last_folders() {
+        use std::path::{Path, PathBuf};
+        let (cut, folders) = super::crumb_folders(Path::new("main.rs"), 3);
+        assert!(!cut && folders.is_empty());
+        let (cut, folders) = super::crumb_folders(Path::new("src/editor/mod.rs"), 3);
+        assert!(!cut);
+        assert_eq!(folders, [PathBuf::from("src"), PathBuf::from("src/editor")]);
+        let (cut, folders) = super::crumb_folders(Path::new("a/b/c/d/e.rs"), 3);
+        assert!(cut);
+        assert_eq!(
+            folders,
+            [
+                PathBuf::from("a/b"),
+                PathBuf::from("a/b/c"),
+                PathBuf::from("a/b/c/d")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_drop_opens_files_and_one_folder() {
+        let dir = std::env::temp_dir().join(format!("devixar-drop-{}", std::process::id()));
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let file = dir.join("one.txt");
+        std::fs::write(&file, "x").unwrap();
+        let missing = dir.join("gone.txt");
+        let (files, folder) = super::split_drop(&[a.clone(), file.clone(), missing, b.clone()]);
+        assert_eq!(files, [file]);
+        assert_eq!(folder, Some(a));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_branch_shows_what_to_push_and_pull() {
+        use super::sync_label;
+        assert_eq!(sync_label((0, 0)), None);
+        assert_eq!(sync_label((1, 0)).as_deref(), Some("↑1"));
+        assert_eq!(sync_label((0, 7)).as_deref(), Some("↓7"));
+        assert_eq!(sync_label((1, 7)).as_deref(), Some("↑1 ↓7"));
+    }
+
+    #[test]
+    fn refs_moving_in_git_count_as_a_branch_change() {
+        use super::moves_branches;
+        use std::path::Path;
+        for rel in [
+            "HEAD",
+            "logs/HEAD",
+            "refs/remotes/origin/main",
+            "refs/heads/dev",
+            "packed-refs",
+            "FETCH_HEAD",
+        ] {
+            assert!(moves_branches(Path::new(rel)), "{rel}");
+        }
+        for rel in ["objects/ab/cdef", "index", "ORIG_HEAD.lock", "config"] {
+            assert!(!moves_branches(Path::new(rel)), "{rel}");
+        }
+    }
+
+    #[test]
+    fn an_exact_title_comes_first() {
+        let query = "find in file";
+        assert!(label_rank("Find in File", query) < label_rank("Find in Files…", query));
+        assert!(label_rank("Find in Files…", query) < label_rank("Replace: Find in File", query));
+        assert!(label_rank("Replace: Find in File", query) < label_rank("File: Find in", query));
+        // A title's trailing "…" is not part of what is typed.
+        assert_eq!(label_rank("Go to File…", "Go to File"), 0);
+        // Nothing typed: the list's own order.
+        assert_eq!(label_rank("Anything", ""), label_rank("Else", " "));
     }
 }

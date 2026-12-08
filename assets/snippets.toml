@@ -1,0 +1,192 @@
+# Built-in snippets: type a prefix, then Tab, or pick one with Ctrl+J.
+# A leading tab in a body is one indent of the file. See src/snippet.rs.
+
+[php.fore]
+description = "foreach"
+body = '''foreach (${1:\$items} as ${2:\$item}) {
+	$0
+}'''
+
+[php.forek]
+description = "foreach with key"
+body = '''foreach (${1:\$items} as ${2:\$key} => ${3:\$value}) {
+	$0
+}'''
+
+[php.fori]
+description = "for loop"
+body = '''for (\$${1:i} = 0; \$$1 < ${2:\$count}; \$$1++) {
+	$0
+}'''
+
+[php.pubf]
+description = "public function"
+body = '''public function ${1:name}($2): ${3:void}
+{
+	$0
+}'''
+
+[php.prif]
+description = "private function"
+body = '''private function ${1:name}($2): ${3:void}
+{
+	$0
+}'''
+
+[php.prof]
+description = "protected function"
+body = '''protected function ${1:name}($2): ${3:void}
+{
+	$0
+}'''
+
+[php.pubsf]
+description = "public static function"
+body = '''public static function ${1:name}($2): ${3:void}
+{
+	$0
+}'''
+
+[php.tryc]
+description = "try / catch"
+body = '''try {
+	$1
+}
+catch (${2:\\Exception} \$e) {
+	$0
+}'''
+
+[javascript.log]
+description = "console.log"
+body = '''console.log($1);$0'''
+
+[javascript.fori]
+description = "for loop"
+body = '''for (let ${1:i} = 0; $1 < ${2:items}.length; $1++) {
+	$0
+}'''
+
+[javascript.forof]
+description = "for … of"
+body = '''for (const ${1:item} of ${2:items}) {
+	$0
+}'''
+
+[javascript.afn]
+description = "arrow function"
+body = '''(${1:args}) => {
+	$0
+}'''
+
+[javascript.imp]
+description = "import"
+body = '''import { $2 } from '${1:module}';$0'''
+
+[javascript.tryc]
+description = "try / catch"
+body = '''try {
+	$1
+} catch (${2:error}) {
+	$0
+}'''
+
+[rust.p]
+description = "println!"
+body = '''println!("${1:{\}}", $2);$0'''
+
+[rust.pd]
+description = "println! of a value"
+body = '''println!("$1 = {:?}", ${1:value});$0'''
+
+[rust.pfn]
+description = "pub fn"
+body = '''pub fn ${1:name}($2)${3: -> ()} {
+	$0
+}'''
+
+[rust.tfn]
+description = "test function"
+body = '''#[test]
+fn ${1:it_works}() {
+	$0
+}'''
+
+[rust.tmod]
+description = "test module"
+body = '''#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn ${1:it_works}() {
+		$0
+	}
+}'''
+
+[go.iferr]
+description = "if err != nil"
+body = '''if err != nil {
+	return ${1:err}
+}$0'''
+
+[go.forr]
+description = "for … range"
+body = '''for ${1:_}, ${2:v} := range ${3:items} {
+	$0
+}'''
+
+[go.fori]
+description = "for loop"
+body = '''for ${1:i} := 0; $1 < ${2:n}; $1++ {
+	$0
+}'''
+
+[go.tfn]
+description = "test function"
+body = '''func Test${1:Name}(t *testing.T) {
+	$0
+}'''
+
+[go.main]
+description = "package main"
+body = '''package main
+
+func main() {
+	$0
+}'''
+
+[python.main]
+description = 'if __name__ == "__main__"'
+body = '''if __name__ == "__main__":
+	${1:main()}$0'''
+
+[python.fori]
+description = "for … in range"
+body = '''for ${1:i} in range(${2:n}):
+	$0'''
+
+[python.tryx]
+description = "try / except"
+body = '''try:
+	$1
+except ${2:Exception} as ${3:e}:
+	$0'''
+
+[python.prop]
+description = "property"
+body = '''@property
+def ${1:name}(self):
+	return self._$1$0'''
+
+[bash.sb]
+description = "shebang, strict mode"
+body = '''#!/usr/bin/env bash
+set -euo pipefail
+
+$0'''
+
+[bash.fore]
+description = "for … in"
+body = '''for ${1:item} in ${2:"\$@"}; do
+	$0
+done'''

@@ -214,6 +214,9 @@ impl Debugger {
                 && !path.evaluated;
             let key: SharedString = format!("{}-{:?}", path.evaluated, path.indexes).into();
             let toggle_path: NodePath = path.clone();
+            // A watch: its own row, with edit and remove.
+            let watch = (path.evaluated && depth == 0).then(|| path.indexes[0]);
+            let waiting = watch.is_some() && node.var.value.is_empty() && !node.error;
             list =
                 list.child(
                     h_flex()
@@ -248,9 +251,19 @@ impl Debugger {
                                 div()
                                     .flex_none()
                                     .text_color(theme.muted_foreground)
-                                    .child("="),
+                                    .child(if node.error { ":" } else { "=" }),
                             )
-                            .child(div().truncate().child(node.var.value.clone()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .when(node.error, |this| this.text_color(theme.danger))
+                                    .when(waiting, |this| this.text_color(theme.muted_foreground))
+                                    .child(if waiting {
+                                        "–".to_string()
+                                    } else {
+                                        node.var.value.clone()
+                                    }),
+                            )
                             .when(!node.var.kind.is_empty(), |this| {
                                 this.child(
                                     div()
@@ -259,6 +272,44 @@ impl Debugger {
                                         .child(format!("{{{}}}", node.var.kind)),
                                 )
                             })
+                        })
+                        .when_some(watch, |this, ix| {
+                            let expression = node.var.name.clone();
+                            this.child(div().flex_1())
+                                .child(
+                                    Button::new(("watch-edit", ix))
+                                        .icon(IconName::SquarePen)
+                                        .ghost()
+                                        .xsmall()
+                                        .tooltip("Edit the watch")
+                                        .on_click(cx.listener(move |_, _, window, cx| {
+                                            cx.stop_propagation();
+                                            let debugger = cx.entity().downgrade();
+                                            crate::search::prompt_text(
+                                                "Edit Watch",
+                                                expression.clone(),
+                                                window,
+                                                cx,
+                                                move |text, _, cx| {
+                                                    _ = debugger.update(cx, |debugger, cx| {
+                                                        debugger.rename_watch(ix, text, cx)
+                                                    });
+                                                    true
+                                                },
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("watch-remove", ix))
+                                        .icon(IconName::Close)
+                                        .ghost()
+                                        .xsmall()
+                                        .tooltip("Remove the watch")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.remove_watch(ix, cx)
+                                        })),
+                                )
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.toggle_node(toggle_path.clone(), cx)
@@ -272,11 +323,11 @@ impl Debugger {
             .border_r_1()
             .border_color(theme.border)
             .child(
-                div().p_1().border_b_1().border_color(theme.border).child(
-                    Input::new(&self.eval_input)
-                        .xsmall()
-                        .disabled(self.state != RunState::Paused),
-                ),
+                div()
+                    .p_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(Input::new(&self.eval_input).xsmall()),
             )
             .child(list)
     }

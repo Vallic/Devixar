@@ -332,8 +332,8 @@ impl Welcome {
                         ))
                         .item(item(
                             "Open in File Manager",
-                            Rc::new(move |_, _, _| {
-                                crate::platform::open(&show);
+                            Rc::new(move |_, _, cx| {
+                                cx.open_with_system(&show);
                             }),
                         ))
                         .separator()
@@ -385,7 +385,7 @@ pub fn rename_dialog(
             .placeholder(folder.clone())
             .default_value(current)
     });
-    input.update(cx, |input, cx| input.focus(window, cx));
+    let field = input.clone();
     let on_done = Rc::new(on_done);
     let save = {
         let (input, root, folder) = (input.clone(), root.clone(), folder.clone());
@@ -430,6 +430,9 @@ pub fn rename_dialog(
                 ),
             )
     });
+    // After the dialog is open: it gives the focus back, on closing, to what had
+    // it when it opened, which must not be its own field.
+    field.update(cx, |input, cx| input.focus(window, cx));
 }
 
 impl Render for Welcome {
@@ -625,8 +628,28 @@ impl Render for Welcome {
             );
 
         v_flex()
+            .id("welcome")
             .size_full()
             .track_focus(&self.focus_handle)
+            // A folder dropped here opens as a project, a file with the
+            // project it belongs to.
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                if let Some(folder) = paths.paths().iter().find(|path| path.is_dir()) {
+                    this.open(folder.clone(), window, cx);
+                    return;
+                }
+                let targets: Vec<_> = paths
+                    .paths()
+                    .iter()
+                    .filter(|path| path.is_file())
+                    .map(|path| crate::instance::Target {
+                        path: path.clone(),
+                        at: None,
+                    })
+                    .collect();
+                // Not from inside this window's update: it opens windows.
+                cx.defer(move |cx| crate::app_root::open_targets(targets, cx));
+            }))
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(

@@ -9,9 +9,9 @@ Highlighting uses tree-sitter; the terminal uses alacritty's terminal engine.
 | Path | What |
 | --- | --- |
 | `src/workspace.rs` | Main window: layout, tool windows, actions, keymap, file watching |
-| `src/editor/` | Editor tabs, loading and saving, line operations |
+| `src/editor/` | Editor tabs, loading and saving, line operations (`edit_ops.rs`); the split editor (`groups.rs`); the find bar (`find.rs`); Home, Backspace and Enter (`caret.rs`); matching brackets and the word at the caret (`scan.rs`); selecting occurrences and by syntax (`select.rs`); changed-line marks and Rollback Lines (`changes.rs`); encodings (`encoding.rs`), a tab's encoding, line endings and language (`properties.rs`); tab titles and references (`titles.rs`); images (`image_view.rs`) |
 | `src/project_panel.rs` | Project tree |
-| `src/terminal/` | Terminal emulator view, PTY backend, tabs; keys as xterm and kitty keyboard protocol codes (`keys.rs`) |
+| `src/terminal/` | Terminal emulator view, PTY backend, tabs; keys as xterm and kitty keyboard protocol codes (`keys.rs`); links in the output and what they open (`links.rs`); find in the output (`find.rs`) |
 | `src/lsp.rs` | Language server client: completion, hover, definition, usages, rename, code actions, workspace edits |
 | `src/server_download.rs` | `devixar --install-server`: downloads single-binary language servers into Devixar's own folder |
 | `src/notifications.rs` | The Notifications tool window |
@@ -30,6 +30,12 @@ Highlighting uses tree-sitter; the terminal uses alacritty's terminal engine.
 | `src/blame_view.rs` | Annotate with Git Blame |
 | `src/docs.rs` | DevDocs download, storage, search and viewer |
 | `src/search.rs` | Picker popup, fuzzy file search, find in files |
+| `src/symbols.rs` | Go to Symbol: the project's classes and functions, from the language servers or the grammars |
+| `src/locations_panel.rs` | The Problems and Usages tool windows: places in files, by file |
+| `src/matching.rs`, `src/words.rs` | How well a completion fits what is typed; completion from the file's own words |
+| `src/snippet.rs`, `assets/snippets.toml`, `src/emmet.rs` | Snippets: built-in and `snippets.toml`, tab stops; Emmet abbreviations for HTML |
+| `src/scratch.rs` | Scratch files and untitled files |
+| `src/clipboard_history.rs` | Paste from History: the last texts copied in the editor, in memory |
 | `src/outline.rs`, `src/structure_panel.rs` | File structure from tree-sitter |
 | `src/tasks.rs` | Task detection and `.devixar/tasks.toml` |
 | `src/settings.rs`, `src/settings_view.rs` | `settings.toml`, the session, and the Settings window |
@@ -52,7 +58,7 @@ Highlighting uses tree-sitter; the terminal uses alacritty's terminal engine.
 | `site/` | The website builder: landing page, docs and changelog as static files ([Releasing](releasing.md#the-website)) |
 | `src/frameworks.rs` | Drupal, Laravel, Symfony, WordPress and Next.js detection |
 | `src/import.rs`, `src/keymap.rs` | Import of projects, settings, code style and shortcuts from JetBrains IDEs and VS Code; `keymap.toml` |
-| `src/memory.rs` | The status bar's memory indicator: Devixar's process and the programs it started, read with `sysinfo` |
+| `src/memory.rs` | The status bar's memory indicator: Devixar's process and the programs it started, read with `sysinfo`. Also hands freed memory back to the system on Linux (`malloc_trim`) after a tab, terminal or project closes |
 | `src/platform.rs` | What differs between Linux, macOS and Windows: opening files and links, the default shell |
 | `src/agents.rs` | Coding agents for the terminal's menu: known agent CLIs, your own, Ollama models |
 | `src/shortcuts.rs` | The Keyboard Shortcuts popup (F1), from the live keymap |

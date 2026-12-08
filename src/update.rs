@@ -70,8 +70,13 @@ impl Package {
 }
 
 pub fn package() -> Package {
-    let exe = std::env::current_exe().unwrap_or_default();
-    detect_package(&exe, std::env::var_os("APPIMAGE").is_some())
+    // Found once: it cannot change while the app runs, the About page asks on
+    // every frame it draws, and finding out may mean running `rpm`.
+    static PACKAGE: std::sync::OnceLock<Package> = std::sync::OnceLock::new();
+    *PACKAGE.get_or_init(|| {
+        let exe = std::env::current_exe().unwrap_or_default();
+        detect_package(&exe, std::env::var_os("APPIMAGE").is_some())
+    })
 }
 
 fn detect_package(exe: &Path, appimage: bool) -> Package {
@@ -298,7 +303,7 @@ pub fn install(cx: &mut App) {
     };
     let pkg = package();
     let Some(asset) = release.asset.clone().filter(|_| can_verify()) else {
-        crate::platform::open(release.page());
+        cx.open_url(&release.page());
         return;
     };
     set_status(Status::Installing(release.clone()), cx);

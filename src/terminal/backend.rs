@@ -314,6 +314,27 @@ impl Session {
         self.pid
     }
 
+    /// The folders the terminal's programs are in now: the one in the
+    /// foreground (a build, an agent), then the shell. Paths in the output
+    /// are written from one of these.
+    pub fn working_folders(&self) -> Vec<PathBuf> {
+        let mut pids: Vec<u32> = Vec::new();
+        #[cfg(unix)]
+        {
+            // SAFETY: tcgetpgrp only reads the PTY's foreground process group.
+            let foreground = unsafe { libc::tcgetpgrp(self.pty_fd) };
+            pids.extend(u32::try_from(foreground).ok().filter(|pid| *pid > 0));
+        }
+        pids.extend(self.pid);
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for folder in pids.into_iter().filter_map(process_folder) {
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+        folders
+    }
+
     /// Whether a program other than the shell runs in the foreground, such as
     /// a dev server or `npm install`.
     #[cfg(unix)]
@@ -340,6 +361,49 @@ pub fn default_shell() -> String {
     crate::platform::default_shell()
 }
 
+/// The folder a process is in now.
+#[cfg(target_os = "linux")]
+fn process_folder(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_folder(pid: u32) -> Option<PathBuf> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new().ok()?;
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        false,
+        ProcessRefreshKind::nothing()
+            .with_cwd(UpdateKind::Always)
+            .without_tasks(),
+    );
+    system.process(pid)?.cwd().map(PathBuf::from)
+}
+
+/// A terminal with no program behind it, and what it would send to one:
+/// tests write a program's output into it by hand.
+#[cfg(test)]
+pub fn test_term(
+    columns: usize,
+    lines: usize,
+    output: &[u8],
+) -> (Term<EventProxy>, smol::channel::Receiver<Event>) {
+    let (tx, events) = smol::channel::unbounded();
+    let size = GridSize {
+        columns,
+        lines,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    let mut term = Term::new(term_config(), &size, EventProxy(tx));
+    alacritty_terminal::vte::ansi::Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new(
+    )
+    .advance(&mut term, output);
+    (term, events)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     /// What Claude Code does at its start: ask, then turn the protocol on.
@@ -347,14 +411,7 @@ mod tests {
     fn programs_can_turn_on_the_kitty_keyboard_protocol() {
         use alacritty_terminal::vte::ansi::Processor;
 
-        let (tx, events) = smol::channel::unbounded();
-        let size = super::GridSize {
-            columns: 80,
-            lines: 24,
-            cell_width: 8,
-            cell_height: 16,
-        };
-        let mut term = super::Term::new(super::term_config(), &size, super::EventProxy(tx));
+        let (mut term, events) = super::test_term(80, 24, b"");
         let mut parser: Processor = Processor::new();
 
         parser.advance(&mut term, b"\x1b[?u");

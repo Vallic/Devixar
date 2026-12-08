@@ -71,6 +71,23 @@ pub struct Settings {
     pub autosave_delay: u64,
     /// Show whitespace characters in the editor.
     pub show_whitespace: bool,
+    /// Wrap long lines: in "text" (Markdown and plain text files), in "all"
+    /// files, or "off".
+    pub soft_wrap: String,
+    /// Mark the other places the word at the caret, or the selected text,
+    /// is written in the file.
+    pub highlight_occurrences: bool,
+    /// What files that are not UTF-8 are read as, e.g. "windows-1250".
+    pub legacy_encoding: String,
+    /// Draw a line at the column the file's code style lets lines reach.
+    pub right_margin: bool,
+    /// Complete words from the file itself where no language server does.
+    pub word_completion: bool,
+    /// Under the editor: the folders and file of the open tab, and the
+    /// symbols the caret is in.
+    pub breadcrumbs: bool,
+    /// Tab after an Emmet abbreviation in HTML expands it.
+    pub emmet: bool,
     /// Days to keep local history (versions of files); 0 turns it off.
     pub local_history_days: u64,
     /// The start screen's project list: "language" or "location" (folder).
@@ -99,6 +116,11 @@ pub struct Settings {
     /// The memory Devixar and the programs it started use, in the status
     /// bar; a click lists language servers, terminals and the rest.
     pub memory_indicator: bool,
+    /// The project tree selects the file of the tab you switch to.
+    pub select_opened_file: bool,
+    /// Folders that only hold one folder share a row in the project tree:
+    /// `src/main/java`.
+    pub compact_folders: bool,
     /// A window left in the background for this many minutes stops its
     /// language servers, and starts them again when you come back to it;
     /// 0 never stops them.
@@ -152,6 +174,13 @@ impl Default for Settings {
             autosave: true,
             autosave_delay: 3,
             show_whitespace: false,
+            soft_wrap: "text".into(),
+            highlight_occurrences: true,
+            legacy_encoding: "windows-1252".into(),
+            right_margin: true,
+            word_completion: true,
+            breadcrumbs: true,
+            emmet: true,
             local_history_days: 3,
             project_grouping: "language".into(),
             reopen_last_project: false,
@@ -163,6 +192,8 @@ impl Default for Settings {
             schema_store: true,
             line_blame: true,
             memory_indicator: true,
+            select_opened_file: false,
+            compact_folders: true,
             idle_servers_minutes: 30,
             xdebug_port: 9003,
             dlv_path: String::new(),
@@ -314,6 +345,54 @@ fn set_toml_path(text: &str, parts: &[&str], value: toml_edit::Value) -> Result<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remembers_the_latest_place_of_each_file() {
+        use super::{FilePlace, PLACES, remember_place};
+        let place = |path: &str, line| FilePlace {
+            path: path.into(),
+            line,
+            ..Default::default()
+        };
+        let mut places = vec![place("a", 1), place("b", 2)];
+        remember_place(&mut places, place("b", 9));
+        assert_eq!(places, vec![place("b", 9), place("a", 1)]);
+        for n in 0..PLACES + 5 {
+            remember_place(&mut places, place(&format!("f{n}"), 0));
+        }
+        assert_eq!(places.len(), PLACES);
+        assert_eq!(places[0].path.to_string_lossy(), format!("f{}", PLACES + 4));
+        // A session written before places were kept still loads.
+        let old: super::ProjectSession = serde_json::from_str(r#"{"root":"/p"}"#).unwrap();
+        assert!(old.places.is_empty());
+    }
+
+    #[test]
+    fn breakpoint_conditions_and_watches_are_kept_apart() {
+        // An older session still loads, and its breakpoints stay plain.
+        let old: super::ProjectSession =
+            serde_json::from_str(r#"{"root":"/p","breakpoints":{"a.go":[4]}}"#).unwrap();
+        assert_eq!(old.breakpoints["a.go"], [4]);
+        assert!(old.breakpoint_details.is_empty() && old.watches.is_empty());
+        // A newer one keeps the rows where older versions read them.
+        let mut new = old.clone();
+        new.breakpoint_details
+            .entry("a.go".into())
+            .or_default()
+            .insert(
+                4,
+                crate::debugger::Breakpoint {
+                    condition: "a == 2".into(),
+                    ..Default::default()
+                },
+            );
+        new.watches.push("a * 10".into());
+        let json = serde_json::to_value(&new).unwrap();
+        assert_eq!(json["breakpoints"]["a.go"][0], 4);
+        let back: super::ProjectSession = serde_json::from_value(json).unwrap();
+        assert_eq!(back.breakpoint_details["a.go"][&4].condition, "a == 2");
+        assert_eq!(back.watches, ["a * 10"]);
+    }
+
     use super::set_toml_value;
 
     #[test]
@@ -362,6 +441,47 @@ pub struct ProjectSession {
     /// Breakpoints: file relative to the project → 0-based rows.
     #[serde(default)]
     pub breakpoints: std::collections::BTreeMap<String, Vec<u32>>,
+    /// What breakpoints with a condition, hit count or log message do: file
+    /// → row → it. Apart from `breakpoints`, which older versions read.
+    #[serde(default)]
+    pub breakpoint_details: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<u32, crate::debugger::Breakpoint>,
+    >,
+    /// Expressions the Debug window shows at every stop.
+    #[serde(default)]
+    pub watches: Vec<String>,
+    /// Where the caret and the view were in the files last worked in, the
+    /// most recent first: a file opens again where it was left.
+    pub places: Vec<FilePlace>,
+    /// A split editor: "right" for two groups side by side, "down" for one
+    /// above the other.
+    pub split: Option<String>,
+    /// The open files that are in the second group.
+    pub split_files: Vec<PathBuf>,
+    /// The file shown in the group that `active_file` is not in.
+    pub split_shown: Option<PathBuf>,
+}
+
+/// The caret and the view of a file: 0-based line and column, and how far
+/// the text is scrolled.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct FilePlace {
+    pub path: PathBuf,
+    pub line: u32,
+    pub column: u32,
+    pub scroll: f32,
+}
+
+/// No more places than this are kept for a project.
+pub const PLACES: usize = 60;
+
+/// Puts `place` first in `places`, in place of an older one for its file.
+pub fn remember_place(places: &mut Vec<FilePlace>, place: FilePlace) {
+    places.retain(|old| old.path != place.path);
+    places.insert(0, place);
+    places.truncate(PLACES);
 }
 
 impl Session {

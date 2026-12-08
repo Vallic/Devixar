@@ -14,13 +14,26 @@ const SHORTCUTS: &[(&str, &str, &str, &str)] = &[
     ("General", "Settings", "settings", "Ctrl+Alt+S"),
     ("Navigation", "Go to File", "go-to-file", "Ctrl+Shift+N"),
     ("Navigation", "Recent Files", "recent-files", "Ctrl+E"),
+    ("Navigation", "Switch File", "switch-file", "Ctrl+Tab"),
     (
         "Navigation",
         "Find in Files",
         "find-in-files",
         "Ctrl+Shift+F",
     ),
+    (
+        "Navigation",
+        "Replace in Files",
+        "replace-in-files",
+        "Ctrl+Shift+R",
+    ),
     ("Navigation", "File Structure", "file-structure", "Ctrl+F12"),
+    (
+        "Navigation",
+        "Go to Symbol",
+        "go-to-symbol",
+        "Ctrl+Alt+Shift+N",
+    ),
     ("Navigation", "Go to Line", "go-to-line", "Ctrl+G"),
     (
         "Navigation",
@@ -41,6 +54,12 @@ const SHORTCUTS: &[(&str, &str, &str, &str)] = &[
         "Ctrl+Shift+B",
     ),
     ("Navigation", "Find Usages", "find-usages", "Alt+F7"),
+    (
+        "Navigation",
+        "Show Usages (in a list to choose from)",
+        "show-usages",
+        "Ctrl+Alt+F7",
+    ),
     ("Navigation", "Next Editor Tab", "next-tab", "Alt+Right"),
     (
         "Navigation",
@@ -49,6 +68,38 @@ const SHORTCUTS: &[(&str, &str, &str, &str)] = &[
         "Alt+Left",
     ),
     ("Navigation", "Close Tab", "close-tab", "Ctrl+F4"),
+    ("Navigation", "Reopen Closed Tab", "reopen-closed-tab", "—"),
+    (
+        "Navigation",
+        "Navigate Back",
+        "navigate-back",
+        "Ctrl+Alt+Left",
+    ),
+    (
+        "Navigation",
+        "Navigate Forward",
+        "navigate-forward",
+        "Ctrl+Alt+Right",
+    ),
+    ("Navigation", "Next Problem in File", "next-problem", "F2"),
+    (
+        "Navigation",
+        "Next Change",
+        "next-change",
+        "Ctrl+Alt+Shift+Down, Alt+F5",
+    ),
+    (
+        "Navigation",
+        "Previous Change",
+        "previous-change",
+        "Ctrl+Alt+Shift+Up, Alt+Shift+F5",
+    ),
+    (
+        "Navigation",
+        "Previous Problem in File",
+        "previous-problem",
+        "Shift+F2",
+    ),
     (
         "Navigation",
         "Select Current File in Project",
@@ -65,10 +116,73 @@ const SHORTCUTS: &[(&str, &str, &str, &str)] = &[
         "Ctrl+Enter",
     ),
     ("Editing", "Find", "find", "Ctrl+F"),
+    (
+        "Editing",
+        "Git: Rollback Lines",
+        "rollback-lines",
+        "Ctrl+Alt+Z",
+    ),
+    (
+        "Editing",
+        "Select Next Occurrence",
+        "select-next-occurrence",
+        "Alt+J",
+    ),
+    (
+        "Editing",
+        "Unselect Occurrence",
+        "unselect-occurrence",
+        "Alt+Shift+J",
+    ),
+    (
+        "Editing",
+        "Select All Occurrences",
+        "select-all-occurrences",
+        "Ctrl+Alt+Shift+J",
+    ),
+    ("Editing", "Expand Selection", "expand-selection", "Alt+Up"),
+    (
+        "Editing",
+        "Shrink Selection",
+        "shrink-selection",
+        "Alt+Down",
+    ),
+    ("Editing", "Find Next", "find-next", "F3"),
+    ("Editing", "Find Previous", "find-previous", "Shift+F3"),
+    (
+        "Editing",
+        "Go to Matching Bracket",
+        "go-to-matching-bracket",
+        "Ctrl+Shift+\\",
+    ),
+    (
+        "Editing",
+        "Add Caret Above",
+        "add-caret-above",
+        "Ctrl+Alt+Up",
+    ),
+    (
+        "Editing",
+        "Add Caret Below",
+        "add-caret-below",
+        "Ctrl+Alt+Down",
+    ),
     ("Editing", "Replace", "replace", "Ctrl+R"),
     ("Editing", "Comment Line", "comment-line", "Ctrl+/"),
     ("Editing", "Comment Block", "comment-block", "Ctrl+Shift+/"),
     ("Editing", "Duplicate Line", "duplicate-line", "Ctrl+D"),
+    (
+        "Editing",
+        "Paste from History",
+        "paste-from-history",
+        "Ctrl+Shift+V",
+    ),
+    (
+        "Editing",
+        "Insert Snippet (or type a prefix, then Tab)",
+        "insert-snippet",
+        "Ctrl+J",
+    ),
     ("Editing", "Delete Line", "delete-line", "Ctrl+Y"),
     ("Editing", "Move Line Up", "move-line-up", "Alt+Shift+Up"),
     (
@@ -92,9 +206,39 @@ const SHORTCUTS: &[(&str, &str, &str, &str)] = &[
         "Ctrl+Alt+O",
     ),
     ("Editing", "Auto-Indent Lines", "auto-indent", "Ctrl+Alt+I"),
+    ("Editing", "Join Lines", "join-lines", "Ctrl+Shift+J"),
+    ("Editing", "Toggle Case", "toggle-case", "Ctrl+Shift+U"),
+    ("Editing", "Start New Line", "start-new-line", "Shift+Enter"),
+    (
+        "Editing",
+        "Start New Line Before Current",
+        "start-new-line-above",
+        "Ctrl+Alt+Enter",
+    ),
+    (
+        "Editing",
+        "Copy / Cut the Line (nothing selected)",
+        "",
+        "Ctrl+C / Ctrl+X",
+    ),
+    ("Editing", "Collapse", "collapse", "Ctrl+Shift+["),
+    ("Editing", "Expand", "expand", "Ctrl+Shift+]"),
     ("Editing", "Markdown Preview", "", "Ctrl+Shift+M"),
     ("Editing", "Save", "save", "Ctrl+S"),
     ("Editing", "Save All", "save-all", "Ctrl+Shift+S"),
+    ("Editing", "Copy Path", "copy-path", "Ctrl+Shift+C"),
+    (
+        "Editing",
+        "Copy Reference (path:line)",
+        "copy-reference",
+        "Ctrl+Alt+Shift+C",
+    ),
+    (
+        "Editing",
+        "New Scratch File",
+        "new-scratch-file",
+        "Ctrl+Alt+Shift+Insert",
+    ),
     ("Run", "Run Task", "run-task", "Alt+Shift+F10"),
     ("Run", "Run", "rerun", "Shift+F10"),
     ("Run", "Rerun Last Task", "rerun-last", "Ctrl+F5"),
@@ -113,12 +257,27 @@ const SHORTCUTS: &[(&str, &str, &str, &str)] = &[
     ("Debug", "Step Out", "step-out", "Shift+F8"),
     ("Debug", "Stop", "debug-stop", "Ctrl+F2"),
     ("Debug", "Toggle Breakpoint", "toggle-breakpoint", "Ctrl+F8"),
+    (
+        "Debug",
+        "Breakpoint Condition, Hit Count, Log (or right-click it)",
+        "edit-breakpoint",
+        "Ctrl+Shift+F8",
+    ),
     ("Tool Windows", "Project", "toggle-project", "Alt+1"),
     ("Tool Windows", "Search", "toggle-search", "Alt+3"),
     ("Tool Windows", "Debug", "toggle-debug", "Alt+5"),
     ("Tool Windows", "Structure", "toggle-structure", "Alt+7"),
     ("Tool Windows", "Documentation", "toggle-docs", "Alt+8"),
     ("Tool Windows", "Git", "toggle-git", "Alt+9"),
+    ("Tool Windows", "Git: Commit", "git-commit", "Ctrl+K"),
+    ("Tool Windows", "Git: Push", "git-push", "Ctrl+Shift+K"),
+    ("Tool Windows", "Git: Pull", "git-pull", "Ctrl+T"),
+    (
+        "Tool Windows",
+        "Problems Tool Window",
+        "toggle-problems",
+        "Alt+6",
+    ),
     ("Tool Windows", "Notifications", "toggle-notifications", "—"),
     (
         "Tool Windows",
@@ -130,6 +289,12 @@ const SHORTCUTS: &[(&str, &str, &str, &str)] = &[
     ("Tool Windows", "Databases", "toggle-databases", "—"),
     ("Tool Windows", "Terminal", "toggle-terminal", "Alt+F12"),
     ("Tool Windows", "Back to the Editor", "", "Esc"),
+    (
+        "Tool Windows",
+        "Hide All Tool Windows",
+        "hide-tool-windows",
+        "Ctrl+Shift+F12",
+    ),
     ("View", "Zoom In", "zoom-in", "Ctrl+="),
     ("View", "Zoom Out", "zoom-out", "Ctrl+-"),
     ("View", "Reset Zoom", "reset-zoom", "Ctrl+0"),
@@ -138,6 +303,20 @@ const SHORTCUTS: &[(&str, &str, &str, &str)] = &[
     ("Project Tree", "Open", "", "Enter / F4"),
     ("Project Tree", "Rename", "", "Shift+F6"),
     ("Project Tree", "Delete", "", "Delete"),
+    (
+        "Project Tree",
+        "Select more",
+        "",
+        "Ctrl+Click / Shift+Click / Shift+Up / Shift+Down",
+    ),
+    ("Project Tree", "Select all", "", "Ctrl+A"),
+    (
+        "Project Tree",
+        "Copy / Cut / Paste files",
+        "",
+        "Ctrl+C / Ctrl+X / Ctrl+V",
+    ),
+    ("Project Tree", "Duplicate", "", "Ctrl+D"),
     (
         "Terminal",
         "New Terminal or Coding Agent",
@@ -157,6 +336,13 @@ const SHORTCUTS: &[(&str, &str, &str, &str)] = &[
         "Ctrl+PageDown / Ctrl+PageUp",
     ),
     ("Terminal", "Close Terminal Tab", "", "Ctrl+F4"),
+    ("Terminal", "Find in Terminal", "", "Ctrl+Shift+F"),
+    (
+        "Terminal",
+        "Rename Terminal Tab",
+        "",
+        "Double-click the tab",
+    ),
     ("Lists and Pickers", "Move", "", "Up / Down"),
     ("Lists and Pickers", "Open", "", "Enter"),
     ("Lists and Pickers", "Close", "", "Esc"),
@@ -183,7 +369,10 @@ fn describe(binding: &KeyBinding) -> String {
                     .into(),
                 );
             }
-            if m.shift {
+            // A symbol bound as typed with Shift ("ctrl-{") reads as Shift and
+            // its key: the same as its other spelling, so shown once.
+            let plain = crate::keymap::unshifted(ks.key()).filter(|_| !m.shift);
+            if m.shift || plain.is_some() {
                 parts.push("Shift".into());
             }
             if m.platform {
@@ -196,7 +385,7 @@ fn describe(binding: &KeyBinding) -> String {
                     .into(),
                 );
             }
-            parts.push(key_name(ks.key()));
+            parts.push(key_name(plain.unwrap_or(ks.key())));
             parts.join("+")
         })
         .collect::<Vec<_>>()

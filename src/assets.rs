@@ -26,6 +26,7 @@ gpui_kit::assets::icon_assets!(
         FileType,
         Files,
         FolderTree,
+        Funnel,
         GitBranch,
         GitGraph,
         Hammer,
@@ -33,6 +34,7 @@ gpui_kit::assets::icon_assets!(
         Keyboard,
         ListTodo,
         ListTree,
+        LocateFixed,
         Package,
         Phone,
         PhoneOff,
@@ -59,6 +61,9 @@ pub const LOGO: &str = "brand/devixar.svg";
 
 /// A filled dot, painted in the breakpoint color.
 const BREAKPOINT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7" fill="currentColor"/></svg>"#;
+/// A ring around a dot: a breakpoint with a condition, hit count or log
+/// message.
+const CONDITION_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="3"/><circle cx="12" cy="12" r="2.5" fill="currentColor"/></svg>"#;
 /// An arrow, for the line the program is paused on.
 const EXECUTION_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 8h9V4l8 8-8 8v-4H4z" fill="currentColor"/></svg>"#;
 
@@ -71,6 +76,9 @@ impl AssetSource for AppAssets {
         }
         if path == crate::debugger::BREAKPOINT_ICON {
             return Ok(Some(Cow::Borrowed(BREAKPOINT_SVG.as_bytes())));
+        }
+        if path == crate::debugger::CONDITION_ICON {
+            return Ok(Some(Cow::Borrowed(CONDITION_SVG.as_bytes())));
         }
         if path == crate::debugger::EXECUTION_ICON {
             return Ok(Some(Cow::Borrowed(EXECUTION_SVG.as_bytes())));

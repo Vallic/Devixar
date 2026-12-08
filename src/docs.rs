@@ -1104,7 +1104,7 @@ impl DocsPanel {
                         .ghost()
                         .xsmall()
                         .tooltip(url.clone())
-                        .on_click(move |_, _, _| crate::platform::open(&url))
+                        .on_click(move |_, _, cx| cx.open_url(&url))
                 }))
                 .into_any_element(),
         )

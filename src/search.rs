@@ -1,10 +1,12 @@
 //! Go to File, Recent Files, Find in Files and Run Task: one picker popup
 //! with a different source of items each.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::list::{List, ListDelegate, ListItem, ListState};
 use gpui_kit::component::{
     ActiveTheme as _, IndexPath, Sizable as _, WindowExt as _, h_flex, v_flex,
@@ -46,6 +48,22 @@ pub enum Pick {
         reference: String,
         path: PathBuf,
     },
+    /// Read the active file again in an encoding, or save it in one.
+    Encoding {
+        encoding: crate::editor::encoding::FileEncoding,
+        save: bool,
+    },
+    /// CRLF line endings for the active file, or LF.
+    LineEndings(bool),
+    /// A language for the active file, by its id; `None` for the one its
+    /// name says.
+    Language(Option<String>),
+    /// A new scratch file with this extension.
+    NewScratch(String),
+    /// A text from the clipboard history, by its place in it.
+    Paste(usize),
+    /// Insert the snippet with this prefix.
+    Snippet(String),
 }
 
 #[derive(Clone, Debug)]
@@ -60,12 +78,41 @@ pub struct PickerItem {
 pub type Source = Rc<dyn Fn(String, &mut App) -> Task<Vec<PickerItem>>>;
 pub type OnPick = Rc<dyn Fn(Pick, bool, &mut Window, &mut App)>;
 
+actions!(search, [ToggleIncluded, SwitcherNext, SwitcherPrevious]);
+
+const PICKER: &str = "Picker";
+
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("alt-i", ToggleIncluded, Some(PICKER)),
+        // Tab again, with Ctrl still held, in the Ctrl+Tab switcher.
+        KeyBinding::new("ctrl-tab", SwitcherNext, Some(PICKER)),
+        KeyBinding::new("ctrl-shift-tab", SwitcherPrevious, Some(PICKER)),
+    ]);
+}
+
+/// What switches a picker's toggle and searches again.
+type Switch = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// A choice beside a picker's title, Go to File's "Include ignored files":
+/// a click or Alt+I switches it, and the list is searched again.
+pub struct PickerToggle {
+    pub label: &'static str,
+    pub on: Rc<Cell<bool>>,
+}
+
 pub struct Picker {
+    /// What was searched for last, to search again when a toggle changes.
+    query: String,
     items: Vec<PickerItem>,
     selected: Option<usize>,
     source: Source,
     on_pick: OnPick,
     empty_text: SharedString,
+    /// Ctrl was let go before the list came: open the first item then.
+    pick_on_load: bool,
+    /// Picked already; the switcher picks once.
+    done: bool,
 }
 
 impl ListDelegate for Picker {
@@ -77,6 +124,7 @@ impl ListDelegate for Picker {
         window: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) -> Task<()> {
+        self.query = query.to_string();
         let search = (self.source)(query.to_string(), cx);
         cx.spawn_in(window, async move |this, window| {
             let items = search.await;
@@ -84,6 +132,9 @@ impl ListDelegate for Picker {
                 let any = !items.is_empty();
                 list.delegate_mut().items = items;
                 list.set_selected_index(any.then(IndexPath::default), window, cx);
+                if any && list.delegate().pick_on_load {
+                    list.delegate_mut().confirm(false, window, cx);
+                }
                 cx.notify();
             });
         })
@@ -160,9 +211,13 @@ impl ListDelegate for Picker {
     }
 
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
+        if self.done {
+            return;
+        }
         let Some(item) = self.selected.and_then(|ix| self.items.get(ix)) else {
             return;
         };
+        self.done = true;
         let pick = item.pick.clone();
         let on_pick = self.on_pick.clone();
         window.close_dialog(cx);
@@ -203,13 +258,9 @@ pub fn prompt_text(
     cx: &mut App,
     on_submit: impl Fn(String, &mut Window, &mut App) -> bool + 'static,
 ) {
-    use gpui_kit::component::input::{Input, InputEvent, InputState};
+    use gpui_kit::component::input::{Input, InputState};
     let title: SharedString = title.into();
     let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
-    input.update(cx, |state, cx| {
-        state.focus(window, cx);
-        state.select_all(window, cx);
-    });
     let on_submit = Rc::new(on_submit);
     let submit = {
         let (input, on_submit) = (input.clone(), on_submit.clone());
@@ -218,18 +269,10 @@ pub fn prompt_text(
             !value.is_empty() && on_submit(value, window, cx)
         }
     };
-    let subscription = Rc::new(window.subscribe(&input, cx, {
-        let submit = submit.clone();
-        move |_, event: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { .. } = event
-                && submit(window, cx)
-            {
-                window.close_dialog(cx);
-            }
-        }
-    }));
+    // Enter in the field confirms through the dialog, whose own Enter is its
+    // OK button: a listener for the field's Enter would submit twice.
+    let field = input.clone();
     window.open_dialog(cx, move |dialog, _, _| {
-        let _keep = subscription.clone();
         let submit = submit.clone();
         dialog
             .title(title.clone())
@@ -240,6 +283,12 @@ pub fn prompt_text(
                     .show_cancel(true)
                     .on_ok(move |_, window, cx| submit(window, cx)),
             )
+    });
+    // A dialog gives the focus back, on closing, to what had it when it opened:
+    // so the field takes the focus only once the dialog is open.
+    field.update(cx, |state, cx| {
+        state.focus(window, cx);
+        state.select_all(window, cx);
     });
 }
 
@@ -253,29 +302,181 @@ pub fn open_picker(
     window: &mut Window,
     cx: &mut App,
 ) {
+    open_picker_with(
+        title,
+        placeholder,
+        initial_query,
+        source,
+        on_pick,
+        None,
+        window,
+        cx,
+    );
+}
+
+/// [`open_picker`] with a choice beside the title.
+#[allow(clippy::too_many_arguments)]
+pub fn open_picker_with(
+    title: impl Into<SharedString>,
+    placeholder: &'static str,
+    initial_query: &str,
+    source: Source,
+    on_pick: OnPick,
+    toggle: Option<PickerToggle>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open(
+        title,
+        placeholder,
+        initial_query,
+        source,
+        on_pick,
+        toggle,
+        false,
+        window,
+        cx,
+    );
+}
+
+/// The Ctrl+Tab switcher: a list that opens its selected item when Ctrl
+/// is let go, so a quick Ctrl+Tab goes straight to the first one. Tab, with
+/// Ctrl still held, moves down; Shift+Tab up.
+pub fn open_switcher(
+    title: impl Into<SharedString>,
+    placeholder: &'static str,
+    source: Source,
+    on_pick: OnPick,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open(
+        title,
+        placeholder,
+        "",
+        source,
+        on_pick,
+        None,
+        true,
+        window,
+        cx,
+    );
+}
+
+/// Opens the selected item, or the first one once the list is there.
+fn pick_now(state: &Entity<ListState<Picker>>, window: &mut Window, cx: &mut App) {
+    state.update(cx, |list, cx| {
+        let picker = list.delegate_mut();
+        if picker.selected.is_some() {
+            picker.confirm(false, window, cx);
+        } else {
+            picker.pick_on_load = true;
+        }
+    });
+}
+
+/// Moves the selection `step` rows, round the end of the list.
+fn step(state: &Entity<ListState<Picker>>, step: isize, window: &mut Window, cx: &mut App) {
+    state.update(cx, |list, cx| {
+        let count = list.delegate().items.len();
+        if count == 0 {
+            return;
+        }
+        let row = list.selected_index().map_or(0, |ix| ix.row);
+        let next = (row as isize + step).rem_euclid(count as isize) as usize;
+        list.set_selected_index(Some(IndexPath::new(next)), window, cx);
+        list.scroll_to_selected_item(window, cx);
+        cx.notify();
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open(
+    title: impl Into<SharedString>,
+    placeholder: &'static str,
+    initial_query: &str,
+    source: Source,
+    on_pick: OnPick,
+    toggle: Option<PickerToggle>,
+    switcher: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let picker = Picker {
+        query: String::new(),
         items: Vec::new(),
         selected: None,
         source,
         on_pick,
         empty_text: "Nothing found".into(),
+        pick_on_load: false,
+        done: false,
     };
     let state = cx.new(|cx| ListState::new(picker, window, cx).searchable(true));
     let title: SharedString = title.into();
     let initial_query = initial_query.to_string();
-    state.update(cx, |list, cx| {
-        list.set_query(&initial_query, window, cx);
-        list.focus(window, cx);
+    state.update(cx, |list, cx| list.set_query(&initial_query, window, cx));
+    let list = state.clone();
+    // Switches the toggle and searches again for what is typed.
+    let switch: Option<(Switch, &'static str, Rc<Cell<bool>>)> = toggle.map(|toggle| {
+        let (on, state) = (toggle.on.clone(), state.clone());
+        let switch: Switch = Rc::new(move |window, cx| {
+            on.set(!on.get());
+            state.update(cx, |list, cx| {
+                let query = list.delegate().query.clone();
+                list.set_query(&query, window, cx);
+            });
+        });
+        (switch, toggle.label, toggle.on)
     });
     window.open_dialog(cx, move |dialog, _, cx| {
+        let checkbox = switch.clone().map(|(switch, label, on)| {
+            Checkbox::new("picker-toggle")
+                .label(format!("{label} (Alt+I)"))
+                .checked(on.get())
+                .small()
+                .on_click(move |_, window, cx| switch(window, cx))
+        });
+        let shortcut = switch.clone().map(|(switch, ..)| switch);
         dialog
             // The dialog has no padding, so the list runs edge to edge; the
             // title keeps its own.
-            .title(div().px_4().pt_3().pb_2().child(title.clone()))
+            .title(
+                h_flex()
+                    .w_full()
+                    .pl_4()
+                    // Clear of the dialog's close button.
+                    .pr_12()
+                    .pt_3()
+                    .pb_2()
+                    .gap_3()
+                    .child(title.clone())
+                    .child(div().flex_1())
+                    .children(checkbox),
+            )
             .w(px(720.))
             .p_0()
             .child(
                 v_flex()
+                    .key_context(PICKER)
+                    .when_some(shortcut, |this, switch| {
+                        this.on_action(move |_: &ToggleIncluded, window, cx| switch(window, cx))
+                    })
+                    .when(switcher, |this| {
+                        let (next, previous, released) =
+                            (state.clone(), state.clone(), state.clone());
+                        this.on_action(move |_: &SwitcherNext, window, cx| {
+                            step(&next, 1, window, cx)
+                        })
+                        .on_action(move |_: &SwitcherPrevious, window, cx| {
+                            step(&previous, -1, window, cx)
+                        })
+                        .on_modifiers_changed(move |event, window, cx| {
+                            if !event.modifiers.control {
+                                pick_now(&released, window, cx);
+                            }
+                        })
+                    })
                     .h(px(440.))
                     .border_t_1()
                     .border_color(cx.theme().border)
@@ -287,21 +488,77 @@ pub fn open_picker(
             )
             .footer(div())
     });
+    // After the dialog is open, as in `prompt`: closing the picker then puts the
+    // focus back where it was, in the editor or the terminal, not nowhere.
+    list.update(cx, |list, cx| list.focus(window, cx));
+    if switcher {
+        // Ctrl let go before the switcher was drawn: nothing was listening.
+        window.on_next_frame(move |window, cx| {
+            if !window.modifiers().control {
+                pick_now(&list, window, cx);
+            }
+        });
+    }
 }
 
 // ------------------------------------------------------------------ files
 
-/// All files of the project, relative to the root, for Go to File.
-pub fn scan_files(root: &Path) -> Vec<String> {
-    let mut files = Vec::new();
-    let walker = ignore::WalkBuilder::new(root)
+/// What is in `new` and not in `old`, and what is in `old` and not in
+/// `new`: both lists sorted, as [`scan_files`] gives them.
+pub fn added_and_removed<'a>(old: &'a [String], new: &'a [String]) -> (Vec<&'a str>, Vec<&'a str>) {
+    let (mut added, mut removed) = (Vec::new(), Vec::new());
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        match (old.get(i), new.get(j)) {
+            (Some(a), Some(b)) if a == b => {
+                i += 1;
+                j += 1;
+            }
+            (Some(a), Some(b)) if a < b => {
+                removed.push(a.as_str());
+                i += 1;
+            }
+            (Some(_), Some(b)) | (None, Some(b)) => {
+                added.push(b.as_str());
+                j += 1;
+            }
+            (Some(a), None) => {
+                removed.push(a.as_str());
+                i += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    (added, removed)
+}
+
+/// A walk of the files in `scope`: without what `.gitignore` and the other
+/// ignore files leave out, unless `include_ignored`, and only what `mask`
+/// lets through. Never `.git`.
+fn walker(scope: &Path, include_ignored: bool, mask: Option<&Mask>) -> ignore::Walk {
+    let mut builder = ignore::WalkBuilder::new(scope);
+    builder
         .hidden(false)
-        .git_ignore(true)
-        .git_exclude(true)
-        .parents(true)
-        .filter_entry(|e| e.file_name() != ".git")
-        .build();
-    for entry in walker.flatten() {
+        .filter_entry(|e| e.file_name() != ".git");
+    if let Some(mask) = mask {
+        builder.overrides(mask.clone());
+    }
+    if include_ignored {
+        builder
+            .ignore(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .parents(false);
+    }
+    builder.build()
+}
+
+/// All files of the project, relative to the root, for Go to File: those
+/// that the ignore files leave out too with `include_ignored`.
+pub fn scan_files(root: &Path, include_ignored: bool) -> Vec<String> {
+    let mut files = Vec::new();
+    for entry in walker(root, include_ignored, None).flatten() {
         if entry.file_type().is_some_and(|t| t.is_file()) {
             if let Ok(rel) = entry.path().strip_prefix(root) {
                 files.push(rel.to_string_lossy().to_string());
@@ -403,6 +660,9 @@ pub struct FindOptions {
     pub regex: bool,
     pub case_sensitive: bool,
     pub whole_word: bool,
+    /// Also in the files that `.gitignore` leaves out: `vendor`,
+    /// `node_modules`, build output.
+    pub include_ignored: bool,
 }
 
 pub fn build_regex(query: &str, options: FindOptions) -> Option<regex::Regex> {
@@ -441,13 +701,11 @@ pub fn find_in_files(
     scope: &Path,
     regex: &regex::Regex,
     limit: usize,
+    include_ignored: bool,
+    mask: Option<&Mask>,
 ) -> Vec<FindMatch> {
     let mut out = Vec::new();
-    let walker = ignore::WalkBuilder::new(scope)
-        .hidden(false)
-        .filter_entry(|e| e.file_name() != ".git")
-        .build();
-    for entry in walker.flatten() {
+    for entry in walker(scope, include_ignored, mask).flatten() {
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
@@ -493,10 +751,133 @@ pub fn find_in_files(
     out
 }
 
-pub fn find_source(root: PathBuf, scope: PathBuf, options: FindOptions) -> Source {
+/// Which files a search looks in: gitignore-style globs.
+pub type Mask = ignore::overrides::Override;
+
+/// The file mask typed in the Search tool window: globs split by commas,
+/// as in `.gitignore`. `*.php` takes those files only; `!tests/**` leaves
+/// a folder out. None when empty.
+pub fn parse_mask(root: &Path, mask: &str) -> Result<Option<Mask>, String> {
+    let globs: Vec<&str> = mask
+        .split(',')
+        .map(str::trim)
+        .filter(|glob| !glob.is_empty())
+        .collect();
+    if globs.is_empty() {
+        return Ok(None);
+    }
+    let mut builder = ignore::overrides::OverrideBuilder::new(root);
+    for glob in globs {
+        builder
+            .add(glob)
+            .map_err(|err| format!("File mask: {err}"))?;
+    }
+    builder
+        .build()
+        .map(Some)
+        .map_err(|err| format!("File mask: {err}"))
+}
+
+/// `text` with every match replaced, line by line as the search matches
+/// (so `^` and `$` are a line's ends), and how many there were. Line ends,
+/// CRLF too, stay. None when nothing matched.
+pub fn replace_in_text(
+    text: &str,
+    regex: &regex::Regex,
+    template: &str,
+    expand: bool,
+) -> Option<(String, usize)> {
+    let mut out = String::with_capacity(text.len());
+    let mut count = 0;
+    for line in text.split_inclusive('\n') {
+        let body = line
+            .strip_suffix('\n')
+            .map_or(line, |l| l.strip_suffix('\r').unwrap_or(l));
+        let (replaced, n) = crate::editor::find::replace_all(body, regex, template, expand);
+        count += n;
+        out.push_str(&replaced);
+        out.push_str(&line[body.len()..]);
+    }
+    (count > 0).then_some((out, count))
+}
+
+/// A file Replace in Files changes, and how many matches it has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplaceTarget {
+    pub path: PathBuf,
+    pub rel: String,
+    pub count: usize,
+}
+
+/// Files that Replace in Files leaves alone: larger than Local History
+/// keeps, or not UTF-8 text.
+pub const REPLACE_MAX: u64 = 2 * 1024 * 1024;
+const REPLACE_FILES: usize = 5000;
+
+/// Every file with matches, as Replace in Files would change them, and the
+/// number of files with matches it cannot change (too large, not UTF-8).
+pub fn replace_targets(
+    root: &Path,
+    regex: &regex::Regex,
+    template: &str,
+    expand: bool,
+    include_ignored: bool,
+    mask: Option<&Mask>,
+) -> (Vec<ReplaceTarget>, usize) {
+    let (mut out, mut skipped) = (Vec::new(), 0);
+    for entry in walker(root, include_ignored, mask).flatten() {
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let Ok(size) = entry.metadata().map(|m| m.len()) else {
+            continue;
+        };
+        if size > 4 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        if bytes[..bytes.len().min(8192)].contains(&0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let Some((_, count)) = replace_in_text(&text, regex, template, expand) else {
+            continue;
+        };
+        if size > REPLACE_MAX || std::str::from_utf8(&bytes).is_err() {
+            skipped += 1;
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(root)
+            .unwrap_or(entry.path())
+            .to_string_lossy()
+            .to_string();
+        out.push(ReplaceTarget {
+            path: entry.path().to_path_buf(),
+            rel,
+            count,
+        });
+        if out.len() >= REPLACE_FILES {
+            break;
+        }
+    }
+    out.sort_by(|a, b| a.rel.cmp(&b.rel));
+    (out, skipped)
+}
+
+pub fn find_source(
+    root: PathBuf,
+    scope: PathBuf,
+    options: FindOptions,
+    include_ignored: Rc<Cell<bool>>,
+) -> Source {
     Rc::new(move |query: String, cx: &mut App| {
         let root = root.clone();
         let scope = scope.clone();
+        let include_ignored = include_ignored.get();
         let executor = cx.background_executor().clone();
         cx.background_spawn(async move {
             // Wait for typing to pause; a newer query drops this task.
@@ -518,7 +899,7 @@ pub fn find_source(root: PathBuf, scope: PathBuf, options: FindOptions) -> Sourc
             let Some(regex) = build_regex(query, options) else {
                 return Vec::new();
             };
-            find_in_files(&root, &scope, &regex, 2000)
+            find_in_files(&root, &scope, &regex, 2000, include_ignored, None)
                 .into_iter()
                 .map(|m| {
                     let file = m.rel.rsplit('/').next().unwrap_or(&m.rel).to_string();
@@ -540,6 +921,110 @@ pub fn find_source(root: PathBuf, scope: PathBuf, options: FindOptions) -> Sourc
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ignored_files_only_when_asked_for() {
+        use super::{FindOptions, build_regex, find_in_files, scan_files};
+        let dir = std::env::temp_dir().join(format!("devixar-ignored-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("vendor/lib")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(".ignore"), "vendor/\n").unwrap();
+        std::fs::write(dir.join("src/app.php"), "<?php new Thing();\n").unwrap();
+        std::fs::write(dir.join("vendor/lib/Thing.php"), "<?php class Thing {}\n").unwrap();
+        // Paths are shown as the system writes them: `src\app.php` on Windows.
+        let slashes = |paths: Vec<String>| -> Vec<String> {
+            paths.into_iter().map(|p| p.replace('\\', "/")).collect()
+        };
+        assert_eq!(slashes(scan_files(&dir, false)), [".ignore", "src/app.php"]);
+        assert_eq!(
+            slashes(scan_files(&dir, true)),
+            [".ignore", "src/app.php", "vendor/lib/Thing.php"]
+        );
+        let regex = build_regex("Thing", FindOptions::default()).unwrap();
+        let found = |include: bool| -> Vec<String> {
+            find_in_files(&dir, &dir, &regex, 10, include, None)
+                .into_iter()
+                .map(|m| m.rel.replace('\\', "/"))
+                .collect()
+        };
+        assert_eq!(found(false), ["src/app.php"]);
+        let mut all = found(true);
+        all.sort();
+        assert_eq!(all, ["src/app.php", "vendor/lib/Thing.php"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replaces_line_by_line() {
+        use super::{FindOptions, build_regex, replace_in_text};
+        let literal = build_regex("cost", FindOptions::default()).unwrap();
+        // A literal `$` stays a `$`; CRLF stays CRLF.
+        assert_eq!(
+            replace_in_text("cost\r\nno\r\ncost cost", &literal, "$price", false),
+            Some(("$price\r\nno\r\n$price $price".to_string(), 3))
+        );
+        assert_eq!(replace_in_text("none here", &literal, "x", false), None);
+        let regex = |q: &str| {
+            build_regex(
+                q,
+                FindOptions {
+                    regex: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        // Groups, and `^` / `$` at each line's ends.
+        assert_eq!(
+            replace_in_text("a=1\nb=2\n", &regex(r"^(\w)=(\d)$"), "${2}=$1", true),
+            Some(("1=a\n2=b\n".to_string(), 2))
+        );
+    }
+
+    #[test]
+    fn a_mask_picks_the_files() {
+        use super::{FindOptions, build_regex, find_in_files, parse_mask, replace_targets};
+        let dir = std::env::temp_dir().join(format!("devixar-mask-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join("src/a.php"), "old old\n").unwrap();
+        std::fs::write(dir.join("src/b.js"), "old\n").unwrap();
+        std::fs::write(dir.join("tests/c.php"), "old\n").unwrap();
+        std::fs::write(dir.join("latin1.php"), b"old \xe9\n").unwrap();
+        let regex = build_regex("old", FindOptions::default()).unwrap();
+        let mask = parse_mask(&dir, "*.php, !tests/**").unwrap();
+        let mut found: Vec<String> = find_in_files(&dir, &dir, &regex, 10, false, mask.as_ref())
+            .into_iter()
+            .map(|m| m.rel.replace('\\', "/"))
+            .collect();
+        found.sort();
+        assert_eq!(found, ["latin1.php", "src/a.php"]);
+        // The file that is not UTF-8 is found but not changed.
+        let (targets, skipped) = replace_targets(&dir, &regex, "new", false, false, mask.as_ref());
+        let targets: Vec<(String, usize)> = targets
+            .into_iter()
+            .map(|t| (t.rel.replace('\\', "/"), t.count))
+            .collect();
+        assert_eq!(targets, [("src/a.php".to_string(), 2)]);
+        assert_eq!(skipped, 1);
+        assert!(parse_mask(&dir, " , ").unwrap().is_none());
+        assert!(parse_mask(&dir, "src/{a").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finds_what_was_added_and_removed() {
+        use super::added_and_removed;
+        let list =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+        let old = list(&["a.php", "b.php", "src/c.php", "src/d.php"]);
+        let new = list(&["a.php", "a2.php", "src/c.php", "src/e.php", "z.php"]);
+        let (added, removed) = added_and_removed(&old, &new);
+        assert_eq!(added, ["a2.php", "src/e.php", "z.php"]);
+        assert_eq!(removed, ["b.php", "src/d.php"]);
+        assert_eq!(added_and_removed(&old, &old), (vec![], vec![]));
+        assert_eq!(added_and_removed(&[], &old).0.len(), 4);
+    }
+
     use super::{FindOptions, build_regex, fuzzy_files, parse_line_suffix};
 
     #[test]

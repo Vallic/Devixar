@@ -62,6 +62,7 @@ pub const COMMANDS: &[&str] = &[
     "go-to-file",
     "recent-files",
     "find-in-files",
+    "replace-in-files",
     "file-structure",
     "find-action",
     "run-task",
@@ -92,6 +93,41 @@ pub const COMMANDS: &[&str] = &[
     "quick-docs",
     "find",
     "replace",
+    "paste-from-history",
+    "insert-snippet",
+    "rollback-lines",
+    "previous-change",
+    "next-change",
+    "git-pull",
+    "git-push",
+    "git-commit",
+    "switch-file",
+    "toggle-problems",
+    "toggle-usages",
+    "show-usages",
+    "go-to-symbol",
+    "copy-path",
+    "copy-relative-path",
+    "copy-reference",
+    "split-right",
+    "split-down",
+    "move-tab-to-other-group",
+    "focus-other-group",
+    "unsplit",
+    "save-as",
+    "new-untitled-file",
+    "new-scratch-file",
+    "scratch-files",
+    "select-next-occurrence",
+    "unselect-occurrence",
+    "select-all-occurrences",
+    "expand-selection",
+    "shrink-selection",
+    "find-next",
+    "find-previous",
+    "go-to-matching-bracket",
+    "add-caret-above",
+    "add-caret-below",
     "save",
     "save-all",
     "close-tab",
@@ -104,6 +140,8 @@ pub const COMMANDS: &[&str] = &[
     "step-out",
     "debug-stop",
     "toggle-breakpoint",
+    "edit-breakpoint",
+    "add-to-watches",
     "toggle-debug",
     "shortcuts",
     "new-terminal-or-agent",
@@ -124,11 +162,29 @@ pub const COMMANDS: &[&str] = &[
     "preview-in-browser",
     "open-in-browser",
     "parameter-info",
+    "navigate-back",
+    "navigate-forward",
+    "reopen-closed-tab",
+    "join-lines",
+    "toggle-case",
+    "sort-lines",
+    "start-new-line",
+    "start-new-line-above",
+    "soft-wrap",
+    "next-problem",
+    "previous-problem",
+    "collapse",
+    "expand",
+    "collapse-all",
+    "expand-all",
+    "hide-tool-windows",
 ];
 
 const WORKSPACE: &str = "Workspace";
 const NOT_TERMINAL: &str = "Workspace && !Terminal";
 const IN_EDITOR: &str = "CodeEditor > Input";
+/// The file's text, not the find bar's fields: commands that edit it.
+const IN_TEXT: &str = editor::TEXT;
 
 /// The action a command id runs, and where its shortcut applies.
 pub fn command(id: &str) -> Option<(Box<dyn Action>, &'static str)> {
@@ -139,6 +195,7 @@ pub fn command(id: &str) -> Option<(Box<dyn Action>, &'static str)> {
         "go-to-file" => (Box::new(ws::GoToFile), WORKSPACE),
         "recent-files" => (Box::new(ws::RecentFiles), NOT_TERMINAL),
         "find-in-files" => (Box::new(ws::FindInFiles), NOT_TERMINAL),
+        "replace-in-files" => (Box::new(ws::ReplaceInFiles), NOT_TERMINAL),
         "file-structure" => (Box::new(ws::FileStructure), WORKSPACE),
         "find-action" => (Box::new(ws::FindAction), WORKSPACE),
         "run-task" => (Box::new(ws::RunTask), WORKSPACE),
@@ -155,20 +212,71 @@ pub fn command(id: &str) -> Option<(Box<dyn Action>, &'static str)> {
         "settings" => (Box::new(ws::OpenSettings), WORKSPACE),
         "select-in-project" => (Box::new(ws::SelectInProject), WORKSPACE),
         "format" => (Box::new(crate::lsp::FormatDocument), NOT_TERMINAL),
-        "optimize-imports" => (Box::new(editor::OptimizeImports), IN_EDITOR),
-        "auto-indent" => (Box::new(editor::AutoIndentLines), IN_EDITOR),
-        "comment-line" => (Box::new(editor::ToggleLineComment), IN_EDITOR),
-        "comment-block" => (Box::new(editor::ToggleBlockComment), IN_EDITOR),
-        "duplicate-line" => (Box::new(editor::DuplicateLine), IN_EDITOR),
-        "delete-line" => (Box::new(editor::DeleteLine), IN_EDITOR),
-        "move-line-up" => (Box::new(editor::MoveLineUp), IN_EDITOR),
-        "move-line-down" => (Box::new(editor::MoveLineDown), IN_EDITOR),
+        "optimize-imports" => (Box::new(editor::OptimizeImports), IN_TEXT),
+        "auto-indent" => (Box::new(editor::AutoIndentLines), IN_TEXT),
+        "comment-line" => (Box::new(editor::ToggleLineComment), IN_TEXT),
+        "comment-block" => (Box::new(editor::ToggleBlockComment), IN_TEXT),
+        "duplicate-line" => (Box::new(editor::DuplicateLine), IN_TEXT),
+        "delete-line" => (Box::new(editor::DeleteLine), IN_TEXT),
+        "move-line-up" => (Box::new(editor::MoveLineUp), IN_TEXT),
+        "move-line-down" => (Box::new(editor::MoveLineDown), IN_TEXT),
+        "join-lines" => (Box::new(editor::JoinLines), IN_TEXT),
+        "toggle-case" => (Box::new(editor::ToggleCase), IN_TEXT),
+        "sort-lines" => (Box::new(editor::SortLines), IN_TEXT),
+        "start-new-line" => (Box::new(editor::StartNewLine), IN_TEXT),
+        "start-new-line-above" => (Box::new(editor::StartNewLineAbove), IN_TEXT),
+        "soft-wrap" => (Box::new(editor::ToggleSoftWrap), IN_TEXT),
+        "next-problem" => (Box::new(editor::NextProblem), IN_TEXT),
+        "previous-problem" => (Box::new(editor::PreviousProblem), IN_TEXT),
+        "collapse" => (Box::new(editor::Collapse), IN_TEXT),
+        "expand" => (Box::new(editor::Expand), IN_TEXT),
+        "collapse-all" => (Box::new(editor::CollapseAll), IN_TEXT),
+        "expand-all" => (Box::new(editor::ExpandAll), IN_TEXT),
+        "navigate-back" => (Box::new(editor::NavigateBack), NOT_TERMINAL),
+        "navigate-forward" => (Box::new(editor::NavigateForward), NOT_TERMINAL),
+        "reopen-closed-tab" => (Box::new(editor::ReopenClosedTab), NOT_TERMINAL),
+        "hide-tool-windows" => (Box::new(ws::HideToolWindows), WORKSPACE),
         "go-to-line" => (Box::new(editor::GoToLine), IN_EDITOR),
         "go-to-definition" => (Box::new(GoToDefinition), IN_EDITOR),
         "completion" => (Box::new(ShowCompletions), IN_EDITOR),
         "quick-docs" => (Box::new(ShowHover), IN_EDITOR),
         "parameter-info" => (Box::new(editor::ParameterInfo), IN_EDITOR),
         "find" => (Box::new(Search), IN_EDITOR),
+        "paste-from-history" => (Box::new(ws::PasteFromHistory), IN_TEXT),
+        "insert-snippet" => (Box::new(ws::InsertSnippet), IN_TEXT),
+        "rollback-lines" => (Box::new(editor::RollbackLines), IN_TEXT),
+        "previous-change" => (Box::new(editor::PreviousChange), IN_TEXT),
+        "next-change" => (Box::new(editor::NextChange), IN_TEXT),
+        "git-pull" => (Box::new(ws::GitPull), NOT_TERMINAL),
+        "git-push" => (Box::new(ws::GitPush), NOT_TERMINAL),
+        "git-commit" => (Box::new(ws::GitCommit), NOT_TERMINAL),
+        "switch-file" => (Box::new(ws::SwitchFile), NOT_TERMINAL),
+        "toggle-problems" => (Box::new(ws::ToggleProblems), WORKSPACE),
+        "toggle-usages" => (Box::new(ws::ToggleUsages), WORKSPACE),
+        "show-usages" => (Box::new(editor::ShowUsages), IN_EDITOR),
+        "go-to-symbol" => (Box::new(ws::GoToSymbol), WORKSPACE),
+        "copy-path" => (Box::new(editor::CopyPath), IN_EDITOR),
+        "copy-relative-path" => (Box::new(editor::CopyRelativePath), IN_EDITOR),
+        "copy-reference" => (Box::new(editor::CopyReference), IN_EDITOR),
+        "split-right" => (Box::new(editor::SplitRight), IN_EDITOR),
+        "split-down" => (Box::new(editor::SplitDown), IN_EDITOR),
+        "move-tab-to-other-group" => (Box::new(editor::MoveTabToOtherGroup), IN_EDITOR),
+        "focus-other-group" => (Box::new(editor::FocusOtherGroup), IN_EDITOR),
+        "unsplit" => (Box::new(editor::Unsplit), IN_EDITOR),
+        "save-as" => (Box::new(ws::SaveAs), WORKSPACE),
+        "new-untitled-file" => (Box::new(ws::NewUntitledFile), WORKSPACE),
+        "new-scratch-file" => (Box::new(ws::NewScratchFile), WORKSPACE),
+        "scratch-files" => (Box::new(ws::ScratchFiles), WORKSPACE),
+        "select-next-occurrence" => (Box::new(editor::SelectNextOccurrence), IN_TEXT),
+        "unselect-occurrence" => (Box::new(editor::UnselectOccurrence), IN_TEXT),
+        "select-all-occurrences" => (Box::new(editor::SelectAllOccurrences), IN_TEXT),
+        "expand-selection" => (Box::new(editor::ExpandSelection), IN_TEXT),
+        "shrink-selection" => (Box::new(editor::ShrinkSelection), IN_TEXT),
+        "find-next" => (Box::new(editor::FindNext), IN_EDITOR),
+        "find-previous" => (Box::new(editor::FindPrevious), IN_EDITOR),
+        "go-to-matching-bracket" => (Box::new(editor::GoToMatchingBracket), IN_TEXT),
+        "add-caret-above" => (Box::new(editor::AddCaretAbove), IN_TEXT),
+        "add-caret-below" => (Box::new(editor::AddCaretBelow), IN_TEXT),
         "replace" => (Box::new(Replace), IN_EDITOR),
         "save" => (Box::new(editor::Save), NOT_TERMINAL),
         "save-all" => (Box::new(editor::SaveAll), NOT_TERMINAL),
@@ -182,6 +290,8 @@ pub fn command(id: &str) -> Option<(Box<dyn Action>, &'static str)> {
         "step-out" => (Box::new(crate::debugger::StepOut), NOT_TERMINAL),
         "debug-stop" => (Box::new(crate::debugger::StopDebug), WORKSPACE),
         "toggle-breakpoint" => (Box::new(crate::debugger::ToggleBreakpoint), WORKSPACE),
+        "edit-breakpoint" => (Box::new(crate::debugger::EditBreakpoint), WORKSPACE),
+        "add-to-watches" => (Box::new(crate::debugger::AddToWatches), WORKSPACE),
         "toggle-debug" => (Box::new(crate::debugger::ToggleDebugWindow), WORKSPACE),
         "shortcuts" => (Box::new(ws::ShowShortcuts), WORKSPACE),
         "new-terminal-or-agent" => (Box::new(ws::NewTerminalOrAgent), WORKSPACE),
@@ -210,10 +320,80 @@ pub fn command(id: &str) -> Option<(Box<dyn Action>, &'static str)> {
 fn bind(id: &str, keys: &str, cx: &mut App) -> Result<(), String> {
     let (action, context) = command(id).ok_or_else(|| format!("unknown command “{id}”"))?;
     let predicate = KeyBindingContextPredicate::parse(context).ok().map(Rc::new);
-    let binding = KeyBinding::load(keys, action, predicate, false, None, cx)
+    let binding = KeyBinding::load(keys, action, predicate.clone(), false, None, cx)
         .map_err(|err| format!("{id} = “{keys}”: {err}"))?;
     cx.bind_keys([binding]);
+    // The same keys as Linux and macOS report them.
+    if let Some(keys) = shifted_spelling(keys)
+        && let Some((action, _)) = command(id)
+        && let Ok(binding) = KeyBinding::load(&keys, action, predicate, false, None, cx)
+    {
+        cx.bind_keys([binding]);
+    }
     Ok(())
+}
+
+/// The US layout's symbol keys, and what each types with Shift.
+const SHIFTED: &[(&str, &str)] = &[
+    ("[", "{"),
+    ("]", "}"),
+    ("/", "?"),
+    ("-", "_"),
+    ("=", "+"),
+    (";", ":"),
+    ("'", "\""),
+    (",", "<"),
+    (".", ">"),
+    ("\\", "|"),
+    ("`", "~"),
+    ("1", "!"),
+    ("2", "@"),
+    ("3", "#"),
+    ("4", "$"),
+    ("5", "%"),
+    ("6", "^"),
+    ("7", "&"),
+    ("8", "*"),
+    ("9", "("),
+    ("0", ")"),
+];
+
+/// The key that types `key` with Shift: "[" for "{". For showing a shortcut
+/// as people read it, "Ctrl+Shift+[" and not "Ctrl+{".
+pub fn unshifted(key: &str) -> Option<&'static str> {
+    SHIFTED
+        .iter()
+        .find(|(_, shifted)| *shifted == key)
+        .map(|(plain, _)| *plain)
+}
+
+/// A symbol typed with Shift arrives on Linux and macOS as the shifted symbol
+/// without Shift ("ctrl-shift-/" as "ctrl-?"), on Windows as written. The
+/// other spelling of `keys`, by the US layout, when a keystroke has one.
+fn shifted_spelling(keys: &str) -> Option<String> {
+    let mut changed = false;
+    let strokes: Vec<String> = keys
+        .split(' ')
+        .map(|stroke| {
+            // The key itself may be "-": "ctrl-shift--".
+            let (modifiers, key) = match stroke.strip_suffix("--") {
+                Some(modifiers) => (modifiers, "-"),
+                None => stroke.rsplit_once('-').unwrap_or(("", stroke)),
+            };
+            let mut modifiers: Vec<&str> = modifiers.split('-').filter(|m| !m.is_empty()).collect();
+            let shifted = SHIFTED.iter().find(|(plain, _)| *plain == key);
+            match shifted {
+                Some((_, shifted)) if modifiers.contains(&"shift") => {
+                    modifiers.retain(|m| *m != "shift");
+                    modifiers.push(shifted);
+                    changed = true;
+                    modifiers.join("-")
+                }
+                _ => stroke.to_string(),
+            }
+        })
+        .collect();
+    changed.then(|| strokes.join(" "))
 }
 
 /// Adds the preset's and the file's shortcuts. Returns the problems found.
@@ -311,7 +491,23 @@ preset = \"default\"\n\
 
 #[cfg(test)]
 mod tests {
-    use super::{KeymapFile, command};
+    use super::{COMMANDS, KeymapFile, command};
+
+    /// Find Action is where a command is looked up by name: one that has a
+    /// shortcut and is missing there looks as if it did not exist.
+    #[test]
+    fn find_action_lists_every_command() {
+        let listed: Vec<&str> = crate::workspace::ACTIONS
+            .iter()
+            .map(|(id, _, _)| *id)
+            .collect();
+        for id in COMMANDS {
+            assert!(
+                *id == "find-action" || listed.contains(id),
+                "{id} is not in Find Action"
+            );
+        }
+    }
 
     #[test]
     fn reads_single_and_many_keys() {
@@ -331,6 +527,26 @@ mod tests {
             .filter(|id| command(id).is_none())
             .collect();
         assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn spells_shifted_symbols_both_ways() {
+        use super::shifted_spelling;
+        assert_eq!(shifted_spelling("ctrl-shift-/").as_deref(), Some("ctrl-?"));
+        assert_eq!(shifted_spelling("ctrl-shift-[").as_deref(), Some("ctrl-{"));
+        assert_eq!(shifted_spelling("ctrl-shift--").as_deref(), Some("ctrl-_"));
+        assert_eq!(shifted_spelling("shift-1").as_deref(), Some("!"));
+        assert_eq!(
+            shifted_spelling("ctrl-k ctrl-shift-.").as_deref(),
+            Some("ctrl-k ctrl->")
+        );
+        // Letters, named keys and keys without Shift have one spelling.
+        assert_eq!(shifted_spelling("ctrl-shift-a"), None);
+        assert_eq!(shifted_spelling("ctrl-shift-enter"), None);
+        assert_eq!(shifted_spelling("ctrl-/"), None);
+        assert_eq!(shifted_spelling("ctrl--"), None);
+        assert_eq!(super::unshifted("{"), Some("["));
+        assert_eq!(super::unshifted("["), None);
     }
 
     #[test]

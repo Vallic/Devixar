@@ -58,7 +58,10 @@ impl AppRoot {
                 // With other windows open, closing a project closes its
                 // window; the last window shows the start screen instead.
                 WorkspaceEvent::CloseProject if cx.windows().len() > 1 => window.remove_window(),
-                WorkspaceEvent::CloseProject => this.show_welcome(window, cx),
+                WorkspaceEvent::CloseProject => {
+                    this.show_welcome(window, cx);
+                    crate::memory::hand_back_soon(cx);
+                }
             },
         );
         (Screen::Project(workspace), subscription)
@@ -140,6 +143,8 @@ pub fn init(cx: &mut App) {
         if windows.remove(at).root.is_some() {
             save_open_projects(cx);
         }
+        // A whole project went with the window.
+        crate::memory::hand_back_soon(cx);
     })
     .detach();
 }

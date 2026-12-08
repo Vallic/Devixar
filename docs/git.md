@@ -3,7 +3,28 @@
 ## Branches
 
 The branch switcher sits next to Tasks in the title bar: local branches,
-remote branches, a new branch, and fetch.
+remote branches, a new branch, commit, pull, push and fetch. Beside the
+branch's name, ↑ counts the commits not pushed yet and ↓ the ones to pull
+(as of the last fetch).
+
+## Commit, push and pull
+
+| Action | Keys |
+| --- | --- |
+| Commit (opens the Git tool window at the message) | Ctrl+K |
+| Push | Ctrl+Shift+K |
+| Pull | Ctrl+T |
+
+In the Git tool window, each changed file has a checkbox: ticked means
+staged, so what is ticked is what gets committed. A group's own checkbox
+stages or unstages the whole group. Write the message under the list and
+press Ctrl+Enter or Commit. Amend replaces the last commit instead, and
+starts from its message. Commit and Push pushes right after.
+
+Push and pull run in a terminal tab named "Git: Push" or "Git: Pull", so
+a password, a key's passphrase or a host-key question is asked there, and
+Ctrl+C stops them. The first push of a new branch sets its upstream on
+`origin`. Fetch runs in the background.
 
 ## In the project tree and the tabs
 
@@ -32,6 +53,23 @@ Right-click a file or folder → Git:
 Before Rollback and Get from Branch change anything, the files are saved
 in Local History, so both can be undone from there.
 
+## Changed lines
+
+The editor's gutter marks the lines that differ from the last commit:
+green for added lines, blue for changed ones, and a short grey mark where
+lines were deleted. The marks follow your typing and update when the file
+changes on disk or HEAD moves (a commit, a branch switch, a pull).
+
+| Action | Keys |
+| --- | --- |
+| Next / previous change | Alt+F5 / Alt+Shift+F5, or Ctrl+Alt+Shift+Down / Up |
+| Rollback Lines: the changes at the caret or in the selection go back to the committed text | Ctrl+Alt+Z |
+
+Rollback Lines is one edit, so Ctrl+Z brings the lines back. It is also
+in the editor's right-click menu ("Git: Rollback Lines").
+
+Very large files and files in an encoding other than UTF-8 get no marks.
+
 ## Who changed this line
 
 The status bar shows who last changed the line at the cursor and when,
@@ -43,6 +81,7 @@ with `line_blame = false`.
 The Git tool window at the bottom (Alt+9) has the changed files and the
 commit log, drawn as a branch graph.
 
+- Tick a file to stage it, untick it to unstage it.
 - Click a file to see its diff.
 - Click a commit to see its message and changed files, and any of those
   files for its diff.
@@ -63,3 +102,23 @@ version.
 ```toml
 local_history_days = 3    # 0 turns local history off
 ```
+
+## Merge conflicts
+
+Files with conflicts are listed first in the Git tool window (Alt+9). A
+click on one opens it side by side, one conflict at a time: Accept Current
+(your side, HEAD), Accept Incoming (theirs) or Accept Both, with Undo.
+**Apply and Mark Resolved** writes the result into the file (one Ctrl+Z
+takes it back) and runs `git add` on it. The ✓ beside a conflicted file
+marks it resolved as it is, after you edited it by hand. For the open file
+the same dialog is in the editor's right-click menu and in Find Action
+(Git: Resolve Conflicts…). During a rebase, "current" is the branch being
+rebased onto; the marker labels next to the buttons say which is which.
+
+## Comparing
+
+Right-click in the editor → **Compare with Clipboard** shows the clipboard's
+text against the file, or against the selection when there is one.
+**Compare with File…** picks another file of the project (as Go to File
+does) and shows it against the open one, unsaved changes included. Both are
+in Find Action too, and open in the same read-only diff view as the rest.

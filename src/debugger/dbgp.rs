@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 
-use super::protocol::{Command, Event, Events, Handle, Input, StackFrame, VarRef, Variable, emit};
+use super::protocol::{
+    Breakpoint, Command, Event, Events, Handle, Input, StackFrame, VarRef, Variable, emit,
+};
 
 /// A folder on the server (or in the container) and where it is here.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,7 +31,7 @@ const CONTEXTS: [&str; 3] = ["Locals", "Superglobals", "Constants"];
 pub fn listen(
     addresses: &[SocketAddr],
     mappings: Vec<Mapping>,
-    breakpoints: Vec<(PathBuf, Vec<u32>)>,
+    breakpoints: Vec<(PathBuf, Vec<(u32, Breakpoint)>)>,
     events: Events,
 ) -> Result<(Handle, u16)> {
     let first = addresses.first().context("no address to listen on")?;
@@ -116,7 +118,9 @@ enum Pending {
     Continue,
     Stack,
     Children(u64, i64, i64),
-    Evaluate(u64, String),
+    /// An expression, the frame depth it was read in, and whether it was
+    /// read as a variable (`property_get`), which falls back to `eval`.
+    Evaluate(u64, String, i64, bool),
     Stop,
 }
 
@@ -148,7 +152,7 @@ struct Manager {
     tx: mpsc::Sender<Input>,
     events: Events,
     mappings: Vec<Mapping>,
-    breakpoints: BTreeMap<PathBuf, Vec<u32>>,
+    breakpoints: BTreeMap<PathBuf, Vec<(u32, Breakpoint)>>,
     active: Option<Connection>,
     queue: VecDeque<TcpStream>,
     next_id: u64,
@@ -216,20 +220,30 @@ impl Manager {
         }
     }
 
-    fn set_breakpoint(conn: &mut Connection, mappings: &[Mapping], path: &Path, row: u32) {
-        let args = format!(" -t line -f {} -n {}", to_remote(path, mappings), row + 1);
+    fn set_breakpoint(
+        conn: &mut Connection,
+        mappings: &[Mapping],
+        path: &Path,
+        row: u32,
+        spec: &Breakpoint,
+    ) {
+        let (args, condition) = breakpoint_args(&to_remote(path, mappings), row, spec);
         conn.send(
             "breakpoint_set",
             &args,
-            None,
+            condition.as_deref(),
             Pending::Breakpoint(path.to_path_buf(), row),
         );
     }
 
     fn command(&mut self, command: Command) {
-        if let Command::Breakpoints(path, rows) = &command {
-            self.breakpoints.insert(path.clone(), rows.clone());
-        }
+        let old = match &command {
+            Command::Breakpoints(path, specs) => self
+                .breakpoints
+                .insert(path.clone(), specs.clone())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
         let Some(conn) = self.active.as_mut() else {
             return;
         };
@@ -243,19 +257,32 @@ impl Manager {
             Command::StepInto => step(conn, &self.events, "step_into"),
             Command::StepOut => step(conn, &self.events, "step_out"),
             Command::Stop | Command::Quit => conn.send("stop", "", None, Pending::Stop),
-            Command::Breakpoints(path, rows) => {
+            Command::Breakpoints(path, specs) => {
                 if !conn.started {
                     return;
                 }
-                for row in &rows {
-                    if !conn.breakpoint_ids.contains_key(&(path.clone(), *row)) {
-                        Self::set_breakpoint(conn, &self.mappings, &path, *row);
+                for (row, spec) in &specs {
+                    // Unchanged: set already (or refused, or its answer is
+                    // on the way).
+                    if old.iter().any(|(r, s)| r == row && s == spec) {
+                        continue;
                     }
+                    // Changed: Xdebug cannot change a condition, so the
+                    // breakpoint is set again.
+                    if let Some(id) = conn.breakpoint_ids.remove(&(path.clone(), *row)) {
+                        conn.send(
+                            "breakpoint_remove",
+                            &format!(" -d {id}"),
+                            None,
+                            Pending::Ignore,
+                        );
+                    }
+                    Self::set_breakpoint(conn, &self.mappings, &path, *row, spec);
                 }
                 let gone: Vec<(PathBuf, u32)> = conn
                     .breakpoint_ids
                     .keys()
-                    .filter(|(p, row)| *p == path && !rows.contains(row))
+                    .filter(|(p, row)| *p == path && !specs.iter().any(|(r, _)| r == row))
                     .cloned()
                     .collect();
                 for key in gone {
@@ -314,13 +341,24 @@ impl Manager {
                     vars: Vec::new(),
                 },
             ),
-            Command::Evaluate(request, _, expression) => {
-                conn.send(
-                    "eval",
-                    "",
-                    Some(&expression),
-                    Pending::Evaluate(request, expression.clone()),
-                );
+            // A variable is read in the selected frame, and can be
+            // expanded; anything else is run by `eval`, in the top frame.
+            Command::Evaluate(request, frame, expression) => {
+                if is_property_path(&expression) {
+                    conn.send(
+                        "property_get",
+                        &format!(" -d {frame} -n {}", quote(&expression)),
+                        None,
+                        Pending::Evaluate(request, expression.clone(), frame as i64, true),
+                    );
+                } else {
+                    conn.send(
+                        "eval",
+                        "",
+                        Some(&expression),
+                        Pending::Evaluate(request, expression.clone(), 0, false),
+                    );
+                }
             }
         }
     }
@@ -365,9 +403,9 @@ impl Manager {
         );
         conn.send("feature_set", " -n max_data -v 8192", None, Pending::Ignore);
         conn.send("feature_set", " -n max_depth -v 1", None, Pending::Ignore);
-        for (path, rows) in &self.breakpoints {
-            for row in rows {
-                Self::set_breakpoint(conn, &self.mappings, path, *row);
+        for (path, specs) in &self.breakpoints {
+            for (row, spec) in specs {
+                Self::set_breakpoint(conn, &self.mappings, path, *row, spec);
             }
         }
         conn.started = true;
@@ -397,7 +435,15 @@ impl Manager {
                 message.trim().to_string()
             };
             match pending {
-                Pending::Evaluate(request, _) => emit(
+                // Not a variable Xdebug knows by that name (a superglobal,
+                // say): try it as code.
+                Pending::Evaluate(request, expression, _, true) => conn.send(
+                    "eval",
+                    "",
+                    Some(&expression),
+                    Pending::Evaluate(request, expression.clone(), 0, false),
+                ),
+                Pending::Evaluate(request, ..) => emit(
                     &self.events,
                     Event::Evaluated {
                         request,
@@ -413,9 +459,10 @@ impl Manager {
                 ),
                 Pending::Breakpoint(path, row) => emit(
                     &self.events,
-                    Event::Output {
-                        text: format!("Breakpoint {}:{}: {message}\n", path.display(), row + 1),
-                        error: true,
+                    Event::Breakpoint {
+                        path,
+                        row,
+                        error: message,
                     },
                 ),
                 _ => emit(
@@ -487,9 +534,9 @@ impl Manager {
                     .collect();
                 emit(&self.events, Event::Children { request, vars });
             }
-            Pending::Evaluate(request, expression) => {
+            Pending::Evaluate(request, expression, depth, _) => {
                 let result = match response.children().find(|n| n.has_tag_name("property")) {
-                    Some(n) => Ok(variable(n, 0, 0, Some(&expression))),
+                    Some(n) => Ok(variable(n, depth, 0, Some(&expression))),
                     None => Err("no result".to_string()),
                 };
                 emit(&self.events, Event::Evaluated { request, result });
@@ -548,6 +595,66 @@ fn variable(node: roxmltree::Node, depth: i64, context: i64, name: Option<&str>)
             fullname: Some(fullname.to_string()),
         }),
     }
+}
+
+/// `breakpoint_set`'s arguments for a breakpoint, and its condition (sent
+/// as the command's data). Xdebug stops only when the condition gives
+/// exactly `true`, hence the cast.
+fn breakpoint_args(uri: &str, row: u32, spec: &Breakpoint) -> (String, Option<String>) {
+    let kind = if spec.condition.is_empty() {
+        "line"
+    } else {
+        "conditional"
+    };
+    let mut args = format!(" -t {kind} -f {uri} -n {}", row + 1);
+    if let Some((op, n)) = spec.hit_condition() {
+        args.push_str(&format!(" -h {n} -o {op}"));
+    }
+    let condition = (!spec.condition.is_empty()).then(|| format!("(bool)({})", spec.condition));
+    (args, condition)
+}
+
+/// A plain variable, maybe with properties and keys: `$a`, `$this->x`,
+/// `$a['k'][0]`. Such is read with `property_get`.
+fn is_property_path(expression: &str) -> bool {
+    let Some(rest) = expression.trim().strip_prefix('$') else {
+        return false;
+    };
+    let chars: Vec<char> = rest.chars().collect();
+    let name = |i: &mut usize| {
+        let start = *i;
+        while *i < chars.len() && (chars[*i].is_alphanumeric() || chars[*i] == '_') {
+            *i += 1;
+        }
+        *i > start
+    };
+    let mut i = 0;
+    if !name(&mut i) {
+        return false;
+    }
+    while i < chars.len() {
+        if chars[i] == '-' && chars.get(i + 1) == Some(&'>') {
+            i += 2;
+            if !name(&mut i) {
+                return false;
+            }
+        } else if chars[i] == '[' {
+            let Some(close) = (i + 1..chars.len()).find(|&j| chars[j] == ']') else {
+                return false;
+            };
+            let key: String = chars[i + 1..close].iter().collect();
+            let quoted = key.len() >= 2
+                && ((key.starts_with('\'') && key.ends_with('\''))
+                    || (key.starts_with('"') && key.ends_with('"')));
+            if !(quoted || (!key.is_empty() && key.chars().all(|c| c.is_ascii_digit()))) {
+                return false;
+            }
+            i = close + 1;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 /// A DBGp argument in double quotes.
@@ -662,8 +769,39 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use super::{Mapping, base64_decode, base64_encode, listen, to_local, to_remote};
-    use crate::debugger::protocol::{Command, Event, VarRef};
+    use super::{
+        Mapping, base64_decode, base64_encode, breakpoint_args, is_property_path, listen, to_local,
+        to_remote,
+    };
+    use crate::debugger::protocol::{Breakpoint, Command, Event, VarRef};
+
+    #[test]
+    fn breakpoints_with_conditions_and_hit_counts() {
+        let plain = breakpoint_args("file:///a.php", 2, &Breakpoint::default());
+        assert_eq!(plain, (" -t line -f file:///a.php -n 3".to_string(), None));
+        let spec = Breakpoint {
+            condition: "$i > 2".into(),
+            hit: "% 3".into(),
+            log: String::new(),
+        };
+        assert_eq!(
+            breakpoint_args("file:///a.php", 0, &spec),
+            (
+                " -t conditional -f file:///a.php -n 1 -h 3 -o %".to_string(),
+                Some("(bool)($i > 2)".to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn plain_variables_are_read_as_variables() {
+        for yes in ["$a", "$this->name", "$a['k'][0]", "$_GET[\"id\"]", " $x "] {
+            assert!(is_property_path(yes), "{yes}");
+        }
+        for no in ["$a + 1", "count($a)", "a", "$", "$a->", "$a[$k]", "$a[]"] {
+            assert!(!is_property_path(no), "{no}");
+        }
+    }
 
     #[test]
     fn base64_round_trips() {
@@ -709,7 +847,10 @@ mod tests {
             remote: "/var/www/html".into(),
             local: PathBuf::from("/home/me/site"),
         }];
-        let breakpoints = vec![(PathBuf::from("/home/me/site/index.php"), vec![3])];
+        let breakpoints = vec![(
+            PathBuf::from("/home/me/site/index.php"),
+            vec![(3, Breakpoint::default())],
+        )];
         let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let (handle, port) = listen(&[address], maps, breakpoints, events_tx).unwrap();
 
@@ -813,6 +954,74 @@ mod tests {
                     id(&command)
                 ),
             );
+            // A condition added to the breakpoint: set again, as Xdebug
+            // cannot change one.
+            let command = next();
+            assert!(
+                command.starts_with("breakpoint_remove") && command.ends_with(" -d 77"),
+                "{command}"
+            );
+            send(
+                &mut stream,
+                &format!(
+                    r#"<response command="breakpoint_remove" transaction_id="{}"/>"#,
+                    id(&command)
+                ),
+            );
+            let command = next();
+            assert!(
+                command.starts_with("breakpoint_set")
+                    && command.contains(
+                        " -t conditional -f file:///var/www/html/index.php -n 4 -h 2 -o >="
+                    ),
+                "{command}"
+            );
+            let data = command.rsplit(" -- ").next().unwrap();
+            assert_eq!(base64_decode(data), b"(bool)($a > 1)");
+            send(
+                &mut stream,
+                &format!(
+                    r#"<response command="breakpoint_set" transaction_id="{}" id="78"/>"#,
+                    id(&command)
+                ),
+            );
+            // A new one, which the engine refuses.
+            let command = next();
+            assert!(
+                command.starts_with("breakpoint_set") && command.ends_with(" -n 6"),
+                "{command}"
+            );
+            send(
+                &mut stream,
+                &format!(
+                    r#"<response command="breakpoint_set" transaction_id="{}"><error code="200"><message><![CDATA[no such line]]></message></error></response>"#,
+                    id(&command)
+                ),
+            );
+            // A watch on a variable: read in the selected frame, then run
+            // as code when Xdebug has no variable of that name.
+            let command = next();
+            assert!(
+                command.starts_with("property_get")
+                    && command.ends_with(r#" -d 1 -n "$_GET['id']""#),
+                "{command}"
+            );
+            send(
+                &mut stream,
+                &format!(
+                    r#"<response command="property_get" transaction_id="{}"><error code="300"><message><![CDATA[can not get property]]></message></error></response>"#,
+                    id(&command)
+                ),
+            );
+            let command = next();
+            assert!(command.starts_with("eval"), "{command}");
+            send(
+                &mut stream,
+                &format!(
+                    r#"<response command="eval" transaction_id="{}"><property type="string" size="1" encoding="base64"><![CDATA[Nw==]]></property></response>"#,
+                    id(&command)
+                ),
+            );
             let command = next();
             assert!(command.starts_with("step_over"), "{command}");
             send(
@@ -881,6 +1090,33 @@ mod tests {
         };
         assert_eq!((vars[0].name.as_str(), vars[0].value.as_str()), ("x", "2"));
         assert_eq!(vars[1].value, "false");
+        let index = PathBuf::from("/home/me/site/index.php");
+        let condition = Breakpoint {
+            condition: "$a > 1".into(),
+            hit: ">= 2".into(),
+            log: String::new(),
+        };
+        handle.send(Command::Breakpoints(
+            index.clone(),
+            vec![(3, condition), (5, Breakpoint::default())],
+        ));
+        assert_eq!(
+            next(),
+            Event::Breakpoint {
+                path: index,
+                row: 5,
+                error: "no such line".into()
+            }
+        );
+        handle.send(Command::Evaluate(9, 1, "$_GET['id']".into()));
+        let Event::Evaluated { request: 9, result } = next() else {
+            panic!("no watch value")
+        };
+        let watch = result.unwrap();
+        assert_eq!(
+            (watch.name.as_str(), watch.value.as_str()),
+            ("$_GET['id']", "\"7\"")
+        );
         handle.send(Command::StepOver);
         assert_eq!(next(), Event::Running);
         assert_eq!(next(), Event::Ended("Request finished".into()));

@@ -29,6 +29,7 @@ indent_size = 4
 max_line_length = 120
 trim_trailing_whitespace = true
 insert_final_newline = true
+format_on_save = true  # Reformat on Ctrl+S (not on autosave)
 
 [php]
 preset = "drupal"      # or psr12, pint, symfony, wordpress, php-cs-fixer
