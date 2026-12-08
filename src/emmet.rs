@@ -60,6 +60,11 @@ pub fn expand(abbr: &str) -> Option<String> {
     if parser.pos != parser.chars.len() {
         return None;
     }
+    // Multipliers multiply when nested: `li*1000>span*1000` would be a
+    // million elements, written while the editor waits.
+    if size(&parser.nodes, &parser.nodes[0].children) > MAX_ELEMENTS {
+        return None;
+    }
     let mut out = Out {
         text: String::new(),
         stop: 0,
@@ -68,6 +73,19 @@ pub fn expand(abbr: &str) -> Option<String> {
     let inline = inline_list(nodes, &nodes[0].children, None);
     render_children(nodes, &nodes[0].children, "", None, None, inline, &mut out);
     Some(out.text)
+}
+
+/// The most elements an abbreviation expands to.
+const MAX_ELEMENTS: usize = 10_000;
+
+/// How many elements `children` stand for, repeats and descendants counted.
+fn size(nodes: &[Node], children: &[usize]) -> usize {
+    children.iter().fold(0usize, |total, &ix| {
+        let node = &nodes[ix];
+        let own = usize::from(!node.group);
+        let one = own.saturating_add(size(nodes, &node.children));
+        total.saturating_add(node.count.max(1).saturating_mul(one))
+    })
 }
 
 const PAGE: &str = "<!DOCTYPE html>\n<html lang=\"${1:en}\">\n<head>\n\t<meta charset=\"UTF-8\">\n\t<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n\t<title>${2:Document}</title>\n</head>\n<body>\n\t$0\n</body>\n</html>";
@@ -578,6 +596,14 @@ fn render_children(
 #[cfg(test)]
 mod tests {
     use super::{expand, extract};
+
+    #[test]
+    fn refuses_what_would_be_too_many_elements() {
+        assert!(expand("ul>li*1000>span*1000>b*100").is_none());
+        // 1 + 100 × (1 + 98) = 9,901 elements.
+        assert!(expand("ul>li*100>span*98").is_some());
+        assert!(expand("(div>p*100)*101").is_none());
+    }
 
     #[test]
     fn expands_tags_classes_and_children() {

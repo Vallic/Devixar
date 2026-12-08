@@ -549,15 +549,19 @@ pub fn stage(top: &Path, paths: &[String]) -> Result<String, String> {
 
 /// Takes `paths` out of the index again; the files keep their changes.
 pub fn unstage(top: &Path, paths: &[String]) -> Result<String, String> {
+    // Before the first commit there is nothing to restore from: the files
+    // leave the index. Only then: for a committed file `rm --cached` would
+    // stage its deletion.
+    let committed = git(top, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
+    let command: &[&str] = if committed {
+        &["restore", "--staged", "--"]
+    } else {
+        &["rm", "--cached", "--quiet", "--"]
+    };
     for chunk in paths.chunks(200) {
-        let mut args = vec!["restore", "--staged", "--"];
+        let mut args = command.to_vec();
         args.extend(chunk.iter().map(String::as_str));
-        if git(top, &args).is_err() {
-            // Before the first commit there is nothing to restore from.
-            let mut args = vec!["rm", "--cached", "--quiet", "--"];
-            args.extend(chunk.iter().map(String::as_str));
-            git(top, &args)?;
-        }
+        git(top, &args)?;
     }
     Ok(String::new())
 }

@@ -224,11 +224,17 @@ impl EditorPane {
                 cx,
             );
         }
+        // The current one first, then the others in their order, none
+        // overlapping it or each other.
         let mut ranges = vec![current.clone()];
+        let mut end = 0;
         for range in all.into_iter().take(SELECT_LIMIT) {
-            if range.start > ranges.last().map_or(0, |last| last.end) || range.end < current.start {
-                ranges.push(range);
+            let on_current = range.start < current.end && current.start < range.end;
+            if on_current || range.start < end {
+                continue;
             }
+            end = range.end;
+            ranges.push(range);
         }
         tab.state.update(cx, |state, cx| {
             // Every selection added scrolls to it: stay where the view was.

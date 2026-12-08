@@ -41,26 +41,56 @@ pub fn init(cx: &mut App) {
 // ------------------------------------------------------------------ uris
 
 pub fn path_to_uri(path: &Path) -> Uri {
-    let mut s = String::from("file://");
-    for b in path.to_string_lossy().bytes() {
-        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
-            s.push(b as char);
-        } else {
-            s.push_str(&format!("%{b:02X}"));
-        }
-    }
+    let s = uri_text(&path.to_string_lossy(), cfg!(windows));
     Uri::from_str(&s).unwrap_or_else(|_| Uri::from_str("file:///").unwrap())
 }
 
 pub fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
-    let s = uri.as_str().strip_prefix("file://")?;
-    let bytes = s.as_bytes();
+    path_text(uri.as_str(), cfg!(windows)).map(PathBuf::from)
+}
+
+/// A path's `file://` URI. `windows`: a Windows path, `C:\a\b.rs` →
+/// `file:///C:/a/b.rs`, `\\server\share\a` → `file://server/share/a`;
+/// the `\\?\` that canonical paths start with is left out.
+fn uri_text(path: &str, windows: bool) -> String {
+    let mut out = String::from("file://");
+    let mut path = path.to_string();
+    if windows {
+        if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+            path = format!(r"\\{rest}");
+        } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+            path = rest.to_string();
+        }
+        path = path.replace('\\', "/");
+        if let Some(unc) = path.strip_prefix("//") {
+            let (host, rest) = unc.split_once('/').unwrap_or((unc, ""));
+            out.push_str(host);
+            path = format!("/{rest}");
+        } else if path.as_bytes().get(1) == Some(&b':') {
+            path.insert(0, '/');
+        }
+    }
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) || (windows && b == b':') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The path a `file://` URI names; see [`uri_text`]. Servers on Windows
+/// write the drive as they like: `file:///c%3A/a`.
+fn path_text(uri: &str, windows: bool) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let bytes = rest.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && let Ok(b) = u8::from_str_radix(&rest[i + 1..i + 3], 16)
         {
             out.push(b);
             i += 3;
@@ -69,7 +99,21 @@ pub fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
         out.push(bytes[i]);
         i += 1;
     }
-    Some(PathBuf::from(String::from_utf8_lossy(&out).into_owned()))
+    let path = String::from_utf8_lossy(&out).into_owned();
+    if !windows {
+        return Some(path);
+    }
+    let drive = |p: &str| p.as_bytes().get(1) == Some(&b':');
+    let path = match path.strip_prefix('/') {
+        // `/C:/a` → `C:/a`; `/a` has no drive and stays.
+        Some(rest) if drive(rest) => rest.to_string(),
+        Some(_) => path,
+        // A host: `server/share/a` → `\\server\share\a`. A drive is an
+        // older form without the slash.
+        None if !path.is_empty() && !drive(&path) => format!("//{path}"),
+        None => path,
+    };
+    Some(path.replace('/', "\\"))
 }
 
 // ------------------------------------------------------- position encoding
@@ -2877,7 +2921,21 @@ impl LspStore {
                     Err(error) => log::warn!("{command}: edits for a rename: {error}"),
                 }
             }
-            std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
+            if let Err(error) = std::fs::rename(&from, &to) {
+                // The names were changed already: say so, for Undo in the
+                // open files and Local History in the others.
+                return Err(if summary.edits == 0 {
+                    error.to_string()
+                } else {
+                    format!(
+                        "{error}. The language servers had already changed {} place{} in {} file{} that name it.",
+                        summary.edits,
+                        if summary.edits == 1 { "" } else { "s" },
+                        summary.files,
+                        if summary.files == 1 { "" } else { "s" },
+                    )
+                });
+            }
             _ = this.update(cx, |this, _| {
                 for state in this.servers.values() {
                     let ServerState::Running(server) = state else {
@@ -4823,6 +4881,38 @@ mod tests {
             renamed,
             "fn main() {\n    let mut people: Vec<String> = Vec::new();\n    people.pu\n}\n"
         );
+    }
+
+    #[test]
+    fn windows_paths_are_uris_as_servers_write_them() {
+        use super::{path_text, uri_text};
+        let both = |path: &str, uri: &str| {
+            assert_eq!(uri_text(path, true), uri, "{path}");
+            assert_eq!(
+                path_text(uri, true).as_deref(),
+                Some(path.trim_start_matches(r"\\?\")),
+                "{uri}"
+            );
+        };
+        both(
+            r"C:\Users\me\my app\a.rs",
+            "file:///C:/Users/me/my%20app/a.rs",
+        );
+        both(r"\\server\share\a.rs", "file://server/share/a.rs");
+        // A canonical path's verbatim prefix is left out.
+        assert_eq!(uri_text(r"\\?\C:\a\b.rs", true), "file:///C:/a/b.rs");
+        assert_eq!(
+            uri_text(r"\\?\UNC\server\share\a", true),
+            "file://server/share/a"
+        );
+        // As servers write it: a small drive letter, the colon escaped.
+        assert_eq!(
+            path_text("file:///c%3A/a/b.rs", true).as_deref(),
+            Some(r"c:\a\b.rs")
+        );
+        // Elsewhere nothing of this.
+        assert_eq!(uri_text("/C:/a", false), "file:///C%3A/a");
+        assert_eq!(path_text("file:///C:/a", false).as_deref(), Some("/C:/a"));
     }
 
     #[test]

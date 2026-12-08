@@ -261,6 +261,17 @@ impl EditorPane {
         let Some(tab) = self.tabs.get(ix) else {
             return;
         };
+        if tab.read_only || tab.image_only {
+            window.push_notification("This file is read-only here.", cx);
+            return;
+        }
+        if tab.conflict || tab.deleted {
+            window.push_notification(
+                "The file changed on disk: reload it (or keep yours) first.",
+                cx,
+            );
+            return;
+        }
         let Some(base) = tab.base.clone() else {
             window.push_notification("This file has no committed version to go back to.", cx);
             return;

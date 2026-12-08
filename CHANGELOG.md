@@ -7,7 +7,7 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
-## [Unreleased]
+## [0.1.4] - 2026-12-08
 
 ### Added
 
@@ -217,6 +217,11 @@ does the app when it offers the update (docs/releasing.md).
 
 ### Fixed
 
+- After Ctrl+S trimmed trailing spaces or added the final newline, the tab
+  still showed the file as modified, until the next autosave.
+- Windows: the file addresses Devixar sends language servers are written as
+  they expect (`file:///C:/…`), and the ones they send back are read as
+  Windows paths. Both were wrong (`file://C%3A%5C…`, `/C:/…`).
 - With TypeScript 7's language server, no errors were shown: it reports a
   file's problems only when asked, and Devixar did not ask. It now asks a
   moment after typing stops, for the open files.
@@ -437,7 +442,8 @@ The first release.
   app or the terminal, before tasks and git operations, and on closing a
   tab; it never overwrites a file changed on disk.
 
-[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/Vallic/Devixar/releases/tag/v0.1.4
 [0.1.3]: https://github.com/Vallic/Devixar/releases/tag/v0.1.3
 [0.1.2]: https://github.com/Vallic/Devixar/releases/tag/v0.1.2
 [0.1.1]: https://github.com/Vallic/Devixar/releases/tag/v0.1.1

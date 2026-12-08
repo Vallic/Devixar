@@ -1,7 +1,7 @@
 //! The encodings a file is read and written in. UTF-8 is what a file is
 //! unless it says otherwise (a byte order mark) or cannot be UTF-8.
 
-use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
+use encoding_rs::{Encoding, REPLACEMENT, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252, X_USER_DEFINED};
 
 /// How a file's text is stored: the encoding, and whether the file starts
 /// with a byte order mark.
@@ -97,7 +97,12 @@ impl FileEncoding {
 
     /// An encoding of before Unicode: nothing in a file says it is in one.
     pub fn is_legacy(&self) -> bool {
-        self.encoding != UTF_8 && !self.is_wide()
+        // Not "replacement" (labels such as iso-2022-kr): it reads a whole
+        // file as one replacement character.
+        self.encoding != UTF_8
+            && !self.is_wide()
+            && self.encoding != REPLACEMENT
+            && self.encoding != X_USER_DEFINED
     }
 
     /// The encoding the setting `legacy_encoding` names, for bytes that are
@@ -244,6 +249,14 @@ mod tests {
         assert_eq!(FileEncoding::legacy("utf-8"), FileEncoding::fallback());
         assert_eq!(FileEncoding::legacy("utf-16le"), FileEncoding::fallback());
         assert_eq!(FileEncoding::legacy("klingon"), FileEncoding::fallback());
+        assert_eq!(
+            FileEncoding::legacy("iso-2022-kr"),
+            FileEncoding::fallback()
+        );
+        assert_eq!(
+            FileEncoding::legacy("x-user-defined"),
+            FileEncoding::fallback()
+        );
         assert!(FileEncoding::legacy("").is_legacy());
         for (name, _) in FileEncoding::legacy_choices() {
             assert_eq!(

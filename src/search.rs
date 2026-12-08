@@ -930,16 +930,20 @@ mod tests {
         std::fs::write(dir.join(".ignore"), "vendor/\n").unwrap();
         std::fs::write(dir.join("src/app.php"), "<?php new Thing();\n").unwrap();
         std::fs::write(dir.join("vendor/lib/Thing.php"), "<?php class Thing {}\n").unwrap();
-        assert_eq!(scan_files(&dir, false), [".ignore", "src/app.php"]);
+        // Paths are shown as the system writes them: `src\app.php` on Windows.
+        let slashes = |paths: Vec<String>| -> Vec<String> {
+            paths.into_iter().map(|p| p.replace('\\', "/")).collect()
+        };
+        assert_eq!(slashes(scan_files(&dir, false)), [".ignore", "src/app.php"]);
         assert_eq!(
-            scan_files(&dir, true),
+            slashes(scan_files(&dir, true)),
             [".ignore", "src/app.php", "vendor/lib/Thing.php"]
         );
         let regex = build_regex("Thing", FindOptions::default()).unwrap();
         let found = |include: bool| -> Vec<String> {
             find_in_files(&dir, &dir, &regex, 10, include, None)
                 .into_iter()
-                .map(|m| m.rel)
+                .map(|m| m.rel.replace('\\', "/"))
                 .collect()
         };
         assert_eq!(found(false), ["src/app.php"]);
@@ -990,13 +994,16 @@ mod tests {
         let mask = parse_mask(&dir, "*.php, !tests/**").unwrap();
         let mut found: Vec<String> = find_in_files(&dir, &dir, &regex, 10, false, mask.as_ref())
             .into_iter()
-            .map(|m| m.rel)
+            .map(|m| m.rel.replace('\\', "/"))
             .collect();
         found.sort();
         assert_eq!(found, ["latin1.php", "src/a.php"]);
         // The file that is not UTF-8 is found but not changed.
         let (targets, skipped) = replace_targets(&dir, &regex, "new", false, false, mask.as_ref());
-        let targets: Vec<(String, usize)> = targets.into_iter().map(|t| (t.rel, t.count)).collect();
+        let targets: Vec<(String, usize)> = targets
+            .into_iter()
+            .map(|t| (t.rel.replace('\\', "/"), t.count))
+            .collect();
         assert_eq!(targets, [("src/a.php".to_string(), 2)]);
         assert_eq!(skipped, 1);
         assert!(parse_mask(&dir, " , ").unwrap().is_none());

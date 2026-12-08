@@ -304,6 +304,9 @@ pub struct EditorTab {
     pub version: i32,
     mtime: Option<SystemTime>,
     suppress_change: bool,
+    /// The text the last save wrote, hashed: an edit made before that save
+    /// but heard of after it (its event comes later) leaves the tab saved.
+    saved_hash: Option<u64>,
     /// Edits of the change being reported, from `InputEditsEvent`, which
     /// arrives just before `InputEvent::Change`.
     pending_edits: Vec<(InputEdit, Rope)>,
@@ -856,7 +859,14 @@ impl EditorPane {
                         tab.version += 1;
                         if tab.suppress_change {
                             tab.suppress_change = false;
+                        } else if tab
+                            .saved_hash
+                            .is_some_and(|saved| saved == text_hash(&tab.text(cx)))
+                        {
+                            // Written already: the save rules' edit, or
+                            // Mark Resolved's, which a save followed at once.
                         } else {
+                            tab.saved_hash = None;
                             tab.dirty = true;
                             edited = true;
                         }
@@ -1005,6 +1015,7 @@ impl EditorPane {
                 version: 1,
                 mtime: loaded.mtime,
                 suppress_change: false,
+                saved_hash: None,
                 pending_edits: Vec::new(),
                 snippet: None,
                 preview,
@@ -1483,9 +1494,35 @@ impl EditorPane {
         }));
     }
 
-    fn save_tab(&mut self, ix: usize, kind: SaveKind, window: &mut Window, cx: &mut Context<Self>) {
+    /// Puts `text` in the open tab of `path` and saves it at once, for what
+    /// reads the file right after (Mark Resolved stages it). None: the file
+    /// is not open, or its tab cannot take it; false: it could not be saved.
+    pub fn replace_and_save(
+        &mut self,
+        path: &Path,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        let ix = self.tabs.iter().position(|t| t.path == path)?;
+        let tab = &self.tabs[ix];
+        if tab.read_only || tab.conflict || tab.deleted || tab.image_only {
+            return None;
+        }
+        self.replace_all(ix, text, false, window, cx);
+        Some(self.save_tab(ix, SaveKind::Auto, window, cx))
+    }
+
+    /// Writes a tab to its file; false when it was not written.
+    fn save_tab(
+        &mut self,
+        ix: usize,
+        kind: SaveKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.tabs[ix].read_only {
-            return;
+            return false;
         }
         // Trailing whitespace and the final newline are fixed on the other
         // saves; while typing pauses they would move text under the cursor.
@@ -1494,6 +1531,7 @@ impl EditorPane {
         }
         let tab = &self.tabs[ix];
         let mut text = tab.text(cx);
+        let hash = text_hash(&text);
         if tab.crlf {
             text = text.replace('\n', "\r\n");
         }
@@ -1511,7 +1549,7 @@ impl EditorPane {
                         cx,
                     );
                 }
-                return;
+                return false;
             }
         };
         match std::fs::write(&tab.path, bytes) {
@@ -1520,13 +1558,16 @@ impl EditorPane {
                 tab.dirty = false;
                 tab.conflict = false;
                 tab.deleted = false;
+                tab.saved_hash = Some(hash);
                 tab.mtime = std::fs::metadata(&tab.path).and_then(|m| m.modified()).ok();
                 cx.emit(EditorPaneEvent::Saved(tab.id, kind));
                 cx.notify();
+                true
             }
             Err(err) => {
                 window
                     .push_notification(format!("Could not save {}: {err}", tab.path.display()), cx);
+                false
             }
         }
     }
@@ -2035,9 +2076,9 @@ impl EditorPane {
         });
     }
 
-    /// Ctrl+V: a line copied or cut whole goes above the caret's line, and the
-    /// caret stays where it is in its text. Anything else is the editor's own
-    /// Paste.
+    /// Tab: the next place of a snippet being filled in, a snippet's prefix
+    /// or an Emmet abbreviation before the caret; anything else is the
+    /// editor's own Tab.
     fn on_tab_forward(&mut self, _: &TabForward, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tab_forward(window, cx) {
             cx.propagate();
@@ -2222,6 +2263,9 @@ impl EditorPane {
         self.insert_snippet_text(range, &text, window, cx);
     }
 
+    /// Ctrl+V: a line copied or cut whole goes above the caret's line, and the
+    /// caret stays where it is in its text. Anything else is the editor's own
+    /// Paste.
     fn on_paste_line(&mut self, _: &PasteLine, window: &mut Window, cx: &mut Context<Self>) {
         let line = self.line_copy.clone().filter(|line| {
             self.caret_line(window, cx).is_some()
@@ -3498,6 +3542,14 @@ fn margin_x(
 ) -> Option<Pixels> {
     let x = left + scroll + space * column as f32;
     (x > left && x < right).then_some(x)
+}
+
+/// A text's hash, to tell whether a tab still holds what was saved.
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[cfg(test)]

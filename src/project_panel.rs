@@ -1953,19 +1953,36 @@ mod tests {
         use super::{FileClip, clip_files, parse_paths};
         use gpui_kit::ClipboardItem;
         use std::path::{Path, PathBuf};
-        let exists = |p: &Path| p.starts_with("/w");
+        // Absolute paths as the system writes them.
+        #[cfg(not(windows))]
+        let (w, a, b, url, elsewhere) = (
+            "/w",
+            "/w/a.rs",
+            "/w/b c.rs",
+            "file:///w/b%20c.rs",
+            "/elsewhere/a.rs",
+        );
+        #[cfg(windows)]
+        let (w, a, b, url, elsewhere) = (
+            r"C:\w",
+            r"C:\w\a.rs",
+            r"C:\w\b c.rs",
+            "file:///C:/w/b%20c.rs",
+            r"C:\elsewhere\a.rs",
+        );
+        let exists = |p: &Path| p.starts_with(w);
         assert_eq!(
-            parse_paths("/w/a.rs\r\n\n/w/b c.rs\n", &exists),
-            Some(vec![PathBuf::from("/w/a.rs"), PathBuf::from("/w/b c.rs")])
+            parse_paths(&format!("{a}\r\n\n{b}\n"), &exists),
+            Some(vec![PathBuf::from(a), PathBuf::from(b)])
         );
         assert_eq!(
-            parse_paths("copy\nfile:///w/b%20c.rs", &exists),
-            Some(vec![PathBuf::from("/w/b c.rs")])
+            parse_paths(&format!("copy\n{url}"), &exists),
+            Some(vec![PathBuf::from(b)])
         );
         // Text that is not only existing absolute paths is text.
-        assert_eq!(parse_paths("/w/a.rs\nhello", &exists), None);
+        assert_eq!(parse_paths(&format!("{a}\nhello"), &exists), None);
         assert_eq!(parse_paths("w/a.rs", &exists), None);
-        assert_eq!(parse_paths("/elsewhere/a.rs", &exists), None);
+        assert_eq!(parse_paths(elsewhere, &exists), None);
         assert_eq!(parse_paths("", &exists), None);
         let ours = ClipboardItem::new_string_with_json_metadata(
             "/nowhere/a.rs".into(),

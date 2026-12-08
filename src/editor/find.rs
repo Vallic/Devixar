@@ -317,7 +317,13 @@ impl EditorPane {
             }
         };
         // Fresh matches, not the bar's: those wait for typing to pause.
-        let found = look_for(&text, &query, options);
+        let mut found = look_for(&text, &query, options);
+        // Past the marked ones, the next match is still one to go to.
+        if found.truncated
+            && let Some(regex) = build_regex(&query, options)
+        {
+            found.matches = find_all(&text, &regex, usize::MAX);
+        }
         let Some(ix) = step(&found.matches, &selection, forward) else {
             if !query.is_empty() && !found.invalid {
                 window.push_notification(format!("No match for “{query}” in this file."), cx);
@@ -351,11 +357,7 @@ impl EditorPane {
         let replaced = tab.state.update(cx, |state, cx| {
             let selection = state.selected_range();
             let selected = state.selected_text().to_string();
-            // The selection is a match when the query matches all of it.
-            let whole = regex
-                .find(&selected)
-                .is_some_and(|found| found.range() == (0..selected.len()) && !selected.is_empty());
-            if !whole {
+            if !is_match(state.value().as_ref(), &regex, &selection) {
                 return false;
             }
             let new = replacement(&regex, &selected, &template, options.regex);
@@ -614,6 +616,17 @@ pub fn find_all(text: &str, regex: &Regex, limit: usize) -> Vec<Range<usize>> {
         .collect()
 }
 
+/// Whether `range` of `text` is a match: the query, looking from where it
+/// starts in the file, matches all of it. Whole words and `^` see the text
+/// around it, which a check of the selected text alone would not.
+pub fn is_match(text: &str, regex: &Regex, range: &Range<usize>) -> bool {
+    !range.is_empty()
+        && text.is_char_boundary(range.start)
+        && regex
+            .find_at(text, range.start)
+            .is_some_and(|found| found.range() == *range)
+}
+
 /// The match to go to from `selection`: the next one after it, or the one
 /// before it, around the ends of the file. A match that is the selection
 /// itself is the one being left.
@@ -707,7 +720,9 @@ pub fn quick_query(text: &str, selection: &Range<usize>, last: Option<&str>) -> 
 // Lists of one range are what these functions take.
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
-    use super::{current, find_all, quick_query, replace_all, replacement, step};
+    use super::{
+        MATCH_LIMIT, current, find_all, is_match, quick_query, replace_all, replacement, step,
+    };
     use crate::search::{FindOptions, build_regex};
 
     fn regex(query: &str, is_regex: bool) -> regex::Regex {
@@ -738,6 +753,25 @@ mod tests {
             find_all("čaj čaj", &regex("čaj", false), 10),
             vec![0..4, 5..9]
         );
+    }
+
+    #[test]
+    fn a_selection_is_a_match_only_in_its_place() {
+        let words = FindOptions {
+            whole_word: true,
+            ..FindOptions::default()
+        };
+        let regex = build_regex("foo", words).unwrap();
+        let text = "foobar foo";
+        assert!(!is_match(text, &regex, &(0..3)), "foo in foobar");
+        assert!(is_match(text, &regex, &(7..10)));
+        assert!(!is_match(text, &regex, &(7..7)));
+        // Past the matches the bar marks, Find Next still has them all.
+        let many = "x ".repeat(MATCH_LIMIT + 10);
+        let regex = build_regex("x", FindOptions::default()).unwrap();
+        let all = find_all(&many, &regex, usize::MAX);
+        let from = all[MATCH_LIMIT + 2].clone();
+        assert_eq!(step(&all, &from, true), Some(MATCH_LIMIT + 3));
     }
 
     #[test]

@@ -240,6 +240,23 @@ impl EditorPane {
             self.save_tab(ix, SaveKind::Explicit, window, cx);
             return true;
         }
+        // Another tab of the file to be written over would close: not with
+        // edits of its own.
+        let target = new.canonicalize().unwrap_or_else(|_| new.to_path_buf());
+        if let Some(other) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.path == target && tab.id != id && tab.dirty)
+        {
+            window.push_notification(
+                format!(
+                    "{} is open with unsaved changes: save or close it first.",
+                    other.file_name()
+                ),
+                cx,
+            );
+            return false;
+        }
         self.apply_save_rules(ix, window, cx);
         let tab = &self.tabs[ix];
         let mut text = tab.text(cx);

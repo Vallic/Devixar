@@ -190,13 +190,14 @@ impl GitPanel {
             .count()
     }
 
-    /// Ticks or unticks a file, or with `area`, a whole group.
-    fn toggle_staged(&mut self, changes: Vec<usize>, cx: &mut Context<Self>) {
+    /// Ticks or unticks a file, or a whole group. The changes as they were
+    /// drawn: a refresh since may have changed the list.
+    fn toggle_staged(&mut self, changes: Vec<git::Change>, cx: &mut Context<Self>) {
         if self.busy || changes.is_empty() {
             return;
         }
-        let stage = self.changes[changes[0]].area != Area::Staged;
-        let paths = git::index_paths(changes.iter().map(|&ix| &self.changes[ix]));
+        let stage = changes[0].area != Area::Staged;
+        let paths = git::index_paths(&changes);
         self.busy = true;
         cx.emit(GitPanelEvent::Stage { paths, stage });
         cx.notify();
@@ -363,8 +364,11 @@ impl GitPanel {
                     Area::Untracked => "Unversioned Files",
                 };
                 let area = *area;
-                let group: Vec<usize> = (0..self.changes.len())
-                    .filter(|&i| self.changes[i].area == area)
+                let group: Vec<git::Change> = self
+                    .changes
+                    .iter()
+                    .filter(|change| change.area == area)
+                    .cloned()
                     .collect();
                 h_flex()
                     .id(("git-change", ix))
@@ -411,7 +415,7 @@ impl GitPanel {
                 let deleted = change.code == 'D';
                 let staged = change.area == Area::Staged;
                 let conflict = change.area == Area::Conflict;
-                let file_ix = *change_ix;
+                let toggled = change.clone();
                 h_flex()
                     .id(("git-change", ix))
                     .w_full()
@@ -430,7 +434,7 @@ impl GitPanel {
                                 .on_click(cx.listener(move |this, _: &bool, _, cx| {
                                     // Not the row's click: that shows the diff.
                                     cx.stop_propagation();
-                                    this.toggle_staged(vec![file_ix], cx)
+                                    this.toggle_staged(vec![toggled.clone()], cx)
                                 })),
                         )
                     })

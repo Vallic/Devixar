@@ -1397,10 +1397,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Saved at once: git reads the file right after.
         let in_tab = self.editor.update(cx, |editor, cx| {
-            editor.replace_in_open(&path, |_| Some(text.clone()), window, cx)
+            editor.replace_and_save(&path, &text, window, cx)
         });
         let rel = self.rel_name(&path);
+        if in_tab == Some(false) {
+            return;
+        }
         if in_tab.is_none() {
             if self
                 .editor
@@ -1428,7 +1432,6 @@ impl Workspace {
             });
             return;
         };
-        // run_git saves the tab first, so the resolved text is what is added.
         self.run_git(
             "Marking as resolved",
             move |_| git::stage(&top, &[repo_rel]),
@@ -1628,10 +1631,13 @@ impl Workspace {
         });
         let root = self.root.clone();
         let work = cx.background_spawn(async move {
+            // `git status` names files from the repository's top folder,
+            // which is above the project when it is a part of a repository.
+            let top = git::toplevel(&root).unwrap_or(root);
             if stage {
-                git::stage(&root, &paths)
+                git::stage(&top, &paths)
             } else {
-                git::unstage(&root, &paths)
+                git::unstage(&top, &paths)
             }
         });
         self._background
@@ -4173,8 +4179,6 @@ impl Workspace {
         self.find_in(self.root.clone(), selection, window, cx);
     }
 
-    /// The Search tool window with its Replace row; a selection in the
-    /// editor becomes what to look for.
     /// Ctrl+Shift+V: the texts copied or cut lately, to paste one.
     fn on_paste_from_history(
         &mut self,
@@ -4290,6 +4294,8 @@ impl Workspace {
         });
     }
 
+    /// The Search tool window with its Replace row; a selection in the
+    /// editor becomes what to look for.
     fn on_replace_in_files(
         &mut self,
         _: &ReplaceInFiles,

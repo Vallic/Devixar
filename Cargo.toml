@@ -1,6 +1,6 @@
 [package]
 name = "devixar"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 description = "A fast, native code editor: project tree, code editor, multi-tab terminal, structure view, debugger, LSP and offline docs."
 license = "GPL-3.0-or-later"
