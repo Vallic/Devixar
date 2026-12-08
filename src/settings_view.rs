@@ -20,6 +20,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
 
 use crate::lsp::Health;
 use crate::settings::Settings;
@@ -85,12 +89,51 @@ pub fn open(page: Page, workspace: WeakEntity<Workspace>, window: &mut Window, c
         },
     );
     let (fonts, font_subscriptions) = FontSelects::new(window, cx);
-    let subscription = std::rc::Rc::new((
+    // Filled before the first frame, but not from here: this runs inside an
+    // update of the workspace, which `gather` reads.
+    let probed = Rc::new(RefCell::new(Probed::default()));
+    cx.defer({
+        let (probed, workspace) = (probed.clone(), workspace.clone());
+        move |cx| {
+            Probed::refresh(&probed, &workspace, cx);
+        }
+    });
+    // A changed setting shows at once (the Go debugger's path, an error in
+    // settings.toml); what changes outside the window, within `PROBE_EVERY`.
+    let probed_subscription = cx.observe_global::<Settings>({
+        let (probed, workspace) = (probed.clone(), workspace.clone());
+        move |cx| {
+            Probed::refresh(&probed, &workspace, cx);
+        }
+    });
+    let probing = window.spawn(cx, {
+        let (probed, workspace) = (Rc::downgrade(&probed), workspace.clone());
+        async move |cx| {
+            loop {
+                cx.background_executor().timer(PROBE_EVERY).await;
+                let Some(probed) = probed.upgrade() else {
+                    break;
+                };
+                let refreshed = cx.update(|window, cx| {
+                    if Probed::refresh(&probed, &workspace, cx) {
+                        window.refresh();
+                    }
+                });
+                if refreshed.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    // Dropped with the dialog: the subscriptions end, and so does the task.
+    let subscription = Rc::new((
         subscription,
         agent_subscription,
         ollama_subscription,
         docs_subscription,
         font_subscriptions,
+        probed_subscription,
+        probing,
     ));
     let inputs = Inputs {
         association,
@@ -98,6 +141,7 @@ pub fn open(page: Page, workspace: WeakEntity<Workspace>, window: &mut Window, c
         ollama,
         docs_language,
         fonts,
+        probed,
     };
     state.update(cx, |state, cx| {
         state.set_selected_index(
@@ -127,7 +171,7 @@ pub fn open(page: Page, workspace: WeakEntity<Workspace>, window: &mut Window, c
             .title("Settings")
             .w(px(1000.))
             .child(div().h(height).child(panel))
-            .footer(footer(&workspace, cx))
+            .footer(footer(&workspace, &inputs.probed.borrow(), cx))
     });
 }
 
@@ -189,9 +233,9 @@ fn folder_button(id: &'static str, dir: std::path::PathBuf) -> Button {
         .label("Open Folder")
         .outline()
         .small()
-        .on_click(move |_, _, _| {
+        .on_click(move |_, _, cx| {
             let _ = std::fs::create_dir_all(&dir);
-            crate::platform::open(&dir);
+            cx.open_with_system(&dir);
         })
 }
 
@@ -203,6 +247,89 @@ struct Inputs {
     ollama: Entity<InputState>,
     docs_language: Entity<InputState>,
     fonts: FontSelects,
+    probed: Rc<RefCell<Probed>>,
+}
+
+/// How often an open Settings window looks again at what `Probed` holds, for
+/// what changes outside it: a language server that finished installing, a
+/// theme file saved by another program.
+const PROBE_EVERY: Duration = Duration::from_millis(1500);
+
+/// What the pages show that takes a look at the disk, at PATH or at another
+/// editor's files to find out.
+///
+/// The window builds all its pages again for every frame it draws, so none of
+/// this is looked up there: it is gathered when the window opens, when a
+/// setting changes and every `PROBE_EVERY`, and the pages read it from here.
+#[derive(Default, PartialEq)]
+struct Probed {
+    ui_themes: Vec<(SharedString, SharedString)>,
+    syntax_themes: Vec<(SharedString, SharedString)>,
+    agents: Vec<crate::agents::KnownStatus>,
+    ollama: bool,
+    /// The Debugger page's note on the Go debugger.
+    dlv: String,
+    /// Other editors to import from: name, whether it is a JetBrains IDE,
+    /// and its settings folder.
+    import_sources: Vec<(String, bool, PathBuf)>,
+    servers: Vec<crate::lsp::ServerStatus>,
+    keymap_preset: SharedString,
+    /// Why settings.toml cannot be read, when it cannot.
+    file_error: Option<String>,
+}
+
+impl Probed {
+    fn gather(workspace: &WeakEntity<Workspace>, cx: &App) -> Self {
+        let mut import_sources = Vec::new();
+        // One per product: its newest version.
+        for found in crate::import::jetbrains_products() {
+            import_sources.push((found.name, true, found.dir));
+        }
+        for found in crate::import::vscode_installations() {
+            import_sources.push((found.name, false, found.dir));
+        }
+        let preset = crate::keymap::load()
+            .map(|k| k.preset.to_lowercase())
+            .unwrap_or_default();
+        Self {
+            ui_themes: crate::themes::ui_choices(&crate::themes::ui_themes())
+                .into_iter()
+                .map(|n| (n.clone().into(), n.into()))
+                .collect(),
+            syntax_themes: crate::themes::choices(&crate::themes::syntax_themes())
+                .into_iter()
+                .map(|(name, _)| (name.clone().into(), name.into()))
+                .collect(),
+            agents: crate::agents::known_statuses(),
+            ollama: crate::languages::which("ollama").is_some(),
+            dlv: crate::debugger::find_dlv(Settings::global(cx))
+                .map(|p| format!("In use: {}.", crate::projects::tilde(&p)))
+                .unwrap_or_else(|| {
+                    "Not found: go install github.com/go-delve/delve/cmd/dlv@latest".into()
+                }),
+            import_sources,
+            servers: workspace
+                .upgrade()
+                .map(|ws| ws.read(cx).lsp().read(cx).statuses(cx))
+                .unwrap_or_default(),
+            keymap_preset: if preset == "vscode" {
+                "vscode".into()
+            } else {
+                "default".into()
+            },
+            file_error: Settings::file_error(),
+        }
+    }
+
+    /// Gathers again and says whether anything is different.
+    fn refresh(shared: &RefCell<Self>, workspace: &WeakEntity<Workspace>, cx: &App) -> bool {
+        let fresh = Self::gather(workspace, cx);
+        let changed = *shared.borrow() != fresh;
+        if changed {
+            *shared.borrow_mut() = fresh;
+        }
+        changed
+    }
 }
 
 /// One of the two font settings.
@@ -546,19 +673,20 @@ fn font_field(state: &Entity<SelectState<FontList>>, options: &RenderOptions) ->
 
 fn general_pages(workspace: &WeakEntity<Workspace>, inputs: &Inputs, cx: &App) -> Vec<SettingPage> {
     // Same order as `Page`.
+    let probed = inputs.probed.borrow();
     vec![
         crate::about::page(cx),
-        appearance_page(workspace, &inputs.fonts),
+        appearance_page(workspace, &inputs.fonts, &probed),
         editor_page(&inputs.association),
         code_style_page(workspace, cx),
         version_control_page(),
-        debugger_page(),
-        agents_page(&inputs.agent, &inputs.ollama),
-        servers_page(workspace, cx),
+        debugger_page(&probed),
+        agents_page(&inputs.agent, &inputs.ollama, &probed),
+        servers_page(workspace, &probed),
         docs_page(workspace, &inputs.docs_language, cx),
         extensions_page(cx),
-        keymap_page(workspace),
-        import_page(),
+        keymap_page(workspace, &inputs.probed),
+        import_page(&probed),
     ]
 }
 
@@ -625,8 +753,12 @@ fn add_agent(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
     }
 }
 
-fn agents_page(input: &Entity<InputState>, ollama: &Entity<InputState>) -> SettingPage {
-    let found = crate::agents::known_statuses().into_iter().map(|status| {
+fn agents_page(
+    input: &Entity<InputState>,
+    ollama: &Entity<InputState>,
+    probed: &Probed,
+) -> SettingPage {
+    let found = probed.agents.iter().map(|status| {
         let installed = status.path.is_some();
         let detail = match &status.path {
             Some(path) => format!("{} · {}", status.executable, crate::projects::tilde(path)),
@@ -705,7 +837,7 @@ fn agents_page(input: &Entity<InputState>, ollama: &Entity<InputState>) -> Setti
                         "List local models",
                         SettingField::switch(|cx| Settings::global(cx).ollama_models_in_menu, |value, cx| save("ollama_models_in_menu", value, cx)),
                     )
-                    .description(if crate::languages::which("ollama").is_some() {
+                    .description(if probed.ollama {
                         "Each model from `ollama list` starts a chat with `ollama run <model>`. Embedding models are left out."
                     } else {
                         "Ollama is not installed. With it, each local model gets an entry that runs `ollama run <model>`."
@@ -768,18 +900,14 @@ fn ollama_hosts_item(input: &Entity<InputState>) -> SettingItem {
     )
 }
 
-fn appearance_page(workspace: &WeakEntity<Workspace>, fonts: &FontSelects) -> SettingPage {
-    let ui_themes: Vec<(SharedString, SharedString)> =
-        crate::themes::ui_choices(&crate::themes::ui_themes())
-            .into_iter()
-            .map(|n| (n.clone().into(), n.into()))
-            .collect();
+fn appearance_page(
+    workspace: &WeakEntity<Workspace>,
+    fonts: &FontSelects,
+    probed: &Probed,
+) -> SettingPage {
+    let ui_themes = probed.ui_themes.clone();
     let workspace = workspace.clone();
-    let syntax: Vec<(SharedString, SharedString)> =
-        crate::themes::choices(&crate::themes::syntax_themes())
-            .into_iter()
-            .map(|(name, _)| (name.clone().into(), name.into()))
-            .collect();
+    let syntax = probed.syntax_themes.clone();
     let (interface_font, editor_font) = (fonts.interface.clone(), fonts.editor.clone());
     // Where bold text needs a font file of its own, the list says which
     // fonts have none.
@@ -1084,6 +1212,20 @@ fn editor_page(association: &Entity<InputState>) -> SettingPage {
                 .default_value(false),
             ),
             SettingItem::new(
+                "Soft wrap",
+                SettingField::dropdown(
+                    vec![
+                        ("text".into(), "Markdown and text files".into()),
+                        ("all".into(), "All files".into()),
+                        ("off".into(), "Off".into()),
+                    ],
+                    |cx| Settings::global(cx).soft_wrap.clone().into(),
+                    |value, cx| save("soft_wrap", value.to_string(), cx),
+                )
+                .default_value("text"),
+            )
+            .description("Wraps lines longer than the editor is wide. One tab is switched with Find Action → Soft Wrap in This Tab."),
+            SettingItem::new(
                 "Save when switching to another app or the terminal",
                 SettingField::switch(|cx| Settings::global(cx).autosave, |value, cx| save("autosave", value, cx))
                     .default_value(true),
@@ -1278,10 +1420,8 @@ fn version_control_page() -> SettingPage {
     )
 }
 
-fn debugger_page() -> SettingPage {
-    let dlv = crate::debugger::find_dlv(&Settings::load())
-        .map(|p| format!("In use: {}.", crate::projects::tilde(&p)))
-        .unwrap_or_else(|| "Not found: go install github.com/go-delve/delve/cmd/dlv@latest".into());
+fn debugger_page(probed: &Probed) -> SettingPage {
+    let dlv = probed.dlv.clone();
     SettingPage::new("Debugger").icon(IconName::Bug).group(
         SettingGroup::new().items([
             SettingItem::new(
@@ -1312,15 +1452,8 @@ fn debugger_page() -> SettingPage {
 }
 
 /// Import from JetBrains IDEs and VS Code: one row per installation found.
-fn import_page() -> SettingPage {
-    let mut sources: Vec<(String, bool, std::path::PathBuf)> = Vec::new();
-    // One per product: its newest version.
-    for found in crate::import::jetbrains_products() {
-        sources.push((found.name, true, found.dir));
-    }
-    for found in crate::import::vscode_installations() {
-        sources.push((found.name, false, found.dir));
-    }
+fn import_page(probed: &Probed) -> SettingPage {
+    let sources = probed.import_sources.clone();
     let mut items: Vec<SettingItem> = Vec::new();
     if sources.is_empty() {
         items.push(
@@ -1729,11 +1862,8 @@ fn health_tag(health: Health) -> Tag {
     tag.outline().small().child(label)
 }
 
-fn servers_page(workspace: &WeakEntity<Workspace>, cx: &App) -> SettingPage {
-    let statuses = workspace
-        .upgrade()
-        .map(|ws| ws.read(cx).lsp().read(cx).statuses(cx))
-        .unwrap_or_default();
+fn servers_page(workspace: &WeakEntity<Workspace>, probed: &Probed) -> SettingPage {
+    let statuses = probed.servers.clone();
     let items = statuses.into_iter().map(|status| {
         let health = status.health;
         let install = status.install.clone();
@@ -2038,7 +2168,8 @@ fn extensions_page(cx: &App) -> SettingPage {
         )
 }
 
-fn keymap_page(workspace: &WeakEntity<Workspace>) -> SettingPage {
+fn keymap_page(workspace: &WeakEntity<Workspace>, probed: &Rc<RefCell<Probed>>) -> SettingPage {
+    let (preset, chosen) = (probed.clone(), probed.clone());
     let items = crate::workspace::ACTIONS
         .iter()
         .filter(|(_, _, keys)| !keys.is_empty())
@@ -2066,13 +2197,11 @@ fn keymap_page(workspace: &WeakEntity<Workspace>) -> SettingPage {
             "Keymap",
             SettingField::dropdown(
                 vec![("default".into(), "Default".into()), ("vscode".into(), "Default + VS Code".into())],
-                |_| {
-                    let preset = crate::keymap::load().map(|k| k.preset.to_lowercase()).unwrap_or_default();
-                    if preset == "vscode" { "vscode".into() } else { "default".into() }
-                },
-                |value, cx| {
-                    if let Err(err) = crate::keymap::set_preset(&value) {
-                        log::warn!("{err}");
+                move |_| preset.borrow().keymap_preset.clone(),
+                move |value, cx| {
+                    match crate::keymap::set_preset(&value) {
+                        Ok(()) => chosen.borrow_mut().keymap_preset = value.clone(),
+                        Err(err) => log::warn!("{err}"),
                     }
                     for problem in crate::keymap::apply(cx) {
                         log::warn!("{problem}");
@@ -2141,9 +2270,9 @@ fn tasks_page(workspace: &WeakEntity<Workspace>, cx: &App) -> SettingPage {
     ]))
 }
 
-fn footer(workspace: &WeakEntity<Workspace>, cx: &App) -> impl IntoElement {
+fn footer(workspace: &WeakEntity<Workspace>, probed: &Probed, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
-    let (note, color) = match Settings::file_error() {
+    let (note, color) = match probed.file_error.clone() {
         Some(err) => (
             format!("settings.toml has an error, so changes are not saved: {err}"),
             theme.danger,

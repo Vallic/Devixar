@@ -7,6 +7,93 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
+## [Unreleased]
+
+### Added
+
+- Links in the terminal open with a click: a link the program marked (as
+  `gh`, Claude Code and `ls --hyperlink` do), a web address, and a file
+  with a line number, as compilers and stack traces print them
+  (`src/main.rs:12:5`), which opens in the editor at that line. Ctrl+click
+  (Cmd+click on macOS) also opens any other path that names a file. The
+  pointer over a link marks it, and a marked link whose text is not its
+  address shows where it leads. Shift+click and dragging still select
+  text, and a program that reads the mouse itself gets the plain clicks.
+- Navigate Back and Forward (Ctrl+Alt+Left / Ctrl+Alt+Right, also
+  Ctrl+Alt+- / Ctrl+Shift+- and the mouse's back and forward buttons):
+  back to where the caret was before the last jump, in this file or
+  another.
+- Tabs: a middle click closes a tab, the tab's menu closes the tabs to its
+  left or right and reopens the one closed last (Reopen Closed Tab, also
+  in Find Action), and Ctrl+Tab opens Recent Files.
+- Line commands: Join Lines (Ctrl+Shift+J), Toggle Case (Ctrl+Shift+U),
+  Start New Line below or above from anywhere in the line (Shift+Enter,
+  Ctrl+Alt+Enter) and Sort Lines (Find Action). With nothing selected,
+  Ctrl+C copies the whole line and Ctrl+X cuts it, and Ctrl+V puts it back
+  as a line of its own.
+- Problems: F2 and Shift+F2 go to the next and previous error in the file,
+  the status bar counts the file's errors and warnings, and shows what the
+  problem at the caret says.
+- Folding from the keyboard: Ctrl+Shift+[ collapses the block at the caret
+  and Ctrl+Shift+] expands it; Collapse All and Expand All are in Find
+  Action.
+- Soft wrap: Markdown and plain text files wrap long lines. Settings →
+  Editor → Soft wrap sets it for all files or none, and Find Action → Soft
+  Wrap in This Tab switches one tab.
+- Hide All Tool Windows (Ctrl+Shift+F12) leaves only the editor, and
+  brings the same tool windows back.
+- The new commands are in Find Action, the shortcuts popup (F1) and
+  Settings → Keymap, and the JetBrains and VS Code keymap imports know
+  them.
+- Find Action now lists every command, also those that have a shortcut of
+  their own: Find and Replace in File, Go to Line, Comment Line and Block,
+  Duplicate, Delete and Move Line, Save, Save All, Close Tab and the rest.
+  An entry whose title is what was typed comes first: "find in file"
+  selects Find in File, not Find in Files….
+
+### Fixed
+
+- Devixar crashed when Enter was pressed in the project tree's New File,
+  New Folder or Rename dialog, or in Git: New Branch. Every version so far
+  did.
+- Shortcuts stopped working until a click after a window opened from Find
+  Action was closed (Find Action → Settings…, then Escape). Closing Find
+  Action, Go to File and the other choosers with Escape now puts the
+  cursor back where it was, in the editor, the terminal or the project
+  tree, and after Go to Line you can type at the new line at once.
+- A terminal lost nearly all its scrollback, and Devixar took some 190 MB
+  more memory for good, when its view was squeezed to a sliver: the window
+  resized to almost nothing (a tiling window manager does that), or a panel
+  dragged almost shut. Such a view now keeps the terminal as it was.
+- On Linux, memory that Devixar had freed stayed counted as its own:
+  opening and closing one large file forty times left 321 MB in use where
+  158 MB were needed. It now goes back to the system a moment after a
+  tab, a terminal or a project is closed, and when Devixar goes to the
+  background.
+- The Settings window read the theme files, settings.toml and keymap.toml,
+  looked for other editors and searched PATH for every language server and
+  coding agent again for each frame it drew, and on an RPM install the
+  About page ran `rpm` each time. It now looks when it opens, when a
+  setting changes and every second and a half.
+- Comment Block (Ctrl+Shift+/) did nothing on Linux and macOS, and neither
+  did any shortcut of your own, of the VS Code preset or of an imported
+  keymap that is Shift with a symbol key (such as `ctrl-shift-[`).
+- With the cursor in the find bar's field, Ctrl+Y deleted a line of the
+  file and Ctrl+D duplicated one, and the other line commands acted on the
+  file as well. They now apply only in the file's text.
+- Auto-Indent Lines (Ctrl+Alt+I) closed Devixar when a line had a
+  character outside plain ASCII, such as “…”, “é” or “č”, outside a string.
+- Comment with Line Comment put the cursor inside a character on the next
+  line when that line began with such characters, and took a line that
+  began with a no-break space for commented already.
+- Windows: Open in File Manager, Open in Browser and the links in About,
+  Documentation and the update window are handed straight to the system.
+  They went through `cmd`, which cut a path or an address at an `&` (a
+  folder named `R&D` did not open) and would have run what followed it as
+  a command.
+- Windows: Run on a Next.js page opens the page in the browser. The command
+  it typed was `cmd`'s form of `start`, which PowerShell does not take.
+
 ## [0.1.3] - 2026-12-08
 
 ### Added

@@ -54,7 +54,8 @@ the editor reloads them as they change.
   menu. Agent Sessions lists their earlier sessions in the project to
   resume. Files they change reload, and unsaved edits are never overwritten
   without asking. The terminal speaks the kitty keyboard protocol, so
-  Shift+Enter is a new line in Claude Code.
+  Shift+Enter is a new line in Claude Code. Links in it open with a click:
+  web addresses in the browser, `file:line` in the editor at that line.
 - **Memory in use** in the status bar: Devixar and what it started, with
   each language server and terminal tab on a click.
 - **Notifications** for missing language servers, failed tasks and updates.

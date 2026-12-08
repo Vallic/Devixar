@@ -9,11 +9,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::highlighter::DiagnosticSeverity;
 use gpui_kit::component::input::{
-    Editor, EditorState, GoToDefinition, GutterColumn, Input, InputEdit, InputEditsEvent,
-    InputEvent, InputHitArea, InputState, Position, Redo, Replace, Rope, RopeExt as _,
-    ShowCompletions, ShowHover, TabSize, TextDecoration, TextDecorationCollection,
-    default_context_menu,
+    Copy as CopyText, Cut as CutText, Editor, EditorState, GoToDefinition, GutterColumn, Input,
+    InputEdit, InputEditsEvent, InputEvent, InputHitArea, InputState, Paste as PasteText, Position,
+    Redo, Replace, Rope, RopeExt as _, Search, ShowCompletions, ShowHover, TabSize, TextDecoration,
+    TextDecorationCollection, default_context_menu,
 };
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::PopupMenuItem;
@@ -59,12 +60,35 @@ actions!(
         ShowGitDiff,
         ParameterInfo,
         HideParameterInfo,
+        NavigateBack,
+        NavigateForward,
+        ReopenClosedTab,
+        JoinLines,
+        ToggleCase,
+        SortLines,
+        StartNewLine,
+        StartNewLineAbove,
+        ToggleSoftWrap,
+        NextProblem,
+        PreviousProblem,
+        Collapse,
+        Expand,
+        CollapseAll,
+        ExpandAll,
+        CutLine,
+        PasteLine,
     ]
 );
 
 pub const CONTEXT: &str = "CodeEditor";
-/// Bindings that must beat the editor's own: they match at its depth.
+/// Bindings that must beat the editor's own: they match at its depth. Also
+/// in the fields of the find bar, which is inside the editor.
 const INNER: &str = "CodeEditor > Input";
+/// The file's text only: commands that edit it. In the find bar their keys
+/// stay the field's own (Ctrl+Y there is Redo, not Delete Line).
+pub const TEXT: &str = "CodeEditor > (Input && mode == editor)";
+/// Anywhere in the window but the terminal, which has these keys itself.
+const NOT_TERMINAL: &str = "Workspace && !Terminal";
 
 pub fn init(cx: &mut App) {
     image_view::init(cx);
@@ -77,17 +101,57 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("alt-left", PreviousTab, Some("Workspace && !Terminal")),
         KeyBinding::new("ctrl-pagedown", NextTab, Some("Workspace && !Terminal")),
         KeyBinding::new("ctrl-pageup", PreviousTab, Some("Workspace && !Terminal")),
-        KeyBinding::new("ctrl-/", ToggleLineComment, Some(INNER)),
-        KeyBinding::new("ctrl-shift-/", ToggleBlockComment, Some(INNER)),
-        KeyBinding::new("ctrl-d", DuplicateLine, Some(INNER)),
-        KeyBinding::new("ctrl-y", DeleteLine, Some(INNER)),
-        KeyBinding::new("alt-shift-up", MoveLineUp, Some(INNER)),
-        KeyBinding::new("alt-shift-down", MoveLineDown, Some(INNER)),
-        KeyBinding::new("ctrl-shift-up", MoveLineUp, Some(INNER)),
-        KeyBinding::new("ctrl-shift-down", MoveLineDown, Some(INNER)),
+        KeyBinding::new("ctrl-/", ToggleLineComment, Some(TEXT)),
+        KeyBinding::new("ctrl-shift-/", ToggleBlockComment, Some(TEXT)),
+        // On Linux a symbol typed with Shift arrives as the shifted symbol,
+        // without Shift: Ctrl+Shift+/ is "ctrl-?". Both forms are bound.
+        KeyBinding::new("ctrl-?", ToggleBlockComment, Some(TEXT)),
+        KeyBinding::new("ctrl-d", DuplicateLine, Some(TEXT)),
+        KeyBinding::new("ctrl-y", DeleteLine, Some(TEXT)),
+        KeyBinding::new("alt-shift-up", MoveLineUp, Some(TEXT)),
+        KeyBinding::new("alt-shift-down", MoveLineDown, Some(TEXT)),
+        KeyBinding::new("ctrl-shift-up", MoveLineUp, Some(TEXT)),
+        KeyBinding::new("ctrl-shift-down", MoveLineDown, Some(TEXT)),
         KeyBinding::new("ctrl-g", GoToLine, Some(INNER)),
-        KeyBinding::new("ctrl-alt-i", AutoIndentLines, Some(INNER)),
-        KeyBinding::new("ctrl-alt-o", OptimizeImports, Some(INNER)),
+        KeyBinding::new("ctrl-alt-i", AutoIndentLines, Some(TEXT)),
+        KeyBinding::new("ctrl-alt-o", OptimizeImports, Some(TEXT)),
+        KeyBinding::new("ctrl-shift-j", JoinLines, Some(TEXT)),
+        KeyBinding::new("ctrl-shift-u", ToggleCase, Some(TEXT)),
+        KeyBinding::new("shift-enter", StartNewLine, Some(TEXT)),
+        KeyBinding::new("ctrl-alt-enter", StartNewLineAbove, Some(TEXT)),
+        KeyBinding::new("f2", NextProblem, Some(TEXT)),
+        KeyBinding::new("shift-f2", PreviousProblem, Some(TEXT)),
+        KeyBinding::new("ctrl-shift-[", Collapse, Some(TEXT)),
+        KeyBinding::new("ctrl-shift-]", Expand, Some(TEXT)),
+        KeyBinding::new("ctrl-{", Collapse, Some(TEXT)),
+        KeyBinding::new("ctrl-}", Expand, Some(TEXT)),
+        // With nothing selected, Cut and Paste work on the whole line. Copy
+        // needs no key: the editor passes it on when it has no selection.
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-x"
+            } else {
+                "ctrl-x"
+            },
+            CutLine,
+            Some(TEXT),
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-v"
+            } else {
+                "ctrl-v"
+            },
+            PasteLine,
+            Some(TEXT),
+        ),
+        // Ctrl+Alt+Left and Right are the desktop's on GNOME: the second pair
+        // is VS Code's on Linux.
+        KeyBinding::new("ctrl-alt-left", NavigateBack, Some(NOT_TERMINAL)),
+        KeyBinding::new("ctrl-alt-right", NavigateForward, Some(NOT_TERMINAL)),
+        KeyBinding::new("ctrl-alt--", NavigateBack, Some(NOT_TERMINAL)),
+        KeyBinding::new("ctrl-shift--", NavigateForward, Some(NOT_TERMINAL)),
+        KeyBinding::new("ctrl-_", NavigateForward, Some(NOT_TERMINAL)),
         KeyBinding::new(
             "ctrl-shift-m",
             TogglePreview,
@@ -157,8 +221,77 @@ pub struct EditorTab {
     pub signature: Option<Rc<crate::signature::Signature>>,
     /// Where the caret was when Parameter Info was last asked for.
     pub signature_cursor: Option<usize>,
+    /// Where the caret was when last looked at: from there a jump is told
+    /// from a step, and the place before a jump kept for Navigate Back.
+    last_caret: Position,
+    /// Long lines wrap: as the setting says, or as toggled for this tab.
+    pub soft_wrap: bool,
+    /// Too large for wrapping, folding and highlighting.
+    large: bool,
     _subscriptions: Vec<Subscription>,
 }
+
+/// A file's problems, as its language server reported them: for the status bar.
+#[derive(Default)]
+pub struct Problems {
+    pub errors: usize,
+    pub warnings: usize,
+    /// The first line of the problem the caret is in, an error before a warning.
+    pub at_caret: Option<String>,
+}
+
+impl EditorTab {
+    pub fn problems(&self, cx: &App) -> Problems {
+        let state = self.state.read(cx);
+        let mut problems = Problems::default();
+        let Some(set) = state.diagnostics() else {
+            return problems;
+        };
+        let cursor = state.cursor();
+        let mut at_caret: Option<(bool, SharedString)> = None;
+        for entry in set.iter() {
+            let error = match entry.severity {
+                DiagnosticSeverity::Error => true,
+                DiagnosticSeverity::Warning => false,
+                _ => continue,
+            };
+            if error {
+                problems.errors += 1;
+            } else {
+                problems.warnings += 1;
+            }
+            // The end counts: the caret after a problem's last character is in it.
+            if entry.range.start <= cursor
+                && cursor <= entry.range.end
+                && at_caret.as_ref().is_none_or(|(worse, _)| error && !*worse)
+            {
+                at_caret = Some((error, entry.message.clone()));
+            }
+        }
+        problems.at_caret =
+            at_caret.map(|(_, message)| message.lines().next().unwrap_or_default().to_string());
+        problems
+    }
+}
+
+/// A place the caret was: Navigate Back returns to it.
+#[derive(Clone, Debug, PartialEq)]
+struct Place {
+    path: PathBuf,
+    position: Position,
+}
+
+impl Place {
+    fn same_line(&self, other: &Place) -> bool {
+        self.path == other.path && self.position.line == other.position.line
+    }
+}
+
+/// Places kept for Navigate Back and Forward, and closed tabs for Reopen.
+const HISTORY: usize = 50;
+/// The caret moving further than this in one step is a jump: where it was is
+/// a place to go back to. Steps and short moves are not.
+const JUMP_LINES: u32 = 10;
 
 enum Preview {
     Markdown(Entity<TextViewState>),
@@ -230,6 +363,20 @@ pub struct EditorPane {
     idle_save: Option<Task<()>>,
     /// Files changed since the last commit, for the tab names' colors.
     git_states: std::collections::HashMap<PathBuf, crate::git::FileState>,
+    /// Places the caret jumped from, the latest last, for Navigate Back.
+    back: Vec<Place>,
+    /// Places Navigate Back left, for Navigate Forward.
+    forward: Vec<Place>,
+    /// Navigate Back or Forward is moving: that move is not a place itself.
+    navigating: bool,
+    /// Files of closed tabs, the last closed last, for Reopen Closed Tab.
+    closed: Vec<PathBuf>,
+    /// The line last copied or cut with nothing selected. Pasting that text
+    /// puts it above the caret's line instead of into it.
+    line_copy: Option<String>,
+    /// The `soft_wrap` setting the tabs follow: a tab toggled by hand keeps
+    /// its own way until this changes.
+    soft_wrap_setting: String,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -255,6 +402,12 @@ impl EditorPane {
             focus_handle: cx.focus_handle(),
             idle_save: None,
             git_states: Default::default(),
+            back: Vec::new(),
+            forward: Vec::new(),
+            navigating: false,
+            closed: Vec::new(),
+            line_copy: None,
+            soft_wrap_setting: Settings::global(cx).soft_wrap.clone(),
             _subscriptions: Vec::new(),
         }
     }
@@ -289,6 +442,84 @@ impl EditorPane {
         self.recent.truncate(50);
     }
 
+    fn current_place(&self, cx: &App) -> Option<Place> {
+        let tab = self.tabs.get(self.active)?;
+        Some(Place {
+            path: tab.path.clone(),
+            position: tab.state.read(cx).cursor_position(),
+        })
+    }
+
+    /// Keeps `place` for Navigate Back, unless the list ends on its line.
+    fn remember(&mut self, place: Place) {
+        if self.navigating || self.back.last().is_some_and(|last| last.same_line(&place)) {
+            return;
+        }
+        self.back.push(place);
+        if self.back.len() > HISTORY {
+            self.back.remove(0);
+        }
+        self.forward.clear();
+    }
+
+    /// Forgets the places gone through: after the session's files reopened,
+    /// which is not the user's going from one to the next.
+    pub fn clear_history(&mut self) {
+        self.back.clear();
+        self.forward.clear();
+    }
+
+    /// Navigate Back (Ctrl+Alt+Left) and Forward: to the place before the
+    /// last jump, in this file or another, and back again.
+    pub fn navigate(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let here = self.current_place(cx);
+        loop {
+            let list = if back {
+                &mut self.back
+            } else {
+                &mut self.forward
+            };
+            let Some(place) = list.pop() else {
+                return;
+            };
+            // Not to where the caret is anyway, nor to a file that is gone.
+            if here.as_ref().is_some_and(|here| here.same_line(&place))
+                || !(place.path.exists() || self.tabs.iter().any(|t| t.path == place.path))
+            {
+                continue;
+            }
+            if let Some(here) = here {
+                let other = if back {
+                    &mut self.forward
+                } else {
+                    &mut self.back
+                };
+                other.push(here);
+            }
+            self.navigating = true;
+            self.open_at(
+                &place.path,
+                place.position.line,
+                place.position.character,
+                window,
+                cx,
+            );
+            self.navigating = false;
+            return;
+        }
+    }
+
+    /// Switches to tab `ix` as the user's own move, one Navigate Back
+    /// returns from.
+    fn switch_to(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix != self.active
+            && let Some(place) = self.current_place(cx)
+        {
+            self.remember(place);
+        }
+        self.set_active(ix, window, cx);
+    }
+
     fn set_active(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;
@@ -314,6 +545,12 @@ impl EditorPane {
         cx: &mut Context<Self>,
     ) -> Option<u64> {
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        // Going to another file: Navigate Back returns to this place.
+        if self.active_path() != Some(path.as_path())
+            && let Some(place) = self.current_place(cx)
+        {
+            self.remember(place);
+        }
         if let Some(ix) = self.tabs.iter().position(|t| t.path == path) {
             self.set_active(ix, window, cx);
             return Some(self.tabs[ix].id);
@@ -355,6 +592,7 @@ impl EditorPane {
                 .map_or("text".to_string(), |l| l.grammar().to_string())
         };
         let show_whitespace = settings.show_whitespace;
+        let soft_wrap = !loaded.large && wraps(&settings.soft_wrap, &path, language.as_deref());
         let text = loaded.text;
         let table = crate::csv_view::is_table(&path) && !image_only;
         let hinted = !loaded.large && (table || language.as_ref().is_some_and(|l| l.id == "php"));
@@ -365,7 +603,7 @@ impl EditorPane {
                 .line_number(true)
                 .indent_guides(true)
                 .folding(!loaded.large)
-                .soft_wrap(false)
+                .soft_wrap(soft_wrap)
                 .tab_size(tab_size)
                 .default_value(text);
             state.set_show_whitespaces(show_whitespace, window, cx);
@@ -453,15 +691,27 @@ impl EditorPane {
                 }
             });
 
-        // Parameter Info follows the caret.
+        // Parameter Info follows the caret, and a jump of the caret leaves a
+        // place for Navigate Back.
         let caret_subscription = cx.observe(&state, move |this, state, cx| {
-            let cursor = state.read(cx).cursor();
-            if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id)
-                && tab.signature.is_some()
-                && tab.signature_cursor != Some(cursor)
-            {
+            let (cursor, position) = {
+                let state = state.read(cx);
+                (state.cursor(), state.cursor_position())
+            };
+            let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) else {
+                return;
+            };
+            let last = std::mem::replace(&mut tab.last_caret, position);
+            let jumped_from = (last.line.abs_diff(position.line) > JUMP_LINES).then(|| Place {
+                path: tab.path.clone(),
+                position: last,
+            });
+            if tab.signature.is_some() && tab.signature_cursor != Some(cursor) {
                 tab.signature_cursor = Some(cursor);
                 cx.emit(EditorPaneEvent::CaretMoved(id));
+            }
+            if let Some(place) = jumped_from {
+                this.remember(place);
             }
         });
 
@@ -521,6 +771,9 @@ impl EditorPane {
                 hints_task: Task::ready(()),
                 signature: None,
                 signature_cursor: None,
+                last_caret: Position::new(0, 0),
+                soft_wrap,
+                large: loaded.large,
                 _subscriptions: subscriptions,
             },
         );
@@ -656,12 +909,27 @@ impl EditorPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.open(path, window, cx).is_some()
-            && let Some(tab) = self.tabs.get(self.active)
-        {
-            tab.state.update(cx, |state, cx| {
-                state.set_cursor_position(Position::new(line, column), window, cx);
-            });
+        let before = self.current_place(cx);
+        if self.open(path, window, cx).is_none() {
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let position = tab.state.update(cx, |state, cx| {
+            let last = state.text().lines_len().saturating_sub(1) as u32;
+            state.set_cursor_position(Position::new(line.min(last), column), window, cx);
+            state.cursor_position()
+        });
+        // Here, so that the caret's observer does not take the move for a jump
+        // inside this file: the place to go back to is the one before `open`.
+        tab.last_caret = position;
+        let here = Place {
+            path: tab.path.clone(),
+            position,
+        };
+        if let Some(before) = before.filter(|before| !before.same_line(&here)) {
+            self.remember(before);
         }
     }
 
@@ -678,9 +946,16 @@ impl EditorPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for tab in &self.tabs {
+        let rewrap = self.soft_wrap_setting != settings.soft_wrap;
+        self.soft_wrap_setting.clone_from(&settings.soft_wrap);
+        for tab in &mut self.tabs {
+            let wrap = !tab.large && wraps(&settings.soft_wrap, &tab.path, tab.language.as_deref());
+            let changed = rewrap && std::mem::replace(&mut tab.soft_wrap, wrap) != wrap;
             tab.state.update(cx, |state, cx| {
-                state.set_show_whitespaces(settings.show_whitespace, window, cx)
+                state.set_show_whitespaces(settings.show_whitespace, window, cx);
+                if changed {
+                    state.set_soft_wrap(wrap, window, cx);
+                }
             });
         }
         self.refresh_styles(settings, cx);
@@ -1069,6 +1344,11 @@ impl EditorPane {
         if let Some(Preview::Image(view)) = &tab.preview {
             view.update(cx, |view, cx| view.release(window, cx));
         }
+        self.closed.retain(|path| path != &tab.path);
+        self.closed.push(tab.path.clone());
+        if self.closed.len() > HISTORY {
+            self.closed.remove(0);
+        }
         cx.emit(EditorPaneEvent::Closed(tab.path));
         if self.tabs.is_empty() {
             self.active = 0;
@@ -1096,6 +1376,40 @@ impl EditorPane {
         for id in ids {
             if let Some(ix) = self.tabs.iter().position(|t| t.id == id && !t.dirty) {
                 self.remove_tab(ix, window, cx);
+            }
+        }
+    }
+
+    /// Closes the tabs to the right of tab `of`, or to its left. Like Close
+    /// Other Tabs, it leaves tabs with unsaved changes open.
+    pub fn close_side(
+        &mut self,
+        of: usize,
+        right: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids: Vec<u64> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(ix, tab)| !tab.dirty && if right { *ix > of } else { *ix < of })
+            .map(|(_, tab)| tab.id)
+            .collect();
+        for id in ids {
+            if let Some(ix) = self.tabs.iter().position(|t| t.id == id) {
+                self.remove_tab(ix, window, cx);
+            }
+        }
+    }
+
+    /// Opens the file of the tab closed last that is still there and not
+    /// open again.
+    pub fn reopen_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(path) = self.closed.pop() {
+            if path.exists() && !self.tabs.iter().any(|t| t.path == path) {
+                self.open(&path, window, cx);
+                return;
             }
         }
     }
@@ -1138,13 +1452,13 @@ impl EditorPane {
 
     fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tabs.is_empty() {
-            self.set_active((self.active + 1) % self.tabs.len(), window, cx);
+            self.switch_to((self.active + 1) % self.tabs.len(), window, cx);
         }
     }
 
     fn on_previous_tab(&mut self, _: &PreviousTab, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tabs.is_empty() {
-            self.set_active(
+            self.switch_to(
                 (self.active + self.tabs.len() - 1) % self.tabs.len(),
                 window,
                 cx,
@@ -1248,6 +1562,309 @@ impl EditorPane {
         });
     }
 
+    fn on_join_lines(&mut self, _: &JoinLines, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_op(window, cx, |text, sel, _| edit_ops::join_lines(text, sel));
+    }
+
+    fn on_toggle_case(&mut self, _: &ToggleCase, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_op(window, cx, |text, sel, _| edit_ops::toggle_case(text, sel));
+    }
+
+    fn on_sort_lines(&mut self, _: &SortLines, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_op(window, cx, |text, sel, _| edit_ops::sort_lines(text, sel));
+    }
+
+    fn on_start_new_line(&mut self, _: &StartNewLine, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let unit = Self::indent_unit(tab, cx);
+        self.apply_op(window, cx, |text, sel, _| {
+            Some(edit_ops::new_line_below(text, sel, &unit))
+        });
+    }
+
+    fn on_start_new_line_above(
+        &mut self,
+        _: &StartNewLineAbove,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_op(window, cx, |text, sel, _| {
+            Some(edit_ops::new_line_above(text, sel))
+        });
+    }
+
+    /// The caret's line with its line break, when the editor has the focus and
+    /// nothing is selected in it: what Copy and Cut take then.
+    fn caret_line(&self, window: &Window, cx: &App) -> Option<String> {
+        let tab = self.tabs.get(self.active).filter(|tab| !tab.image_only)?;
+        let state = tab.state.read(cx);
+        if !state.focus_handle(cx).is_focused(window) || state.is_copyable() {
+            return None;
+        }
+        let row = state.cursor_position().line as usize;
+        let mut line = state.text().slice_line(row).to_string();
+        line.push('\n');
+        Some(line)
+    }
+
+    /// Ctrl+C with nothing selected copies the caret's line. The editor passes
+    /// Copy on then, for text selected elsewhere in the window (a preview, a
+    /// popup): that is still the window's to copy.
+    fn on_copy(&mut self, _: &CopyText, window: &mut Window, cx: &mut Context<Self>) {
+        if gpui_kit::base::TextSelection::has_selection(window, cx) {
+            cx.propagate();
+            return;
+        }
+        let Some(line) = self.caret_line(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
+        self.line_copy = Some(line);
+    }
+
+    /// Ctrl+X: the editor's own Cut with a selection, the caret's line without.
+    fn on_cut_line(&mut self, _: &CutLine, window: &mut Window, cx: &mut Context<Self>) {
+        let line = self
+            .caret_line(window, cx)
+            .filter(|_| self.tabs.get(self.active).is_some_and(|tab| !tab.read_only));
+        let Some(line) = line else {
+            window.dispatch_action(Box::new(CutText), cx);
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
+        self.line_copy = Some(line);
+        self.apply_op(window, cx, |text, sel, _| {
+            (!text.is_empty()).then(|| edit_ops::delete_lines(text, sel))
+        });
+    }
+
+    /// Ctrl+V: a line copied or cut whole goes above the caret's line, and the
+    /// caret stays where it is in its text. Anything else is the editor's own
+    /// Paste.
+    fn on_paste_line(&mut self, _: &PasteLine, window: &mut Window, cx: &mut Context<Self>) {
+        let line = self.line_copy.clone().filter(|line| {
+            self.caret_line(window, cx).is_some()
+                && self.tabs.get(self.active).is_some_and(|tab| !tab.read_only)
+                && cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref()
+                    == Some(line.as_str())
+        });
+        let (Some(line), Some(tab)) = (line, self.tabs.get(self.active)) else {
+            window.dispatch_action(Box::new(PasteText), cx);
+            return;
+        };
+        tab.state.update(cx, |state, cx| {
+            let cursor = state.cursor();
+            let row = state.cursor_position().line as usize;
+            let start = state.text().line_start_offset(row);
+            state.set_selected_range(start..start, cx);
+            state.replace(line.clone(), window, cx);
+            let cursor = cursor + line.len();
+            state.set_selected_range(cursor..cursor, cx);
+        });
+    }
+
+    /// F2 and Shift+F2: to the next or previous problem the language server
+    /// reported in this file, errors before warnings, around the ends.
+    fn go_to_problem(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let target = {
+            let state = tab.state.read(cx);
+            let cursor = state.cursor();
+            state.diagnostics().and_then(|set| {
+                let severity = [DiagnosticSeverity::Error, DiagnosticSeverity::Warning]
+                    .into_iter()
+                    .find(|severity| set.iter().any(|entry| entry.severity == *severity))?;
+                let mut problems: Vec<usize> = set
+                    .iter()
+                    .filter(|entry| entry.severity == severity)
+                    .map(|entry| entry.range.start)
+                    .collect();
+                problems.sort_unstable();
+                problems.dedup();
+                let next = if forward {
+                    problems.iter().find(|start| **start > cursor)
+                } else {
+                    problems.iter().rev().find(|start| **start < cursor)
+                };
+                let wrapped = if forward {
+                    problems.first()
+                } else {
+                    problems.last()
+                };
+                next.or(wrapped).copied()
+            })
+        };
+        // What the problem says shows in the status bar, as for any problem the
+        // caret is in.
+        let Some(offset) = target else {
+            window.push_notification("No problems in this file.", cx);
+            return;
+        };
+        tab.state.update(cx, |state, cx| {
+            let position = state.text().offset_to_position(offset);
+            state.set_cursor_position(position, window, cx);
+        });
+    }
+
+    fn on_next_problem(&mut self, _: &NextProblem, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_to_problem(true, window, cx);
+    }
+
+    fn on_previous_problem(
+        &mut self,
+        _: &PreviousProblem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.go_to_problem(false, window, cx);
+    }
+
+    /// Ctrl+Shift+[: folds the innermost open region around the caret, and
+    /// puts the caret on its first line, which stays in view.
+    fn on_collapse(&mut self, _: &Collapse, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        tab.state.update(cx, |state, cx| {
+            let position = state.cursor_position();
+            let line = position.line as usize;
+            let start = state
+                .fold_candidates()
+                .iter()
+                .filter(|region| region.start_line <= line && line <= region.end_line)
+                .filter(|region| !state.display_map().is_folded_at(region.start_line))
+                .map(|region| region.start_line)
+                .max();
+            let Some(start) = start else {
+                return;
+            };
+            if start != line {
+                let position = Position::new(start as u32, position.character);
+                state.set_cursor_position(position, window, cx);
+            }
+            state.set_folded(start, true, cx);
+        });
+    }
+
+    /// Ctrl+Shift+]: unfolds the region on the caret's line, or around it.
+    fn on_expand(&mut self, _: &Expand, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        tab.state.update(cx, |state, cx| {
+            // The region that starts on the caret's line, and any the caret's
+            // line is hidden in.
+            let position = state.cursor_position();
+            state.set_folded(position.line as usize, false, cx);
+            state.unfold_at(position, cx);
+        });
+    }
+
+    fn on_collapse_all(&mut self, _: &CollapseAll, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            tab.state.update(cx, |state, cx| state.fold_all(cx));
+        }
+    }
+
+    fn on_expand_all(&mut self, _: &ExpandAll, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            tab.state.update(cx, |state, cx| state.unfold_all(cx));
+        }
+    }
+
+    /// Wraps long lines in the active tab, or stops wrapping them: until the
+    /// tab closes or the setting changes.
+    fn on_toggle_soft_wrap(
+        &mut self,
+        _: &ToggleSoftWrap,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get_mut(self.active).filter(|tab| !tab.large) else {
+            return;
+        };
+        tab.soft_wrap = !tab.soft_wrap;
+        let wrap = tab.soft_wrap;
+        tab.state
+            .update(cx, |state, cx| state.set_soft_wrap(wrap, window, cx));
+        cx.notify();
+    }
+
+    fn on_reopen_closed_tab(
+        &mut self,
+        _: &ReopenClosedTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reopen_closed(window, cx);
+    }
+
+    /// Runs one of the editor's own commands by its id, for Find Action and
+    /// the menus: they have no key press to send into the editor. False for
+    /// an id that is not the editor's.
+    pub fn run_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match id {
+            "navigate-back" => self.navigate(true, window, cx),
+            "navigate-forward" => self.navigate(false, window, cx),
+            "reopen-closed-tab" => self.reopen_closed(window, cx),
+            "join-lines" => self.on_join_lines(&JoinLines, window, cx),
+            "toggle-case" => self.on_toggle_case(&ToggleCase, window, cx),
+            "sort-lines" => self.on_sort_lines(&SortLines, window, cx),
+            "start-new-line" => self.on_start_new_line(&StartNewLine, window, cx),
+            "start-new-line-above" => self.on_start_new_line_above(&StartNewLineAbove, window, cx),
+            "soft-wrap" => self.on_toggle_soft_wrap(&ToggleSoftWrap, window, cx),
+            "next-problem" => self.go_to_problem(true, window, cx),
+            "previous-problem" => self.go_to_problem(false, window, cx),
+            "collapse" => self.on_collapse(&Collapse, window, cx),
+            "expand" => self.on_expand(&Expand, window, cx),
+            "collapse-all" => self.on_collapse_all(&CollapseAll, window, cx),
+            "expand-all" => self.on_expand_all(&ExpandAll, window, cx),
+            "comment-line" => self.on_toggle_line_comment(&ToggleLineComment, window, cx),
+            "comment-block" => self.on_toggle_block_comment(&ToggleBlockComment, window, cx),
+            "duplicate-line" => self.on_duplicate_line(&DuplicateLine, window, cx),
+            "delete-line" => self.on_delete_line(&DeleteLine, window, cx),
+            "move-line-up" => self.on_move_line_up(&MoveLineUp, window, cx),
+            "move-line-down" => self.on_move_line_down(&MoveLineDown, window, cx),
+            "go-to-line" => self.on_go_to_line(&GoToLine, window, cx),
+            "save" => self.on_save(&Save, window, cx),
+            "save-all" => self.on_save_all(&SaveAll, window, cx),
+            "close-tab" => self.on_close_tab(&CloseTab, window, cx),
+            "next-tab" => self.on_next_tab(&NextTab, window, cx),
+            "previous-tab" => self.on_previous_tab(&PreviousTab, window, cx),
+            "find" => self.run_in_text(Box::new(Search), window, cx),
+            "replace" => self.run_in_text(Box::new(Replace), window, cx),
+            "go-to-definition" => self.run_in_text(Box::new(GoToDefinition), window, cx),
+            "completion" => self.run_in_text(Box::new(ShowCompletions), window, cx),
+            "quick-docs" => self.run_in_text(Box::new(ShowHover), window, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Runs one of the text widget's own commands (Find, Completion) on the
+    /// active tab. The widget handles them where the focus is, so that goes to
+    /// the text first.
+    fn run_in_text(
+        &mut self,
+        action: Box<dyn gpui_kit::Action>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        tab.state.focus_handle(cx).focus(window, cx);
+        window.dispatch_action(action, cx);
+    }
+
     fn on_go_to_line(&mut self, _: &GoToLine, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
@@ -1262,10 +1879,7 @@ impl EditorPane {
                 .placeholder(format!("Line[:column], 1–{lines}"))
                 .default_value(format!("{}:{}", current.line + 1, current.character + 1))
         });
-        input.update(cx, |input, cx| {
-            input.focus(window, cx);
-            input.select_all(window, cx);
-        });
+        let field = input.clone();
         let go = {
             let input = input.clone();
             let state = state.clone();
@@ -1289,17 +1903,8 @@ impl EditorPane {
                 true
             }
         };
-        let sub = cx.subscribe_in(&input, window, {
-            let go = go.clone();
-            move |_, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event
-                    && go(window, cx)
-                {
-                    window.close_dialog(cx);
-                }
-            }
-        });
-        self._subscriptions.push(sub);
+        // Enter in the field confirms through the dialog, whose own Enter is
+        // its OK button.
         window.open_dialog(cx, move |dialog, _, _| {
             let go = go.clone();
             dialog
@@ -1311,6 +1916,13 @@ impl EditorPane {
                         .show_cancel(true)
                         .on_ok(move |_, window, cx| go(window, cx)),
                 )
+        });
+        // After the dialog is open: it gives the focus back, on closing, to what
+        // had it when it opened. Focused first, the field itself was that, and
+        // closing took the focus out of the editor again.
+        field.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
         });
     }
 
@@ -1325,7 +1937,7 @@ impl EditorPane {
                 let this = this.clone();
                 move |ix, window, cx| {
                     let ix = *ix;
-                    _ = this.update(cx, |pane, cx| pane.set_active(ix, window, cx));
+                    _ = this.update(cx, |pane, cx| pane.switch_to(ix, window, cx));
                 }
             })
             .context_menu({
@@ -1352,6 +1964,15 @@ impl EditorPane {
                     .item(item("Close All Tabs", |pane, _, window, cx| {
                         pane.close_all(window, cx)
                     }))
+                    .item(item("Close Tabs to the Left", |pane, ix, window, cx| {
+                        pane.close_side(ix, false, window, cx)
+                    }))
+                    .item(item("Close Tabs to the Right", |pane, ix, window, cx| {
+                        pane.close_side(ix, true, window, cx)
+                    }))
+                    .item(item("Reopen Closed Tab", |pane, _, window, cx| {
+                        pane.reopen_closed(window, cx)
+                    }))
                     .separator()
                     .item(item("Copy Path", |pane, ix, _, cx| {
                         if let Some(tab) = pane.tabs.get(ix) {
@@ -1373,6 +1994,7 @@ impl EditorPane {
 
         for (ix, tab) in self.tabs.iter().enumerate() {
             let this = this.clone();
+            let close = this.clone();
             let mut label = tab.file_name();
             if tab.dirty {
                 label = format!("{label} •");
@@ -1389,6 +2011,11 @@ impl EditorPane {
             };
             bar = bar.child(
                 Tab::new()
+                    // The middle button closes the tab, as in a browser.
+                    .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+                        cx.stop_propagation();
+                        _ = close.update(cx, |pane, cx| pane.close_tab(ix, window, cx));
+                    })
                     .prefix(
                         Icon::new(crate::file_icons::icon(&tab.path))
                             .size_3p5()
@@ -1946,6 +2573,31 @@ impl Render for EditorPane {
             .on_action(cx.listener(Self::on_move_line_down))
             .on_action(cx.listener(Self::on_go_to_line))
             .on_action(cx.listener(Self::on_toggle_preview))
+            .on_action(cx.listener(Self::on_join_lines))
+            .on_action(cx.listener(Self::on_toggle_case))
+            .on_action(cx.listener(Self::on_sort_lines))
+            .on_action(cx.listener(Self::on_start_new_line))
+            .on_action(cx.listener(Self::on_start_new_line_above))
+            .on_action(cx.listener(Self::on_copy))
+            .on_action(cx.listener(Self::on_cut_line))
+            .on_action(cx.listener(Self::on_paste_line))
+            .on_action(cx.listener(Self::on_next_problem))
+            .on_action(cx.listener(Self::on_previous_problem))
+            .on_action(cx.listener(Self::on_collapse))
+            .on_action(cx.listener(Self::on_expand))
+            .on_action(cx.listener(Self::on_collapse_all))
+            .on_action(cx.listener(Self::on_expand_all))
+            .on_action(cx.listener(Self::on_toggle_soft_wrap))
+            .on_action(cx.listener(Self::on_reopen_closed_tab))
+            // The mouse's back and forward buttons.
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|pane, _, window, cx| pane.navigate(true, window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|pane, _, window, cx| pane.navigate(false, window, cx)),
+            )
             .size_full()
             .bg(cx.theme().background)
             .when(!self.tabs.is_empty(), |this| {
@@ -2045,6 +2697,25 @@ fn load_file(path: &Path) -> Result<Loaded, String> {
         large,
         mtime: meta.modified().ok(),
     })
+}
+
+/// Whether a file's long lines wrap, by the `soft_wrap` setting: "all"
+/// files, "off", or (anything else) "text": Markdown and plain text, where a
+/// paragraph is one line.
+fn wraps(setting: &str, path: &Path, language: Option<&LanguageDef>) -> bool {
+    match setting {
+        "all" => true,
+        "off" => false,
+        _ => {
+            language.is_some_and(|language| language.id == "markdown")
+                || path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ["txt", "text", "rst", "adoc"].contains(&ext.to_ascii_lowercase().as_str())
+                    })
+        }
+    }
 }
 
 fn indented_with_tabs(text: &str) -> bool {

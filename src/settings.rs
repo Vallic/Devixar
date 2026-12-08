@@ -71,6 +71,9 @@ pub struct Settings {
     pub autosave_delay: u64,
     /// Show whitespace characters in the editor.
     pub show_whitespace: bool,
+    /// Wrap long lines: in "text" (Markdown and plain text files), in "all"
+    /// files, or "off".
+    pub soft_wrap: String,
     /// Days to keep local history (versions of files); 0 turns it off.
     pub local_history_days: u64,
     /// The start screen's project list: "language" or "location" (folder).
@@ -152,6 +155,7 @@ impl Default for Settings {
             autosave: true,
             autosave_delay: 3,
             show_whitespace: false,
+            soft_wrap: "text".into(),
             local_history_days: 3,
             project_grouping: "language".into(),
             reopen_last_project: false,

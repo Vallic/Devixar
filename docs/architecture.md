@@ -11,7 +11,7 @@ Highlighting uses tree-sitter; the terminal uses alacritty's terminal engine.
 | `src/workspace.rs` | Main window: layout, tool windows, actions, keymap, file watching |
 | `src/editor/` | Editor tabs, loading and saving, line operations |
 | `src/project_panel.rs` | Project tree |
-| `src/terminal/` | Terminal emulator view, PTY backend, tabs; keys as xterm and kitty keyboard protocol codes (`keys.rs`) |
+| `src/terminal/` | Terminal emulator view, PTY backend, tabs; keys as xterm and kitty keyboard protocol codes (`keys.rs`); links in the output and what they open (`links.rs`) |
 | `src/lsp.rs` | Language server client: completion, hover, definition, usages, rename, code actions, workspace edits |
 | `src/server_download.rs` | `devixar --install-server`: downloads single-binary language servers into Devixar's own folder |
 | `src/notifications.rs` | The Notifications tool window |
@@ -52,7 +52,7 @@ Highlighting uses tree-sitter; the terminal uses alacritty's terminal engine.
 | `site/` | The website builder: landing page, docs and changelog as static files ([Releasing](releasing.md#the-website)) |
 | `src/frameworks.rs` | Drupal, Laravel, Symfony, WordPress and Next.js detection |
 | `src/import.rs`, `src/keymap.rs` | Import of projects, settings, code style and shortcuts from JetBrains IDEs and VS Code; `keymap.toml` |
-| `src/memory.rs` | The status bar's memory indicator: Devixar's process and the programs it started, read with `sysinfo` |
+| `src/memory.rs` | The status bar's memory indicator: Devixar's process and the programs it started, read with `sysinfo`. Also hands freed memory back to the system on Linux (`malloc_trim`) after a tab, terminal or project closes |
 | `src/platform.rs` | What differs between Linux, macOS and Windows: opening files and links, the default shell |
 | `src/agents.rs` | Coding agents for the terminal's menu: known agent CLIs, your own, Ollama models |
 | `src/shortcuts.rs` | The Keyboard Shortcuts popup (F1), from the live keymap |

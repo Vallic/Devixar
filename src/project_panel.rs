@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, WindowExt as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -391,7 +391,7 @@ impl ProjectPanel {
         on_submit: impl Fn(&mut Self, String, &mut Context<Self>) -> Result<(), String> + 'static,
     ) {
         let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
-        input.update(cx, |state, cx| state.focus(window, cx));
+        let field = input.clone();
         let this = cx.entity().downgrade();
         let on_submit = std::rc::Rc::new(on_submit);
         let submit = {
@@ -415,17 +415,10 @@ impl ProjectPanel {
                 }
             }
         };
-        let _subscription = cx.subscribe_in(&input, window, {
-            let submit = submit.clone();
-            move |_, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event
-                    && submit(window, cx)
-                {
-                    window.close_dialog(cx);
-                }
-            }
-        });
-        self._subscriptions.push(_subscription);
+        // Enter in the field confirms through the dialog: a one-line field
+        // passes the key on, and the dialog's own Enter is its OK button. A
+        // listener for the field's Enter here would run `submit` a second
+        // time, and inside an update of this panel, which `submit` updates.
         window.open_dialog(cx, move |dialog, _, _| {
             let submit = submit.clone();
             dialog
@@ -438,6 +431,9 @@ impl ProjectPanel {
                         .on_ok(move |_, window, cx| submit(window, cx)),
                 )
         });
+        // After the dialog is open: it gives the focus back, on closing, to what
+        // had it when it opened, which must not be its own field.
+        field.update(cx, |state, cx| state.focus(window, cx));
     }
 
     pub fn new_file(&mut self, base: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -709,13 +705,13 @@ impl ProjectPanel {
                         }))
                         .item(item("Open in File Manager", {
                             let p = p.clone();
-                            Box::new(move |_, _, _| {
+                            Box::new(move |_, _, cx| {
                                 let dir = if is_dir {
                                     p.clone()
                                 } else {
                                     Self::target_dir(&p)
                                 };
-                                crate::platform::open(dir);
+                                cx.open_with_system(&dir);
                             })
                         }))
                         .separator();

@@ -7,7 +7,8 @@ searchable popup, with your own shortcuts included.
 | Action | Keys |
 | --- | --- |
 | Go to File | Ctrl+Shift+N |
-| Recent Files | Ctrl+E |
+| Recent Files | Ctrl+E, Ctrl+Tab |
+| Navigate back / forward (also the mouse's back and forward buttons) | Ctrl+Alt+Left / Ctrl+Alt+Right, or Ctrl+Alt+- / Ctrl+Shift+- |
 | Find in Files | Ctrl+Shift+F |
 | File Structure popup | Ctrl+F12 |
 | Find Action | Ctrl+Shift+A |
@@ -19,14 +20,23 @@ searchable popup, with your own shortcuts included.
 | Project / Search / Structure / Documentation | Alt+1 / Alt+3 / Alt+7 / Alt+8 |
 | Terminal / new terminal or coding agent | Alt+F12 / Ctrl+Shift+T |
 | Git (changes and log) | Alt+9 |
+| Hide all tool windows, and bring them back | Ctrl+Shift+F12 |
 | Next / previous terminal tab, close it | Ctrl+PgDn / Ctrl+PgUp, Ctrl+F4 |
+| Open a link in the terminal / any file path in it | Click / Ctrl+click |
 | Select file in project tree | Alt+F1 |
 | Save / save all | Ctrl+S / Ctrl+Shift+S |
-| Close tab | Ctrl+F4, Ctrl+W |
+| Close tab | Ctrl+F4, Ctrl+W, middle click |
+| Reopen closed tab | Find Action, or the tab's menu |
 | Next / previous tab | Alt+Right / Alt+Left |
 | Comment line / block | Ctrl+/ / Ctrl+Shift+/ |
 | Duplicate line, delete line | Ctrl+D, Ctrl+Y |
 | Move line up / down | Alt+Shift+Up / Down |
+| Join lines | Ctrl+Shift+J |
+| Toggle case (the selection, or the word at the caret) | Ctrl+Shift+U |
+| Start a new line below / above, from anywhere in the line | Shift+Enter / Ctrl+Alt+Enter |
+| Copy / cut the whole line (nothing selected) | Ctrl+C / Ctrl+X |
+| Collapse / expand the block at the caret | Ctrl+Shift+[ / Ctrl+Shift+] |
+| Next / previous problem in the file | F2 / Shift+F2 |
 | Go to line | Ctrl+G |
 | Find / replace in file | Ctrl+F / Ctrl+R |
 | Completion | Ctrl+Space |

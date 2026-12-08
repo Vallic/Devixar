@@ -37,7 +37,7 @@ fn link_button(id: &'static str, label: &'static str, url: String) -> Button {
         .icon(IconName::ExternalLink)
         .outline()
         .small()
-        .on_click(move |_, _, _| crate::platform::open(&url))
+        .on_click(move |_, _, cx| cx.open_url(&url))
 }
 
 pub fn page(cx: &App) -> SettingPage {
@@ -213,7 +213,7 @@ fn status_view(status: &Status) -> (String, Vec<Button>) {
                 .label("Release Notes")
                 .ghost()
                 .small()
-                .on_click(move |_, _, _| crate::platform::open(&page));
+                .on_click(move |_, _, cx| cx.open_url(&page));
             // Markdown headings read as plain lines here.
             let summary: Vec<&str> = release
                 .notes

@@ -1,36 +1,22 @@
-//! What differs between Linux, macOS and Windows: opening files and links,
-//! the default shell, and on macOS the environment apps start with.
+//! What differs between Linux, macOS and Windows: the command that opens a
+//! link from a task, the default shell, and on macOS the environment apps
+//! start with. Files, folders and links themselves are opened through GPUI
+//! (`cx.open_url`, `cx.open_with_system`), which hands them to the system
+//! without a shell in between.
 
-use std::ffi::OsStr;
+#[cfg(unix)]
 use std::process::Command;
 #[cfg(unix)]
 use std::time::Duration;
-
-/// Opens a file, folder or URL with the desktop's default application.
-pub fn open(target: impl AsRef<OsStr>) {
-    let target = target.as_ref();
-    let result = if cfg!(target_os = "macos") {
-        Command::new("open").arg(target).spawn()
-    } else if cfg!(windows) {
-        // `start` is a cmd builtin; its first quoted argument is a title.
-        Command::new("cmd")
-            .args([OsStr::new("/C"), OsStr::new("start"), OsStr::new("")])
-            .arg(target)
-            .spawn()
-    } else {
-        Command::new("xdg-open").arg(target).spawn()
-    };
-    if let Err(err) = result {
-        log::warn!("could not open {}: {err}", target.to_string_lossy());
-    }
-}
 
 /// The command that opens a URL, for a terminal task.
 pub fn open_command() -> &'static str {
     if cfg!(target_os = "macos") {
         "open"
     } else if cfg!(windows) {
-        "start \"\""
+        // Tasks run in PowerShell, where `start` is Start-Process: it takes
+        // the address itself, and no window title before it as cmd's does.
+        "start"
     } else {
         "xdg-open"
     }

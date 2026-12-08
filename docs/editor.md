@@ -23,7 +23,48 @@ terminal tabs at the bottom.
 The title bar has the branch switcher next to Tasks, and the gear that opens
 [Settings](settings.md).
 
+Ctrl+Shift+F12 hides every tool window for a full-width editor, and brings
+the same ones back.
+
 See [Keymap](keymap.md) for all shortcuts.
+
+## Moving around and editing
+
+**Back and forward.** Ctrl+Alt+Left returns to where the caret was before
+the last jump: another file, Go to Definition, Go to Line, a search
+result, a click further than ten lines away. Ctrl+Alt+Right goes forward
+again. The mouse's back and forward buttons do the same, and so do
+Ctrl+Alt+- and Ctrl+Shift+-, for desktops that keep Ctrl+Alt+arrows for
+themselves.
+
+**Tabs.** A middle click closes a tab. Its menu (right click) closes the
+tabs to its left or right, and reopens the tab closed last; Reopen Closed
+Tab is in Find Action too. Ctrl+Tab opens Recent Files, as Ctrl+E does.
+
+**Lines.**
+
+| | Keys |
+| --- | --- |
+| Join the line with the next one, or the selected lines | Ctrl+Shift+J |
+| Upper or lower case for the selection, or the word at the caret | Ctrl+Shift+U |
+| Start a new line below, from anywhere in the line | Shift+Enter |
+| Start a new line above | Ctrl+Alt+Enter |
+| Sort the selected lines | Find Action → Sort Lines |
+
+With nothing selected, Ctrl+C copies the whole line and Ctrl+X cuts it;
+Ctrl+V then puts it above the line the caret is in, whole.
+
+**Folding.** Ctrl+Shift+[ collapses the block the caret is in and
+Ctrl+Shift+] expands it, as the arrows beside the line numbers do. Collapse
+All and Expand All are in Find Action.
+
+**Long lines.** Markdown and plain text files wrap at the editor's width;
+code does not. Settings → Editor → Soft wrap changes that to all files or
+none, and Find Action → Soft Wrap in This Tab switches the open tab.
+
+**Problems.** F2 goes to the next error in the file and Shift+F2 to the
+previous one (to warnings when there are no errors). The status bar counts
+them, and shows what the problem at the caret says.
 
 ## Search
 
@@ -147,6 +188,28 @@ your keyboard layout types with AltGr, or with Option on a Mac (@ [ ] { } |
 on many layouts), is typed as that character; Option with Enter, Backspace
 or an arrow key is Alt.
 
+Links open with a click. The pointer over one marks it:
+
+- a link the program marked, as `gh`, Claude Code and `ls --hyperlink` do.
+  When its text is not the address itself (`PR #421`), the corner of the
+  terminal shows where it leads;
+- a web address, in your browser;
+- a file with a line number, as compilers, test runners and stack traces
+  print them (`src/main.rs:12:5`, `app.ts(12,5)`, `File "main.py", line 12`):
+  it opens in the editor at that line.
+
+Ctrl+click (Cmd+click on macOS) also opens any other path that names a file,
+such as the ones `git status` lists; a plain click on those stays a click,
+so that clicking into the terminal does not open files. Paths are looked for
+in the folder the terminal's program is in, and in the one the tab started
+in. Shift+click and dragging select text as always. A program that reads the
+mouse itself (Vim, htop, lazygit) gets the plain clicks: there, links open
+with Ctrl+click.
+
+Only web and mail addresses are handed to the system. A file opens in the
+editor and is never run, a folder opens in the file manager, and a
+`file://` link to another computer (over SSH) is not followed.
+
 The shell is yours (`$SHELL`). On macOS it starts as a login shell, as in
 Terminal, so `~/.zprofile` runs too (where Homebrew puts `/opt/homebrew/bin`
 on PATH). Devixar started from Finder or the Dock takes the environment your
@@ -234,9 +297,11 @@ namespace though the file imports it shows the namespace in grey:
 
 ## The status bar
 
-From left to right: the project folder, its frameworks, who last changed
-the current line (see [Git](git.md#who-changed-this-line)), then the cursor
-position, line endings, indentation, the language, the version the
+From left to right: the project folder, its frameworks, what the problem
+at the caret says, or else who last changed the current line (see
+[Git](git.md#who-changed-this-line)), then the file's errors and warnings
+(click for the next one), the cursor position, line endings, indentation,
+the language, the version the
 project uses (such as PHP 8.3+ from `composer.json`, Go 1.24 from
 `go.mod`, Node 22 from `.nvmrc`; hover for where it comes from; the
 installed one when the project does not say), the schema of a YAML or

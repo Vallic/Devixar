@@ -63,6 +63,7 @@ pub struct Agent {
 }
 
 /// A known agent and where its executable is, if installed.
+#[derive(PartialEq)]
 pub struct KnownStatus {
     pub name: &'static str,
     pub executable: &'static str,

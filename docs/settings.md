@@ -31,6 +31,7 @@ tab_size = 4
 autosave = true           # save when leaving the window, going to the terminal, before tasks
 autosave_delay = 3        # also save 3 seconds after typing stops; 0 turns it off
 show_whitespace = false
+soft_wrap = "text"        # wrap long lines in "text" (Markdown, plain text), "all" files, or "off"
 local_history_days = 3    # 0 turns local history off
 project_grouping = "language"  # start screen: "language" or "location"
 reopen_last_project = false    # true: open the projects that were open at the last close

@@ -26,6 +26,9 @@ const IDLE: Duration = Duration::from_secs(30);
 const FULL_EVERY: u32 = 4;
 /// While the indicator is turned off: only the setting is looked at.
 const OFF: Duration = Duration::from_secs(2);
+/// How long after the last thing that freed much memory it is handed back to
+/// the system: ten tabs closed in a row are one hand-back, not ten.
+const HAND_BACK_AFTER: Duration = Duration::from_secs(2);
 
 const MB: u64 = 1024 * 1024;
 
@@ -184,6 +187,51 @@ impl Monitor {
         cx.try_global::<Monitor>()?.usage.as_ref()
     }
 }
+
+/// The hand-back that is waiting to run; a newer one replaces it.
+struct HandBack {
+    _waiting: Task<()>,
+}
+
+impl Global for HandBack {}
+
+/// Hands the memory Devixar has freed back to the system, in a moment.
+///
+/// For after something large was closed (a tab, a terminal, a project), and
+/// for when Devixar goes to the background. On Linux, glibc keeps what a
+/// program frees for the program's next allocations and gives the system
+/// back only what is free at the very end of its heap, so what a closed file
+/// took stays counted as Devixar's. Opening and closing one 4,000-line file
+/// forty times left 321 MB in use where 154 MB were needed.
+///
+/// It runs off the main thread and takes the allocator's locks in turns, a
+/// few milliseconds each; nothing is copied or moved. Other systems'
+/// allocators give memory back on their own, and there this does nothing.
+pub fn hand_back_soon(cx: &mut App) {
+    if !cfg!(all(target_os = "linux", target_env = "gnu")) {
+        return;
+    }
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor().timer(HAND_BACK_AFTER).await;
+        cx.background_spawn(async {
+            let started = std::time::Instant::now();
+            hand_back();
+            log::debug!("handed freed memory back in {:?}", started.elapsed());
+        })
+        .await;
+    });
+    cx.set_global(HandBack { _waiting: task });
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn hand_back() {
+    // SAFETY: `malloc_trim` may be called at any time from any thread; it
+    // takes the allocator's own locks and touches only memory that is free.
+    unsafe { libc::malloc_trim(0) };
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn hand_back() {}
 
 /// Starts the readings, which run for as long as Devixar does.
 pub fn init(cx: &mut App) {

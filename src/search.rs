@@ -203,13 +203,9 @@ pub fn prompt_text(
     cx: &mut App,
     on_submit: impl Fn(String, &mut Window, &mut App) -> bool + 'static,
 ) {
-    use gpui_kit::component::input::{Input, InputEvent, InputState};
+    use gpui_kit::component::input::{Input, InputState};
     let title: SharedString = title.into();
     let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
-    input.update(cx, |state, cx| {
-        state.focus(window, cx);
-        state.select_all(window, cx);
-    });
     let on_submit = Rc::new(on_submit);
     let submit = {
         let (input, on_submit) = (input.clone(), on_submit.clone());
@@ -218,18 +214,10 @@ pub fn prompt_text(
             !value.is_empty() && on_submit(value, window, cx)
         }
     };
-    let subscription = Rc::new(window.subscribe(&input, cx, {
-        let submit = submit.clone();
-        move |_, event: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { .. } = event
-                && submit(window, cx)
-            {
-                window.close_dialog(cx);
-            }
-        }
-    }));
+    // Enter in the field confirms through the dialog, whose own Enter is its
+    // OK button: a listener for the field's Enter would submit twice.
+    let field = input.clone();
     window.open_dialog(cx, move |dialog, _, _| {
-        let _keep = subscription.clone();
         let submit = submit.clone();
         dialog
             .title(title.clone())
@@ -240,6 +228,12 @@ pub fn prompt_text(
                     .show_cancel(true)
                     .on_ok(move |_, window, cx| submit(window, cx)),
             )
+    });
+    // A dialog gives the focus back, on closing, to what had it when it opened:
+    // so the field takes the focus only once the dialog is open.
+    field.update(cx, |state, cx| {
+        state.focus(window, cx);
+        state.select_all(window, cx);
     });
 }
 
@@ -263,10 +257,8 @@ pub fn open_picker(
     let state = cx.new(|cx| ListState::new(picker, window, cx).searchable(true));
     let title: SharedString = title.into();
     let initial_query = initial_query.to_string();
-    state.update(cx, |list, cx| {
-        list.set_query(&initial_query, window, cx);
-        list.focus(window, cx);
-    });
+    state.update(cx, |list, cx| list.set_query(&initial_query, window, cx));
+    let list = state.clone();
     window.open_dialog(cx, move |dialog, _, cx| {
         dialog
             // The dialog has no padding, so the list runs edge to edge; the
@@ -287,6 +279,9 @@ pub fn open_picker(
             )
             .footer(div())
     });
+    // After the dialog is open, as in `prompt`: closing the picker then puts the
+    // focus back where it was, in the editor or the terminal, not nowhere.
+    list.update(cx, |list, cx| list.focus(window, cx));
 }
 
 // ------------------------------------------------------------------ files

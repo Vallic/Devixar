@@ -1,5 +1,6 @@
 mod backend;
 mod keys;
+mod links;
 mod panel;
 mod view;
 

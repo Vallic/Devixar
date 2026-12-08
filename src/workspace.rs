@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState, RopeExt as _};
+use gpui_kit::component::input::{Input, InputState, RopeExt as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{
@@ -74,6 +74,7 @@ actions!(
         EditTasks,
         ToggleGit,
         ShowShortcuts,
+        HideToolWindows,
     ]
 );
 
@@ -101,6 +102,8 @@ pub fn init(cx: &mut App) {
             Some("SqlFile > Input"),
         ),
         KeyBinding::new("ctrl-e", RecentFiles, not_term),
+        KeyBinding::new("ctrl-tab", RecentFiles, not_term),
+        KeyBinding::new("ctrl-shift-f12", HideToolWindows, ws),
         KeyBinding::new("ctrl-shift-f", FindInFiles, not_term),
         KeyBinding::new("ctrl-f12", FileStructure, ws),
         KeyBinding::new("ctrl-shift-a", FindAction, ws),
@@ -203,6 +206,9 @@ pub struct Workspace {
     last_task: Option<TaskDef>,
     branch: Option<SharedString>,
     message: Option<SharedString>,
+    /// The tool windows Hide All Tool Windows closed (left, right, bottom):
+    /// the next press opens them again.
+    hidden_tools: Option<(bool, Option<RightTool>, bool)>,
     focus_handle: FocusHandle,
     _watcher: Option<notify::RecommendedWatcher>,
     /// Preview in Browser's web server, started the first time.
@@ -227,6 +233,10 @@ impl EventEmitter<WorkspaceEvent> for Workspace {}
 
 /// The Rollback dialog's list of files: a row's height, and how many rows
 /// show before it scrolls.
+/// How long a lost focus is left alone: a closing dialog returns it itself after
+/// its quarter-second fade.
+const FOCUS_RECOVERY: Duration = Duration::from_millis(400);
+
 const ROLLBACK_ROW: f32 = 26.;
 const ROLLBACK_ROWS: usize = 10;
 
@@ -324,6 +334,16 @@ impl Workspace {
                         command,
                         code,
                     } => this.task_finished(name.to_string(), command.clone(), *code, window, cx),
+                    TerminalPanelEvent::OpenFile { path, line, column } => {
+                        match line {
+                            Some(line) => {
+                                let column = column.map_or(0, |column| column.saturating_sub(1));
+                                this.open_at(path, line.saturating_sub(1), column, window, cx)
+                            }
+                            None => this.open_file(path, window, cx),
+                        }
+                        this.focus_editor(window, cx);
+                    }
                 },
             ),
             cx.subscribe_in(
@@ -392,9 +412,15 @@ impl Workspace {
                 // Back from the terminal or another app: git may have moved on.
                 if window.is_window_active() {
                     this.refresh_git(cx);
+                } else {
+                    // Nobody is looking: the moment to tidy up.
+                    crate::memory::hand_back_soon(cx);
                 }
                 this.watch_idle_servers(window, cx);
             }),
+            // What had the focus can be gone when a dialog or a menu closes; with
+            // no focus, no shortcut works until a click.
+            cx.on_focus_lost(window, |this, window, cx| this.recover_focus(window, cx)),
             cx.on_app_quit(|this, cx| {
                 this.save_session(cx);
                 async {}
@@ -462,6 +488,7 @@ impl Workspace {
             last_task: None,
             branch: read_branch(&root).map(Into::into),
             message: None,
+            hidden_tools: None,
             focus_handle: cx.focus_handle(),
             _watcher: None,
             preview: None,
@@ -494,6 +521,8 @@ impl Workspace {
                 editor.open(active, window, cx);
             });
         }
+        // Reopening the session's files is not a path Navigate Back goes along.
+        this.editor.update(cx, |editor, _| editor.clear_history());
 
         this.terminal.update(cx, |terminal, cx| {
             terminal.new_terminal(None, None, None, window, cx);
@@ -978,7 +1007,7 @@ impl Workspace {
 
     fn on_new_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("feature/name"));
-        input.update(cx, |state, cx| state.focus(window, cx));
+        let field = input.clone();
         let this = cx.entity().downgrade();
         let submit = {
             let input = input.clone();
@@ -998,17 +1027,8 @@ impl Workspace {
                 true
             }
         };
-        let subscription = cx.subscribe_in(&input, window, {
-            let submit = submit.clone();
-            move |_, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event
-                    && submit(window, cx)
-                {
-                    window.close_dialog(cx);
-                }
-            }
-        });
-        self._subscriptions.push(subscription);
+        // Enter in the field confirms through the dialog, whose own Enter is
+        // its OK button: see `ProjectPanel::prompt_name`.
         let from = self.branch.clone().unwrap_or_default();
         window.open_dialog(cx, move |dialog, _, _| {
             let submit = submit.clone();
@@ -1022,6 +1042,9 @@ impl Workspace {
                         .on_ok(move |_, window, cx| submit(window, cx)),
                 )
         });
+        // After the dialog is open: it gives the focus back, on closing, to what
+        // had it when it opened, which must not be its own field.
+        field.update(cx, |state, cx| state.focus(window, cx));
     }
 
     fn on_pick_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1590,6 +1613,7 @@ impl Workspace {
                 let path = path.clone();
                 self.lsp.update(cx, |lsp, cx| lsp.did_close(&path, cx));
                 self.save_session(cx);
+                crate::memory::hand_back_soon(cx);
             }
             EditorPaneEvent::RevealInProject(path) => {
                 self.left_open = true;
@@ -1831,7 +1855,7 @@ impl Workspace {
             editor.autosave(crate::editor::SaveKind::Auto, window, cx)
         });
         if !serve {
-            crate::platform::open(&path);
+            cx.open_with_system(&path);
             return;
         }
         if self.preview.is_none() {
@@ -1844,9 +1868,9 @@ impl Workspace {
             }
         }
         match self.preview.as_ref().and_then(|server| server.url(&path)) {
-            Some(url) => crate::platform::open(url),
+            Some(url) => cx.open_url(&url),
             // Outside the project, or hidden: only as a file.
-            None => crate::platform::open(&path),
+            None => cx.open_with_system(&path),
         }
     }
 
@@ -2040,6 +2064,26 @@ impl Workspace {
     fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = self.editor.focus_handle(cx);
         handle.focus(window, cx);
+    }
+
+    /// Gives the keyboard focus to the editor when the window is left with none.
+    ///
+    /// A closing dialog hands the focus back itself, to where it was (the terminal,
+    /// say), once it has faded out: so this waits for that, and acts only when the
+    /// focus is still nowhere.
+    fn recover_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(FOCUS_RECOVERY).await;
+            _ = this.update_in(cx, |this, window, cx| {
+                let placed = this.focus_handle.contains_focused(window, cx)
+                    || window.has_active_dialog(cx)
+                    || window.has_active_sheet(cx);
+                if !placed {
+                    this.focus_editor(window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     // ------------------------------------------------------ file system
@@ -2915,7 +2959,7 @@ impl Workspace {
             "themes-folder" => {
                 let dir = crate::themes::themes_dir();
                 let _ = std::fs::create_dir_all(&dir);
-                crate::platform::open(&dir);
+                cx.open_with_system(&dir);
             }
             "format" => self.on_format(&crate::lsp::FormatDocument, window, cx),
             "parameter-info" => {
@@ -2929,10 +2973,11 @@ impl Workspace {
                 self.on_optimize_imports(&crate::editor::OptimizeImports, window, cx)
             }
             "auto-indent" => window.dispatch_action(Box::new(crate::editor::AutoIndentLines), cx),
+            "hide-tool-windows" => self.on_hide_tool_windows(&HideToolWindows, window, cx),
             "extensions-folder" => {
                 let dir = crate::settings::extensions_dir();
                 let _ = std::fs::create_dir_all(&dir);
-                crate::platform::open(&dir);
+                cx.open_with_system(&dir);
             }
             "docs-manage" => {
                 self.right = Some(RightTool::Docs);
@@ -3026,8 +3071,69 @@ impl Workspace {
                 });
                 self.open_documents_on_servers(window, cx);
             }
-            _ => {}
+            "select-in-project" => self.on_select_in_project(&SelectInProject, window, cx),
+            // The editor's own commands: they act on the active tab whatever
+            // has the focus, which then goes to the editor, unless the command
+            // opened a dialog of its own (Go to Line, the save question).
+            _ => {
+                let ran = self
+                    .editor
+                    .update(cx, |editor, cx| editor.run_command(id, window, cx));
+                if ran && !window.has_active_dialog(cx) {
+                    self.focus_editor(window, cx);
+                }
+            }
         }
+    }
+
+    /// Ctrl+Shift+F12: closes the tool windows around the editor, and opens
+    /// the same ones again on the next press.
+    fn on_hide_tool_windows(
+        &mut self,
+        _: &HideToolWindows,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.left_open || self.right.is_some() || self.bottom_open {
+            self.hidden_tools = Some((self.left_open, self.right, self.bottom_open));
+            self.left_open = false;
+            self.right = None;
+            self.bottom_open = false;
+            self.focus_editor(window, cx);
+        } else if let Some((left, right, bottom)) = self.hidden_tools.take() {
+            self.left_open = left;
+            self.right = right;
+            self.bottom_open = bottom;
+        }
+        self.save_session(cx);
+        cx.notify();
+    }
+
+    fn on_navigate_back(
+        &mut self,
+        _: &crate::editor::NavigateBack,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_action("navigate-back", window, cx);
+    }
+
+    fn on_navigate_forward(
+        &mut self,
+        _: &crate::editor::NavigateForward,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_action("navigate-forward", window, cx);
+    }
+
+    fn on_reopen_closed_tab(
+        &mut self,
+        _: &crate::editor::ReopenClosedTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_action("reopen-closed-tab", window, cx);
     }
 
     /// Opens every tab's file on its language server, starting the servers
@@ -3984,8 +4090,45 @@ impl Workspace {
         let theme = cx.theme();
         let mut right = h_flex().gap_3();
         let mut blame_note: Option<(String, String)> = None;
+        let mut problem_note: Option<String> = None;
         // An image's size and format are in its own toolbar.
         if let Some(tab) = self.editor.read(cx).active_tab().filter(|t| !t.image_only) {
+            let problems = tab.problems(cx);
+            problem_note = problems.at_caret;
+            if problems.errors + problems.warnings > 0 {
+                let count = |n: usize, one: &str| match n {
+                    0 => None,
+                    1 => Some(format!("1 {one}")),
+                    n => Some(format!("{n} {one}s")),
+                };
+                let label: Vec<String> = [
+                    count(problems.errors, "error"),
+                    count(problems.warnings, "warning"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                right = right.child(
+                    div()
+                        .id("status-problems")
+                        .cursor_pointer()
+                        .text_color(if problems.errors > 0 {
+                            theme.danger
+                        } else {
+                            theme.warning
+                        })
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(
+                                "Problems in this file: click for the next one (F2)",
+                            )
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.run_action("next-problem", window, cx)
+                        }))
+                        .child(label.join(", ")),
+                );
+            }
             let state = tab.state.read(cx);
             let pos = state.cursor_position();
             if let Some((path, lines)) = &self.line_blame
@@ -4140,24 +4283,37 @@ impl Workspace {
                     })
                     .when_some(self.message.clone(), |this, m| this.child(m))
                     .when_some(self.docs.read(cx).status(), |this, m| this.child(m))
-                    .when_some(blame_note, |this, (who, summary)| {
+                    // The problem the caret is in, instead of who changed the line.
+                    .when_some(problem_note.clone(), |this, problem| {
                         this.child(
                             div()
-                                .id("status-blame")
-                                .max_w(px(420.))
+                                .max_w(px(560.))
                                 .truncate()
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(theme.foreground))
-                                .child(if summary.is_empty() {
-                                    who
-                                } else {
-                                    format!("{who} · {summary}")
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.run_action("git-blame", window, cx)
-                                })),
+                                .text_color(theme.foreground)
+                                .child(problem),
                         )
-                    }),
+                    })
+                    .when_some(
+                        blame_note.filter(|_| problem_note.is_none()),
+                        |this, (who, summary)| {
+                            this.child(
+                                div()
+                                    .id("status-blame")
+                                    .max_w(px(420.))
+                                    .truncate()
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(theme.foreground))
+                                    .child(if summary.is_empty() {
+                                        who
+                                    } else {
+                                        format!("{who} · {summary}")
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_action("git-blame", window, cx)
+                                    })),
+                            )
+                        },
+                    ),
             )
             .child(right)
     }
@@ -4423,6 +4579,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_open_folder))
             .on_action(cx.listener(Self::on_go_to_file))
             .on_action(cx.listener(Self::on_recent_files))
+            .on_action(cx.listener(Self::on_hide_tool_windows))
+            .on_action(cx.listener(Self::on_navigate_back))
+            .on_action(cx.listener(Self::on_navigate_forward))
+            .on_action(cx.listener(Self::on_reopen_closed_tab))
             .on_action(cx.listener(Self::on_find_in_files))
             .on_action(cx.listener(Self::on_file_structure))
             .on_action(cx.listener(Self::on_find_action))
@@ -4552,7 +4712,7 @@ fn filtered_source(items: Vec<PickerItem>) -> search::Source {
     let items = Rc::new(items);
     Rc::new(move |query: String, _: &mut App| {
         let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-        let filtered = items
+        let mut filtered: Vec<PickerItem> = items
             .iter()
             .filter(|item| {
                 let hay = format!("{} {}", item.label, item.detail).to_lowercase();
@@ -4560,8 +4720,27 @@ fn filtered_source(items: Vec<PickerItem>) -> search::Source {
             })
             .cloned()
             .collect();
+        // The list's own order within a rank: the sort is stable.
+        filtered.sort_by_key(|item| label_rank(&item.label, &query));
         Task::ready(filtered)
     })
+}
+
+/// How well a picker entry's label answers what was typed; lower is first.
+/// "find in file" is Find in File before Find in Files…, whichever the list
+/// names first.
+fn label_rank(label: &str, query: &str) -> u8 {
+    let query = query.trim().to_lowercase();
+    let label = label.trim_end_matches('…').to_lowercase();
+    if query.is_empty() || label == query {
+        0
+    } else if label.starts_with(&query) {
+        1
+    } else if label.contains(&query) {
+        2
+    } else {
+        3
+    }
 }
 
 /// A new project's `.devixar/debug.toml`.
@@ -4606,6 +4785,52 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("parameter-info", "Parameter Info", "Ctrl+P"),
     ("optimize-imports", "Optimize Imports", "Ctrl+Alt+O"),
     ("auto-indent", "Auto-Indent Lines", "Ctrl+Alt+I"),
+    ("navigate-back", "Navigate Back", "Ctrl+Alt+Left"),
+    ("navigate-forward", "Navigate Forward", "Ctrl+Alt+Right"),
+    ("reopen-closed-tab", "Reopen Closed Tab", ""),
+    ("join-lines", "Join Lines", "Ctrl+Shift+J"),
+    ("toggle-case", "Toggle Case", "Ctrl+Shift+U"),
+    ("sort-lines", "Sort Lines", ""),
+    ("start-new-line", "Start New Line", "Shift+Enter"),
+    (
+        "start-new-line-above",
+        "Start New Line Before Current",
+        "Ctrl+Alt+Enter",
+    ),
+    ("soft-wrap", "Soft Wrap in This Tab: On/Off", ""),
+    ("next-problem", "Next Problem in File", "F2"),
+    ("previous-problem", "Previous Problem in File", "Shift+F2"),
+    ("collapse", "Collapse", "Ctrl+Shift+["),
+    ("expand", "Expand", "Ctrl+Shift+]"),
+    ("collapse-all", "Collapse All", ""),
+    ("expand-all", "Expand All", ""),
+    ("find", "Find in File", "Ctrl+F"),
+    ("replace", "Replace in File", "Ctrl+R"),
+    ("go-to-line", "Go to Line…", "Ctrl+G"),
+    ("go-to-definition", "Go to Definition", "Ctrl+B"),
+    ("completion", "Completion", "Ctrl+Space"),
+    ("quick-docs", "Quick Documentation", "Ctrl+Q"),
+    ("comment-line", "Comment Line", "Ctrl+/"),
+    ("comment-block", "Comment Block", "Ctrl+Shift+/"),
+    ("duplicate-line", "Duplicate Line", "Ctrl+D"),
+    ("delete-line", "Delete Line", "Ctrl+Y"),
+    ("move-line-up", "Move Line Up", "Alt+Shift+Up"),
+    ("move-line-down", "Move Line Down", "Alt+Shift+Down"),
+    ("save", "Save", "Ctrl+S"),
+    ("save-all", "Save All", "Ctrl+Shift+S"),
+    ("close-tab", "Close Tab", "Ctrl+F4"),
+    ("next-tab", "Next Editor Tab", "Alt+Right"),
+    ("previous-tab", "Previous Editor Tab", "Alt+Left"),
+    (
+        "select-in-project",
+        "Select Current File in Project",
+        "Alt+F1",
+    ),
+    (
+        "hide-tool-windows",
+        "Hide All Tool Windows",
+        "Ctrl+Shift+F12",
+    ),
     ("local-history", "Local History of Current File…", ""),
     ("git-file-history", "Git: History of Current File", ""),
     ("git-file-diff", "Git: Changes in Current File", ""),
@@ -4724,5 +4949,22 @@ fn read_branch(root: &Path) -> Option<String> {
     match head.strip_prefix("ref: refs/heads/") {
         Some(branch) => Some(branch.to_string()),
         None => Some(head.chars().take(8).collect()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::label_rank;
+
+    #[test]
+    fn an_exact_title_comes_first() {
+        let query = "find in file";
+        assert!(label_rank("Find in File", query) < label_rank("Find in Files…", query));
+        assert!(label_rank("Find in Files…", query) < label_rank("Replace: Find in File", query));
+        assert!(label_rank("Replace: Find in File", query) < label_rank("File: Find in", query));
+        // A title's trailing "…" is not part of what is typed.
+        assert_eq!(label_rank("Go to File…", "Go to File"), 0);
+        // Nothing typed: the list's own order.
+        assert_eq!(label_rank("Anything", ""), label_rank("Else", " "));
     }
 }

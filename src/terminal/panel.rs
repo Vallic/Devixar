@@ -48,6 +48,13 @@ pub enum TerminalPanelEvent {
         command: String,
         code: i32,
     },
+    /// A link to a file was followed in a terminal; the line and column
+    /// count from 1.
+    OpenFile {
+        path: PathBuf,
+        line: Option<u32>,
+        column: Option<u32>,
+    },
 }
 
 pub struct TerminalPanel {
@@ -177,6 +184,13 @@ impl TerminalPanel {
                     }
                     cx.notify();
                 }
+                TerminalEvent::OpenFile { path, line, column } => {
+                    cx.emit(TerminalPanelEvent::OpenFile {
+                        path: path.clone(),
+                        line: *line,
+                        column: *column,
+                    });
+                }
                 TerminalEvent::Exited => {
                     // The shell ended: someone typed `exit` (a task's or an
                     // agent's tab keeps a shell after its command, so this is
@@ -267,6 +281,8 @@ impl TerminalPanel {
 
     fn remove_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.tabs.remove(ix);
+        // A scrollback of ten thousand lines went with it.
+        crate::memory::hand_back_soon(cx);
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len().saturating_sub(1);
         }

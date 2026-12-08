@@ -1,22 +1,26 @@
 //! A terminal rendered with GPUI: one entity per terminal tab.
 
 use std::cell::Cell;
+use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::Event as TermEvent;
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
 use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell as GridCell, Flags, Hyperlink};
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Rgb};
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::backend::{GridSize, Launch, Session};
 use super::keys::{self, Phase};
+use super::links::{self, PathCandidate, Target};
 
 actions!(terminal, [SendTab, SendShiftTab]);
 
@@ -41,6 +45,12 @@ pub enum TerminalEvent {
     Exited,
     /// A task (Launch::task) finished with this exit code.
     TaskFinished(i32),
+    /// A link to a file was followed; the line and column count from 1.
+    OpenFile {
+        path: PathBuf,
+        line: Option<u32>,
+        column: Option<u32>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -52,6 +62,58 @@ struct Layout {
     lines: usize,
 }
 
+/// A link under the pointer.
+#[derive(Clone, PartialEq)]
+struct HoveredLink {
+    target: Target,
+    cells: LinkCells,
+    /// What the link opens, when its text does not say.
+    hint: Option<SharedString>,
+}
+
+/// Where a link is in the grid.
+#[derive(Clone, PartialEq)]
+enum LinkCells {
+    /// Every cell the program marked with this link.
+    Marked(Hyperlink),
+    /// Rows of the grid, and the columns of the link in each.
+    Rows(Vec<(i32, Range<usize>)>),
+}
+
+/// A press of the mouse on a link. The link is followed at the release,
+/// unless the pointer went elsewhere meanwhile: that is a selection.
+struct LinkPress {
+    target: Target,
+    at: Point<Pixels>,
+    moved: bool,
+    /// The program in the terminal reads the mouse, and was not told of
+    /// this press: nor will it be of the release.
+    kept_from_program: bool,
+}
+
+/// Which of the links under the pointer a click follows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Follows {
+    /// What is plainly a link: one the program marked, an address, and a
+    /// file named with a line (a compiler error, a stack trace).
+    Plain,
+    /// Every other path that names a file as well: with Ctrl (Cmd on
+    /// macOS). A plain click on a name in a file listing stays a click.
+    All,
+}
+
+/// The last text looked up as a file, and what was found: looking one up
+/// asks the file system, and the pointer rests on one text for a while.
+struct FileLookup {
+    candidates: Vec<PathCandidate>,
+    found: Option<(Target, Range<usize>)>,
+    at: Instant,
+}
+
+/// How long what was read for a link is trusted: the shell moves to other
+/// folders, and files come and go.
+const LOOKUP_AGE: Duration = Duration::from_secs(2);
+
 pub struct TerminalView {
     session: Option<Session>,
     error: Option<SharedString>,
@@ -62,6 +124,16 @@ pub struct TerminalView {
     focus_handle: FocusHandle,
     layout: Rc<Cell<Option<Layout>>>,
     selecting: bool,
+    /// Where the shell started: paths in the output are looked for here
+    /// too, after the folder the shell is in now.
+    start_folder: Option<PathBuf>,
+    /// The pointer over the terminal, and the modifier keys held.
+    pointer: Option<(Point<Pixels>, Modifiers)>,
+    hovered: Option<HoveredLink>,
+    link_press: Option<LinkPress>,
+    file_lookup: Option<FileLookup>,
+    /// The folders paths are looked for in, and when they were read.
+    link_folders: Option<(Instant, Vec<PathBuf>)>,
     _events: Task<()>,
 }
 
@@ -84,6 +156,12 @@ impl TerminalView {
             focus_handle: cx.focus_handle(),
             layout: Rc::new(Cell::new(None)),
             selecting: false,
+            start_folder: None,
+            pointer: None,
+            hovered: None,
+            link_press: None,
+            file_lookup: None,
+            link_folders: None,
             _events: Task::ready(()),
         };
         view.start(launch, cx);
@@ -135,6 +213,11 @@ impl TerminalView {
         };
         // The old session, if any, ends when it is dropped here.
         self.session = session;
+        self.start_folder = launch.cwd;
+        self.hovered = None;
+        self.link_press = None;
+        self.file_lookup = None;
+        self.link_folders = None;
         self.error = error;
         self.exited = false;
         self.started = Instant::now();
@@ -233,6 +316,10 @@ impl TerminalView {
                 | TermEvent::MouseCursorDirty
                 | TermEvent::CursorBlinkingChange => {}
             }
+        }
+        // The text under a resting pointer may be another now.
+        if self.pointer.is_some() {
+            self.refresh_hover(cx);
         }
         cx.notify();
     }
@@ -449,6 +536,166 @@ impl TerminalView {
         Some((col, row))
     }
 
+    // ---------------------------------------------------------------- links
+
+    /// Which links a click follows with these modifier keys held, if any.
+    fn follows(&self, modifiers: &Modifiers, cx: &App) -> Option<Follows> {
+        // Shift selects text, over a link too.
+        if modifiers.shift {
+            return None;
+        }
+        if modifiers.secondary(cx) {
+            return Some(Follows::All);
+        }
+        // A program that reads the mouse itself gets the plain clicks.
+        (!self.mouse_mode(modifiers)).then_some(Follows::Plain)
+    }
+
+    /// The link at a position in the window. Asks the file system when the
+    /// text there reads like a path.
+    fn link_at(&mut self, position: Point<Pixels>, follows: Follows) -> Option<HoveredLink> {
+        let layout = self.layout.get()?;
+        let inside = position.x >= layout.origin.x
+            && position.y >= layout.origin.y
+            && position.x < layout.origin.x + layout.cell.width * layout.columns as f32
+            && position.y < layout.origin.y + layout.cell.height * layout.lines as f32;
+        if !inside {
+            return None;
+        }
+        let (point, _) = self.grid_point(position)?;
+        let text = read_link_text(self.session.as_ref()?.term().lock().grid(), point)?;
+        let (chars, cells, index) = match text {
+            LinkText::Marked { link, label } => {
+                let target = links::address_target(link.uri(), links::this_host())?;
+                // Where it leads is not in sight unless the text is the
+                // address itself.
+                let hint = (label.trim() != link.uri().trim()).then(|| target.describe().into());
+                return Some(HoveredLink {
+                    target,
+                    cells: LinkCells::Marked(link),
+                    hint,
+                });
+            }
+            LinkText::Line {
+                chars,
+                cells,
+                index,
+            } => (chars, cells, index),
+        };
+        if let Some(range) = links::address_at(&chars, index) {
+            let address: String = chars[range.clone()].iter().collect();
+            return Some(HoveredLink {
+                target: links::address_target(&address, links::this_host())?,
+                cells: LinkCells::Rows(rows_of(&cells, range)),
+                hint: None,
+            });
+        }
+        let mut candidates = links::path_candidates(&chars, index);
+        if follows == Follows::Plain {
+            candidates.retain(|candidate| candidate.line.is_some());
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        let known = self
+            .file_lookup
+            .as_ref()
+            .filter(|known| known.candidates == candidates && known.at.elapsed() < LOOKUP_AGE);
+        let found = match known {
+            Some(known) => known.found.clone(),
+            None => {
+                let folders = self.link_folders();
+                let home = dirs::home_dir();
+                let found = candidates.iter().find_map(|candidate| {
+                    let target = links::resolve(candidate, &folders, home.as_deref())?;
+                    Some((target, candidate.range.clone()))
+                });
+                self.file_lookup = Some(FileLookup {
+                    candidates,
+                    found: found.clone(),
+                    at: Instant::now(),
+                });
+                found
+            }
+        };
+        let (target, range) = found?;
+        Some(HoveredLink {
+            target,
+            cells: LinkCells::Rows(rows_of(&cells, range)),
+            hint: None,
+        })
+    }
+
+    /// The folders a path in the output may be written from: where the
+    /// terminal's programs are now, then where the shell started.
+    fn link_folders(&mut self) -> Vec<PathBuf> {
+        if let Some((read, folders)) = &self.link_folders
+            && read.elapsed() < LOOKUP_AGE
+        {
+            return folders.clone();
+        }
+        let mut folders = self
+            .session
+            .as_ref()
+            .map(Session::working_folders)
+            .unwrap_or_default();
+        folders.extend(
+            self.start_folder
+                .clone()
+                .filter(|folder| !folders.contains(folder)),
+        );
+        self.link_folders = Some((Instant::now(), folders.clone()));
+        folders
+    }
+
+    /// Finds the link under the pointer again: the pointer moved, a
+    /// modifier key changed, or the text did.
+    fn refresh_hover(&mut self, cx: &mut Context<Self>) {
+        let dragging = self.selecting || self.link_press.as_ref().is_some_and(|press| press.moved);
+        let hovered = match self.pointer {
+            Some((position, modifiers)) if !dragging => self
+                .follows(&modifiers, cx)
+                .and_then(|follows| self.link_at(position, follows)),
+            _ => None,
+        };
+        if hovered != self.hovered {
+            self.hovered = hovered;
+            cx.notify();
+        }
+    }
+
+    /// Opens what a link leads to.
+    fn follow(&mut self, target: Target, cx: &mut Context<Self>) {
+        match target {
+            // Handed to the system as it is, never through a shell: the
+            // address is whatever a program printed.
+            Target::Url(url) => cx.open_url(&url),
+            Target::File { path, line, column } => {
+                cx.emit(TerminalEvent::OpenFile { path, line, column })
+            }
+            Target::Folder(path) => cx.open_with_system(&path),
+        }
+    }
+
+    fn on_hover(&mut self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
+        if !hovered {
+            self.pointer = None;
+            self.refresh_hover(cx);
+        }
+    }
+
+    fn on_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((_, modifiers)) = &mut self.pointer {
+            *modifiers = event.modifiers;
+            self.refresh_hover(cx);
+        }
+    }
+
     fn mouse_mode(&self, modifiers: &Modifiers) -> bool {
         // Shift bypasses mouse reporting so text can still be selected.
         !modifiers.shift
@@ -505,7 +752,28 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        self.pointer = Some((event.position, event.modifiers));
+        self.link_press = None;
+        if event.button == MouseButton::Left
+            && event.click_count == 1
+            && let Some(follows) = self.follows(&event.modifiers, cx)
+        {
+            // Read again: the click acts on what is there now.
+            self.file_lookup = None;
+            self.link_folders = None;
+            if let Some(link) = self.link_at(event.position, follows) {
+                self.link_press = Some(LinkPress {
+                    target: link.target,
+                    at: event.position,
+                    moved: false,
+                    kept_from_program: self.mouse_mode(&event.modifiers),
+                });
+            }
+        }
         if self.mouse_mode(&event.modifiers) {
+            if self.link_press.is_some() {
+                return;
+            }
             let button = match event.button {
                 MouseButton::Left => 0,
                 MouseButton::Middle => 1,
@@ -541,8 +809,26 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.pointer = Some((event.position, event.modifiers));
         if event.pressed_button.is_none() {
+            // A press that was released elsewhere is over.
+            self.link_press = None;
+            self.refresh_hover(cx);
             return;
+        }
+        if let Some(press) = &mut self.link_press {
+            if !press.moved && near(press.at, event.position) {
+                // Still a click on the link, not a selection.
+                return;
+            }
+            press.moved = true;
+            let kept_from_program = press.kept_from_program;
+            if self.hovered.take().is_some() {
+                cx.notify();
+            }
+            if kept_from_program {
+                return;
+            }
         }
         if self.mouse_mode(&event.modifiers) {
             let motion = self.session.as_ref().is_some_and(|s| {
@@ -568,6 +854,23 @@ impl TerminalView {
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.button == MouseButton::Left
+            && let Some(press) = self.link_press.take()
+        {
+            if !press.moved && near(press.at, event.position) {
+                self.selecting = false;
+                self.clear_selection();
+                // Marked again when the pointer moves next: the modifier
+                // key held for the click may be let go meanwhile, unseen.
+                self.hovered = None;
+                self.follow(press.target, cx);
+                cx.notify();
+                return;
+            }
+            if press.kept_from_program {
+                return;
+            }
+        }
         if self.mouse_mode(&event.modifiers) {
             let button = match event.button {
                 MouseButton::Left => 0,
@@ -583,6 +886,7 @@ impl TerminalView {
             if let Some(text) = self.selection_text() {
                 write_primary(text, cx);
             }
+            self.refresh_hover(cx);
         }
     }
 
@@ -622,8 +926,122 @@ impl TerminalView {
             session.scroll(Scroll::Delta(lines));
         }
         cx.stop_propagation();
+        self.pointer = Some((event.position, event.modifiers));
+        self.refresh_hover(cx);
         cx.notify();
     }
+}
+
+/// Whether two positions are one click apart at most, not a drag.
+fn near(a: Point<Pixels>, b: Point<Pixels>) -> bool {
+    (a.x - b.x).abs() <= px(4.) && (a.y - b.y).abs() <= px(4.)
+}
+
+/// What is at a cell of the grid, to find a link in.
+enum LinkText {
+    /// A link the program marked, and its text on that row.
+    Marked { link: Hyperlink, label: String },
+    /// The line of text through the cell; one the terminal wrapped is one
+    /// line. With the cell of each character (grid line, column, width in
+    /// columns) and the index of the character at the cell.
+    Line {
+        chars: Vec<char>,
+        cells: Vec<(i32, usize, usize)>,
+        index: usize,
+    },
+}
+
+/// How many rows up and down a wrapped line is followed.
+const MAX_WRAPPED_ROWS: i32 = 24;
+
+fn read_link_text(grid: &Grid<GridCell>, point: GridPoint) -> Option<LinkText> {
+    let columns = grid.columns();
+    if columns == 0 {
+        return None;
+    }
+    let (top, bottom) = (grid.topmost_line(), grid.bottommost_line());
+    let line = point.line.clamp(top, bottom);
+    let mut column = point.column.0.min(columns - 1);
+    // The second half of a wide character belongs to its first.
+    if column > 0
+        && grid[line][Column(column)]
+            .flags
+            .contains(Flags::WIDE_CHAR_SPACER)
+    {
+        column -= 1;
+    }
+    let spacer = Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER;
+    let letter = |cell: &GridCell| if cell.c == '\0' { ' ' } else { cell.c };
+
+    if let Some(link) = grid[line][Column(column)].hyperlink() {
+        let marked = |column: usize| grid[line][Column(column)].hyperlink().as_ref() == Some(&link);
+        let mut first = column;
+        while first > 0 && marked(first - 1) {
+            first -= 1;
+        }
+        let mut last = column;
+        while last + 1 < columns && marked(last + 1) {
+            last += 1;
+        }
+        let label = (first..=last)
+            .map(|column| &grid[line][Column(column)])
+            .filter(|cell| !cell.flags.intersects(spacer))
+            .map(letter)
+            .collect();
+        return Some(LinkText::Marked { link, label });
+    }
+
+    let wraps = |line: Line| {
+        grid[line][Column(columns - 1)]
+            .flags
+            .contains(Flags::WRAPLINE)
+    };
+    let mut first = line;
+    while first > top && line.0 - first.0 < MAX_WRAPPED_ROWS && wraps(first - 1) {
+        first -= 1;
+    }
+    let mut last = line;
+    while last < bottom && last.0 - line.0 < MAX_WRAPPED_ROWS && wraps(last) {
+        last += 1;
+    }
+    let mut chars = Vec::new();
+    let mut cells = Vec::new();
+    let mut index = None;
+    for row in first.0..=last.0 {
+        for at in 0..columns {
+            let cell = &grid[Line(row)][Column(at)];
+            if cell.flags.intersects(spacer) {
+                continue;
+            }
+            if row == line.0 && at == column {
+                index = Some(chars.len());
+            }
+            let width = if cell.flags.contains(Flags::WIDE_CHAR) {
+                2
+            } else {
+                1
+            };
+            chars.push(letter(cell));
+            cells.push((row, at, width));
+        }
+    }
+    Some(LinkText::Line {
+        chars,
+        cells,
+        index: index?,
+    })
+}
+
+/// The rows a range of a line's characters covers, and the columns in each.
+fn rows_of(cells: &[(i32, usize, usize)], range: Range<usize>) -> Vec<(i32, Range<usize>)> {
+    let mut rows: Vec<(i32, Range<usize>)> = Vec::new();
+    for &(line, column, width) in cells.get(range).unwrap_or_default() {
+        match rows.last_mut() {
+            Some((last, columns)) if *last == line => columns.end = column + width,
+            _ => rows.push((line, column..column + width)),
+        }
+    }
+    rows
 }
 
 impl Render for TerminalView {
@@ -633,6 +1051,7 @@ impl Render for TerminalView {
             .id("terminal")
             .key_context("Terminal")
             .track_focus(&self.focus_handle)
+            .relative()
             .size_full()
             .bg(palette.background);
 
@@ -643,11 +1062,33 @@ impl Render for TerminalView {
                 .child(self.error.clone().unwrap_or_default());
         };
 
+        // The pointer went elsewhere while this tab was not in sight: no
+        // link is under it then.
+        if self
+            .pointer
+            .is_some_and(|(position, _)| position != window.mouse_position())
+        {
+            self.pointer = None;
+            self.hovered = None;
+        }
+
         let term = session.term().clone();
         let this = cx.entity();
         let layout_cell = self.layout.clone();
         let focused = self.focus_handle.is_focused(window);
         let mono_family = cx.theme().mono_font_family.clone();
+        let link = self.hovered.as_ref().map(|link| link.cells.clone());
+        let over_link = link.is_some();
+        // Where the link leads, in a corner as browsers show it: at the top
+        // while the pointer is near the bottom.
+        let hint = self.hovered.as_ref().and_then(|link| link.hint.clone());
+        let hint_at_top =
+            self.pointer
+                .zip(self.layout.get())
+                .is_some_and(|((position, _), layout)| {
+                    let rows_above = layout.lines.saturating_sub(3) as f32;
+                    position.y > layout.origin.y + layout.cell.height * rows_above
+                });
 
         base.on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
@@ -661,7 +1102,13 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))
-            .cursor(CursorStyle::IBeam)
+            .on_hover(cx.listener(Self::on_hover))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
+            .cursor(if over_link {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::IBeam
+            })
             .child(
                 canvas(
                     move |bounds, window, cx| {
@@ -679,8 +1126,15 @@ impl Render for TerminalView {
                             point(bounds.origin.x + px(PADDING_X), bounds.origin.y + px(2.));
                         let usable_w = f32::from(bounds.size.width) - 2. * PADDING_X;
                         let usable_h = f32::from(bounds.size.height) - 2.;
-                        let columns = ((usable_w / f32::from(cell.width)).floor() as usize).max(2);
-                        let lines = ((usable_h / f32::from(cell.height)).floor() as usize).max(1);
+                        let current = this.read(cx).session.as_ref().map(|session| {
+                            let size = session.size();
+                            (size.columns, size.lines)
+                        });
+                        let (columns, lines) = grid_that_fits(
+                            usable_w / f32::from(cell.width),
+                            usable_h / f32::from(cell.height),
+                            current,
+                        );
                         let layout = Layout {
                             origin,
                             cell,
@@ -693,11 +1147,36 @@ impl Render for TerminalView {
                         (layout, font)
                     },
                     move |_bounds, (layout, font), window, cx| {
-                        paint_grid(&term, layout, font, focused, &palette, window, cx);
+                        let link = link.as_ref();
+                        paint_grid(&term, layout, font, focused, &palette, link, window, cx);
                     },
                 )
                 .size_full(),
             )
+            .when_some(hint, |this, hint| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .map(|this| {
+                            if hint_at_top {
+                                this.top_0()
+                            } else {
+                                this.bottom_0()
+                            }
+                        })
+                        .max_w(relative(0.9))
+                        .px_2()
+                        .py_0p5()
+                        .bg(cx.theme().popover)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .truncate()
+                        .child(hint),
+                )
+            })
     }
 }
 
@@ -708,8 +1187,30 @@ struct CellSnapshot {
     fg: Hsla,
     bg: Option<Hsla>,
     flags: Flags,
+    /// Part of the link under the pointer.
+    link: bool,
 }
 
+/// The narrowest grid a view is resized to.
+const MIN_COLUMNS: usize = 10;
+
+/// The grid for a view that has room for `columns` by `lines` cells.
+///
+/// A view squeezed to a sliver (the window resized to nothing, a panel dragged
+/// almost shut) keeps the grid it has. Wrapping the scrollback again at two or
+/// three columns takes a lot of memory and time, and pushes nearly all of it
+/// past the history limit, where it is lost for good; nothing can be read at
+/// that width anyway.
+fn grid_that_fits(columns: f32, lines: f32, current: Option<(usize, usize)>) -> (usize, usize) {
+    let lines = (lines.floor() as usize).max(1);
+    let columns = columns.floor() as usize;
+    if columns >= MIN_COLUMNS {
+        return (columns, lines);
+    }
+    current.unwrap_or((MIN_COLUMNS, lines))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_grid(
     term: &std::sync::Arc<
         alacritty_terminal::sync::FairMutex<alacritty_terminal::Term<super::backend::EventProxy>>,
@@ -718,6 +1219,7 @@ fn paint_grid(
     font: Font,
     focused: bool,
     palette: &Palette,
+    link: Option<&LinkCells>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -757,6 +1259,16 @@ fn paint_grid(
             if selection.is_some_and(|sel| sel.contains(indexed.point)) {
                 bg = Some(palette.selection);
             }
+            let linked = match link {
+                Some(LinkCells::Marked(link)) => cell.hyperlink().as_ref() == Some(link),
+                Some(LinkCells::Rows(rows)) => rows.iter().any(|(line, columns)| {
+                    *line == indexed.point.line.0 && columns.contains(&indexed.point.column.0)
+                }),
+                None => false,
+            };
+            if linked && !cell.flags.contains(Flags::INVERSE) {
+                fg = palette.link;
+            }
             let mut text = String::new();
             if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                 text.push(if cell.c == '\0' { ' ' } else { cell.c });
@@ -769,6 +1281,7 @@ fn paint_grid(
                 fg,
                 bg,
                 flags: cell.flags,
+                link: linked,
             });
         }
 
@@ -808,12 +1321,13 @@ fn paint_grid(
 
         // Text, in runs of one style; a wide character ends its run so the
         // next run starts on its own column again.
+        let style_of = |cell: &CellSnapshot| (cell.fg, cell.flags & STYLE_FLAGS, cell.link);
         let mut col = 0;
         while col < row.len() {
             let start = col;
-            let style = (row[col].fg, row[col].flags & STYLE_FLAGS);
+            let style = style_of(&row[col]);
             let mut text = String::new();
-            while col < row.len() && (row[col].fg, row[col].flags & STYLE_FLAGS) == style {
+            while col < row.len() && style_of(&row[col]) == style {
                 text.push_str(&row[col].text);
                 let wide = row[col].flags.contains(Flags::WIDE_CHAR);
                 col += 1;
@@ -825,12 +1339,13 @@ fn paint_grid(
                     break;
                 }
             }
+            let (fg, flags, linked) = style;
             if text.trim().is_empty()
-                && !style.1.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
+                && !linked
+                && !flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
             {
                 continue;
             }
-            let (fg, flags) = style;
             let mut run_font = font.clone();
             if flags.contains(Flags::BOLD) {
                 run_font.weight = FontWeight::BOLD;
@@ -838,9 +1353,8 @@ fn paint_grid(
             if flags.contains(Flags::ITALIC) {
                 run_font.style = FontStyle::Italic;
             }
-            let underline = flags
-                .intersects(Flags::ALL_UNDERLINES)
-                .then(|| UnderlineStyle {
+            let underline =
+                (linked || flags.intersects(Flags::ALL_UNDERLINES)).then(|| UnderlineStyle {
                     thickness: px(1.),
                     color: Some(fg),
                     wavy: flags.contains(Flags::UNDERCURL),
@@ -943,6 +1457,8 @@ struct Palette {
     foreground: Hsla,
     cursor: Hsla,
     selection: Hsla,
+    /// The link under the pointer.
+    link: Hsla,
     ansi: [Hsla; 16],
 }
 
@@ -955,6 +1471,7 @@ impl Palette {
             foreground: extra.terminal_foreground.unwrap_or(theme.foreground),
             cursor: theme.caret,
             selection: theme.selection,
+            link: theme.link,
             ansi: extra.terminal_ansi,
         }
     }
@@ -1086,3 +1603,127 @@ fn write_primary(text: String, cx: &mut App) {
 
 #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn write_primary(_: String, _: &mut App) {}
+
+#[cfg(test)]
+mod tests {
+    use alacritty_terminal::index::{Column, Line, Point as GridPoint};
+
+    use super::super::backend::test_term;
+    use super::super::links;
+    use super::{LinkText, grid_that_fits, read_link_text, rows_of};
+
+    #[test]
+    fn a_squeezed_view_keeps_its_grid() {
+        // Room for the cells: the grid follows the view.
+        assert_eq!(grid_that_fits(120.9, 30.2, Some((80, 24))), (120, 30));
+        assert_eq!(grid_that_fits(10., 0.4, None), (10, 1));
+        // Too narrow to read: the grid stays as it is, scrollback and all.
+        assert_eq!(grid_that_fits(2.5, 1., Some((120, 30))), (120, 30));
+        assert_eq!(grid_that_fits(-3., -1., Some((120, 30))), (120, 30));
+        // A terminal that starts in such a view gets the narrowest grid.
+        assert_eq!(grid_that_fits(0., 12., None), (10, 12));
+    }
+
+    /// The line of text through a cell, the cells of its characters, and
+    /// the index of the character at the cell.
+    type Read = (Vec<char>, Vec<(i32, usize, usize)>, usize);
+
+    fn line_at(output: &[u8], columns: usize, lines: usize, line: i32, column: usize) -> Read {
+        let (term, _) = test_term(columns, lines, output);
+        match read_link_text(term.grid(), GridPoint::new(Line(line), Column(column))) {
+            Some(LinkText::Line {
+                chars,
+                cells,
+                index,
+            }) => (chars, cells, index),
+            _ => panic!("no line of text at {line}:{column}"),
+        }
+    }
+
+    #[test]
+    fn a_wrapped_address_is_one_link() {
+        // 20 columns: the address runs over three rows.
+        let output = b"see https://example.com/a/very/long/path/that/wraps ok\r\nnext\r\n";
+        let address = "https://example.com/a/very/long/path/that/wraps";
+        // The pointer on each of the three rows finds the same address.
+        for (line, column) in [(0, 6), (1, 3), (2, 10)] {
+            let (chars, cells, index) = line_at(output, 20, 6, line, column);
+            let range = links::address_at(&chars, index).expect("an address");
+            assert_eq!(chars[range.clone()].iter().collect::<String>(), address);
+            assert_eq!(
+                rows_of(&cells, range),
+                [(0, 4..20), (1, 0..20), (2, 0..11)],
+                "{line}:{column}"
+            );
+        }
+        // After it, and on the next line, there is none.
+        let (chars, _, index) = line_at(output, 20, 6, 2, 12);
+        assert_eq!(links::address_at(&chars, index), None);
+        let (chars, _, index) = line_at(output, 20, 6, 3, 1);
+        assert_eq!(chars.iter().collect::<String>().trim_end(), "next");
+        assert_eq!(index, 1);
+    }
+
+    #[test]
+    fn a_link_the_program_marked() {
+        let output = b"Created \x1b]8;;https://github.com/Vallic/web/pull/421\x1b\\PR #421\x1b]8;;\x1b\\ now\r\n";
+        let (term, _) = test_term(40, 4, output);
+        let at =
+            |column: usize| read_link_text(term.grid(), GridPoint::new(Line(0), Column(column)));
+        for column in [8, 11, 14] {
+            match at(column) {
+                Some(LinkText::Marked { link, label }) => {
+                    assert_eq!(link.uri(), "https://github.com/Vallic/web/pull/421");
+                    assert_eq!(label, "PR #421");
+                }
+                _ => panic!("no link at column {column}"),
+            }
+        }
+        // Around it is plain text.
+        for column in [0, 7, 15, 30] {
+            assert!(
+                matches!(at(column), Some(LinkText::Line { .. })),
+                "column {column}"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_characters_take_two_columns() {
+        let output = "日本 src/main.rs:3 ok\r\n".as_bytes();
+        // On the `c` of `src`: after two wide characters and a space.
+        let (chars, cells, index) = line_at(output, 40, 4, 0, 7);
+        assert_eq!(chars[index], 'c');
+        let candidates = links::path_candidates(&chars, index);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].path, "src/main.rs");
+        assert_eq!(candidates[0].line, Some(3));
+        assert_eq!(rows_of(&cells, candidates[0].range.clone()), [(0, 5..18)]);
+        // The second half of a wide character is that character.
+        let (chars, cells, index) = line_at(output, 40, 4, 0, 3);
+        assert_eq!(chars[index], '本');
+        assert_eq!(rows_of(&cells, index..index + 1), [(0, 2..4)]);
+    }
+
+    #[test]
+    fn reads_lines_that_scrolled_out_of_sight() {
+        // Three rows in sight; the first lines are above them.
+        let output = b"one src/a.rs:1\r\ntwo\r\nthree\r\nfour\r\nfive\r\n";
+        let (term, _) = test_term(30, 3, output);
+        let top = alacritty_terminal::grid::Dimensions::topmost_line(term.grid());
+        assert_eq!(top, Line(-3));
+        let (chars, cells, index) = line_at(output, 30, 3, -3, 5);
+        assert_eq!(
+            chars.iter().collect::<String>().trim_end(),
+            "one src/a.rs:1"
+        );
+        let candidates = links::path_candidates(&chars, index);
+        assert_eq!(rows_of(&cells, candidates[0].range.clone()), [(-3, 4..14)]);
+        // A point outside the grid reads the nearest line.
+        let (chars, _, _) = line_at(output, 30, 3, -40, 0);
+        assert_eq!(
+            chars.iter().collect::<String>().trim_end(),
+            "one src/a.rs:1"
+        );
+    }
+}

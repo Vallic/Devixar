@@ -729,7 +729,7 @@ pub enum Health {
     Missing,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ServerStatus {
     pub language: String,
     pub health: Health,

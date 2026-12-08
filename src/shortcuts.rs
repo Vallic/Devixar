@@ -49,6 +49,26 @@ const SHORTCUTS: &[(&str, &str, &str, &str)] = &[
         "Alt+Left",
     ),
     ("Navigation", "Close Tab", "close-tab", "Ctrl+F4"),
+    ("Navigation", "Reopen Closed Tab", "reopen-closed-tab", "—"),
+    (
+        "Navigation",
+        "Navigate Back",
+        "navigate-back",
+        "Ctrl+Alt+Left",
+    ),
+    (
+        "Navigation",
+        "Navigate Forward",
+        "navigate-forward",
+        "Ctrl+Alt+Right",
+    ),
+    ("Navigation", "Next Problem in File", "next-problem", "F2"),
+    (
+        "Navigation",
+        "Previous Problem in File",
+        "previous-problem",
+        "Shift+F2",
+    ),
     (
         "Navigation",
         "Select Current File in Project",
@@ -92,6 +112,23 @@ const SHORTCUTS: &[(&str, &str, &str, &str)] = &[
         "Ctrl+Alt+O",
     ),
     ("Editing", "Auto-Indent Lines", "auto-indent", "Ctrl+Alt+I"),
+    ("Editing", "Join Lines", "join-lines", "Ctrl+Shift+J"),
+    ("Editing", "Toggle Case", "toggle-case", "Ctrl+Shift+U"),
+    ("Editing", "Start New Line", "start-new-line", "Shift+Enter"),
+    (
+        "Editing",
+        "Start New Line Before Current",
+        "start-new-line-above",
+        "Ctrl+Alt+Enter",
+    ),
+    (
+        "Editing",
+        "Copy / Cut the Line (nothing selected)",
+        "",
+        "Ctrl+C / Ctrl+X",
+    ),
+    ("Editing", "Collapse", "collapse", "Ctrl+Shift+["),
+    ("Editing", "Expand", "expand", "Ctrl+Shift+]"),
     ("Editing", "Markdown Preview", "", "Ctrl+Shift+M"),
     ("Editing", "Save", "save", "Ctrl+S"),
     ("Editing", "Save All", "save-all", "Ctrl+Shift+S"),
@@ -130,6 +167,12 @@ const SHORTCUTS: &[(&str, &str, &str, &str)] = &[
     ("Tool Windows", "Databases", "toggle-databases", "—"),
     ("Tool Windows", "Terminal", "toggle-terminal", "Alt+F12"),
     ("Tool Windows", "Back to the Editor", "", "Esc"),
+    (
+        "Tool Windows",
+        "Hide All Tool Windows",
+        "hide-tool-windows",
+        "Ctrl+Shift+F12",
+    ),
     ("View", "Zoom In", "zoom-in", "Ctrl+="),
     ("View", "Zoom Out", "zoom-out", "Ctrl+-"),
     ("View", "Reset Zoom", "reset-zoom", "Ctrl+0"),
@@ -183,7 +226,10 @@ fn describe(binding: &KeyBinding) -> String {
                     .into(),
                 );
             }
-            if m.shift {
+            // A symbol bound as typed with Shift ("ctrl-{") reads as Shift and
+            // its key: the same as its other spelling, so shown once.
+            let plain = crate::keymap::unshifted(ks.key()).filter(|_| !m.shift);
+            if m.shift || plain.is_some() {
                 parts.push("Shift".into());
             }
             if m.platform {
@@ -196,7 +242,7 @@ fn describe(binding: &KeyBinding) -> String {
                     .into(),
                 );
             }
-            parts.push(key_name(ks.key()));
+            parts.push(key_name(plain.unwrap_or(ks.key())));
             parts.join("+")
         })
         .collect::<Vec<_>>()
