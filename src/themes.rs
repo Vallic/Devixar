@@ -650,11 +650,57 @@ pub fn terminal_font_size(cx: &App) -> f32 {
 
 /// The first of `families` that is installed.
 fn installed_font(families: &[&str], cx: &App) -> Option<String> {
-    let names = cx.text_system().all_font_names();
+    let names = crate::fonts::installed(cx);
     families
         .iter()
         .find(|f| names.iter().any(|n| n == *f))
         .map(|f| f.to_string())
+}
+
+/// GPUI's name for the system's interface font.
+const SYSTEM_UI_FONT: &str = ".SystemUIFont";
+
+/// The monospace font GPUI Kit picks for this system, noted before Devixar
+/// or a theme file first names one.
+static KIT_MONO_FONT: OnceLock<SharedString> = OnceLock::new();
+
+/// The fonts in use when the settings name none: the interface font, then
+/// the editor font. Devixar's own choice where it has one (see
+/// [`default_ui_font`]; JetBrains Mono), else the font the theme file names,
+/// else the system's.
+fn default_fonts(cx: &App) -> (SharedString, SharedString) {
+    let theme = cx.theme();
+    let config = if theme.is_dark() {
+        &theme.dark_theme
+    } else {
+        &theme.light_theme
+    };
+    let ui = default_ui_font(cx)
+        .map(SharedString::from)
+        .or_else(|| config.font_family.clone())
+        .unwrap_or_else(|| SYSTEM_UI_FONT.into());
+    let mono = installed_font(&["JetBrains Mono", "JetBrainsMono Nerd Font"], cx)
+        .map(SharedString::from)
+        .or_else(|| config.mono_font_family.clone())
+        .or_else(|| KIT_MONO_FONT.get().cloned())
+        .unwrap_or_else(|| theme.mono_font_family.clone());
+    (ui, mono)
+}
+
+/// The names of [`default_fonts`], for the settings window.
+pub fn default_font_names(cx: &App) -> (String, String) {
+    let (ui, mono) = default_fonts(cx);
+    let ui = match ui.as_ref() {
+        SYSTEM_UI_FONT => "system font".to_string(),
+        font => font.to_string(),
+    };
+    (ui, mono.to_string())
+}
+
+/// Whether `family` has a bold font of its own, where that matters (see
+/// [`default_ui_font`]): without one, bold text looks regular.
+pub fn has_real_bold(family: &str) -> Option<bool> {
+    families_with_real_bold().map(|families| families.contains(family))
 }
 
 /// Interface fonts to fall back on, most fitting first, when neither Inter
@@ -683,7 +729,7 @@ fn default_ui_font(cx: &App) -> Option<String> {
     let Some(with_bold) = families_with_real_bold() else {
         return installed_font(&["Inter", "Inter Variable"], cx);
     };
-    let names = cx.text_system().all_font_names();
+    let names = crate::fonts::installed(cx);
     std::iter::once("Inter")
         .chain(desktop_sans_font())
         .chain(UI_FONTS_WITH_BOLD.iter().copied())
@@ -762,6 +808,7 @@ pub fn apply(settings: &Settings, window: Option<&mut Window>, cx: &mut App) {
     if !cx.has_global::<Theme>() {
         Theme::change(ThemeMode::Light, None, cx);
     }
+    KIT_MONO_FONT.get_or_init(|| cx.theme().mono_font_family.clone());
     let (light, light_extra) = theme_config(
         false,
         &ui,
@@ -790,21 +837,25 @@ pub fn apply(settings: &Settings, window: Option<&mut Window>, cx: &mut App) {
         "light" => Theme::change(ThemeMode::Light, window, cx),
         _ => Theme::sync_system_appearance(window, cx),
     }
-    let mono = match settings.mono_font.trim() {
-        "" => installed_font(&["JetBrains Mono", "JetBrainsMono Nerd Font"], cx),
-        font => Some(font.to_string()),
+    let (default_ui, default_mono) = default_fonts(cx);
+    let mono: SharedString = match settings.mono_font.trim() {
+        "" => default_mono,
+        font => font.to_string().into(),
     };
-    let ui = match settings.ui_font.trim() {
-        "" => default_ui_font(cx),
-        font => Some(font.to_string()),
+    let ui: SharedString = match settings.ui_font.trim() {
+        "" => default_ui,
+        font => font.to_string().into(),
     };
+    // Named every time, so that going back to the default applies at once.
+    // Through `update`, which finds the family behind the system font when
+    // that is the one named.
+    if (&cx.theme().font_family, &cx.theme().mono_font_family) != (&ui, &mono) {
+        Theme::update(cx, |theme| {
+            theme.mono_font_family = mono;
+            theme.font_family = ui;
+        });
+    }
     let theme = Theme::global_mut(cx);
-    if let Some(mono) = mono {
-        theme.mono_font_family = mono.into();
-    }
-    if let Some(ui) = ui {
-        theme.font_family = ui.into();
-    }
     let zoom = settings
         .zoom
         .clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1]) as f32

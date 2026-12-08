@@ -195,6 +195,11 @@ pub fn first_workspace(cx: &App) -> Option<(AnyWindowHandle, Entity<Workspace>)>
 }
 
 /// The workspace of every window that shows a project, the oldest first.
+///
+/// Not for anything a window draws. GPUI takes an entity that is read while
+/// a window draws to be that window's, and from then on runs the entity's
+/// `subscribe_in` and `observe_in` callbacks there: a project's dialogs and
+/// notifications would open in the window that only looked at it.
 pub fn workspaces(cx: &App) -> Vec<Entity<Workspace>> {
     entries(cx)
         .into_iter()

@@ -33,20 +33,29 @@ Find Action → "Syntax Theme…" is a quick way to try the schemes.
 
 ## Fonts
 
+Settings → Appearance → Fonts has a list for the interface font and one
+for the editor font (the terminal uses the editor's): the fonts installed on
+your computer, with a search field. Fonts without letters, such as emoji and
+symbol fonts, are left out. The editor's list has the monospace fonts first.
+Default, at the top of each list, goes back to Devixar's own choice. A font
+installed while Devixar runs is listed after a restart.
+
+In `settings.toml` the two are font family names:
+
 ```toml
-mono_font = ""            # empty: JetBrains Mono when installed
+mono_font = ""            # empty: JetBrains Mono when installed, else the system's monospace font
 ui_font = ""              # empty: Inter or the system font, with a real bold
 editor_font_size = 14.0
 ```
 
 On Linux, bold text needs an interface font with a bold font file of its
 own: Devixar's graphics library draws a variable font (Adwaita Sans, the
-Noto Sans and Cantarell variable fonts) only at its regular weight. So with
-`ui_font` empty, Devixar uses Inter or the desktop's sans font only when it
-has such a bold, and otherwise the first installed of Cantarell, Open Sans,
-Noto Sans, Source Sans 3, Fira Sans, IBM Plex Sans, Roboto, Lato, Ubuntu,
-Liberation Sans and DejaVu Sans that has one. A font you set is used as it
-is.
+Noto Sans and Cantarell variable fonts) only at its regular weight. The
+interface font list marks the fonts without one "no bold". With `ui_font`
+empty, Devixar uses Inter or the desktop's sans font only when it has such a
+bold, and otherwise the first installed of Cantarell, Open Sans, Noto Sans,
+Source Sans 3, Fira Sans, IBM Plex Sans, Roboto, Lato, Ubuntu, Liberation
+Sans and DejaVu Sans that has one. A font you set is used as it is.
 
 These are all in [`settings.toml`](settings.md), or in Settings →
 Appearance. A theme and fonts can also be [imported](import.md) from

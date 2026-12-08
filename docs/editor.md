@@ -248,7 +248,9 @@ together, in every window. Click it for the parts: Devixar itself, each
 language server, each terminal tab with what runs in it (a coding agent, a
 dev server), and anything else, such as a debugger. Each program counts
 with the programs it started in turn. Restart Language Servers, in the same
-popup, gives back what a server has built up. The numbers are what the
+popup, gives back what a server has built up; a window left in the
+background stops its servers by itself after a while
+([Languages](languages.md#idle-windows)). The numbers are what the
 system calls resident memory, as `top` shows it; they update every few
 seconds while a Devixar window is in front, and a program started just now
 can take a little longer to be listed. Settings → Appearance → Status Bar

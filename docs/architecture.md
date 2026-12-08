@@ -38,6 +38,7 @@ Highlighting uses tree-sitter; the terminal uses alacritty's terminal engine.
 | `src/extensions.rs` | Extension loading |
 | `src/run_context.rs` | Test at the cursor, per language and test runner |
 | `src/themes.rs`, `assets/themes/` | UI theme, syntax color schemes, fonts |
+| `src/fonts.rs` | The installed fonts for the font settings: which have letters and which are monospace, read from the font files with `fontdb` |
 | `src/desktop.rs`, `assets/devixar.svg` | App launcher entry and icon (`devixar-light.svg` for light backgrounds) |
 | `src/app_root.rs` | Windows: what each shows (the start screen or a project), which window shows which project, opening new ones and what other starts hand over |
 | `src/instance.rs` | Running once: a second start hands its folders and files to the running Devixar over a socket |

@@ -20,7 +20,7 @@ settings.toml" in the Settings window):
 theme = "system"          # "system", "dark" or "light"
 ui_theme = "Devixar"      # the interface theme, yours from themes/
 syntax_theme = "Devixar"  # a family follows the mode; "Gruvbox Dark" is fixed
-mono_font = ""            # empty: JetBrains Mono when installed
+mono_font = ""            # an installed font's family name; empty: JetBrains Mono when installed
 ui_font = ""              # empty: Inter or the system font, with a real bold (themes.md)
 editor_font_size = 14.0
 terminal_font_size = 0.0  # 0: the editor's size
@@ -40,6 +40,7 @@ dlv_path = ""             # empty: dlv on PATH or in ~/go/bin
 check_for_updates = true  # see updates.md
 line_blame = true         # who changed the current line, in the status bar
 memory_indicator = true   # memory of Devixar and the programs it started, in the status bar
+idle_servers_minutes = 30 # a window in the background this long stops its language servers; 0: never
 schema_store = true       # YAML and JSON schemas from SchemaStore
 ollama_models_in_menu = true
 ollama_hosts = []         # Ollama on other computers, see ai-agents.md

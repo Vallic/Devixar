@@ -61,7 +61,7 @@ the Settings window lists the servers with their status too.
 | Language | Server | Install |
 | --- | --- | --- |
 | PHP | intelephense (or phpactor) | `npm install -g intelephense` |
-| JavaScript, TypeScript | typescript-language-server | `npm install -g typescript-language-server typescript` |
+| JavaScript, TypeScript | typescript-language-server, or TypeScript 7's own (`tsc --lsp`) | `npm install -g typescript-language-server typescript` |
 | Python | basedpyright (or pyright, pylsp) | `pipx install basedpyright` or `pip install --user basedpyright` |
 | Go | gopls | `go install golang.org/x/tools/gopls@latest` |
 | Rust | rust-analyzer | `rustup component add rust-analyzer` |
@@ -90,8 +90,29 @@ the Settings window lists the servers with their status too.
 | CMake | neocmakelsp | `cargo install neocmakelsp` |
 | Svelte | svelteserver | `npm install -g svelte-language-server` |
 
-Where a language lists more than one server, the first one found is used.
-An [extension](extensions.md) can add a server and put it first.
+Where a language lists more than one server, the first one found is used;
+if it will not start, the next one found is tried. An
+[extension](extensions.md) can add a server and put it first.
+
+typescript-language-server needs TypeScript's `tsserver`, which TypeScript 7
+no longer has. With TypeScript 7 installed, Devixar uses TypeScript's own
+language server instead (`tsc --lsp --stdio`), and the status bar shows
+`tsc`.
+
+bash-language-server is told to read shell files only (`.sh`, `.bash`,
+`.zsh`, `.ksh` and your [file associations](#file-associations) for Bash).
+On its own it reads `.inc` files too, which in a PHP project are PHP.
+
+A server that will not start is ended. When none of a language's servers
+starts, Notifications says why.
+
+### Idle windows
+
+A window left in the background for 30 minutes stops its language servers,
+and starts them again when you come back to it; its status bar says so
+meanwhile. They hold a lot of memory: rust-analyzer several gigabytes on a
+large project, intelephense about one on a Drupal site. Settings → Language
+Servers changes the time (`idle_servers_minutes`); 0 never stops them.
 
 intelephense is told about Drupal's PHP file types (`.module`, `.install`,
 `.theme`, …) and your [file associations](#file-associations), so they are

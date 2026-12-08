@@ -26,6 +26,7 @@ mod docs;
 mod editor;
 mod extensions;
 mod file_icons;
+mod fonts;
 mod frameworks;
 mod git;
 mod git_panel;

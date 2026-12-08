@@ -162,6 +162,8 @@ pub struct Server {
     pub utf16: AtomicBool,
     capabilities: Mutex<Option<lsp::ServerCapabilities>>,
     child: Mutex<Child>,
+    /// Set by [`Self::stop`]: an editor tab may hold the server for longer.
+    stopped: AtomicBool,
     stderr_tail: Arc<Mutex<Vec<String>>>,
     /// See [`ServerDef::wait_for_index`].
     wait_for_index: bool,
@@ -180,6 +182,11 @@ impl Server {
     /// project is closing, or its servers restart.
     fn stop(&self) {
         let _ = self.send_raw(&json!({"jsonrpc": "2.0", "method": "exit"}));
+        self.stopped.store(true, Ordering::SeqCst);
+        // Its input closes too. A launcher that only starts the real server
+        // (TypeScript's `tsc` on Windows) leaves that one behind when it is
+        // killed, and the real server ends when its input does.
+        let _ = self.outgoing.send(Vec::new());
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
             let _ = child.wait();
@@ -208,6 +215,10 @@ impl Server {
             .name(format!("lsp-write-{}", def.command))
             .spawn(move || {
                 for body in out_rx {
+                    // No message is empty: `stop` asks for the input to close.
+                    if body.is_empty() {
+                        break;
+                    }
                     let header = format!("Content-Length: {}\r\n\r\n", body.len());
                     if stdin.write_all(header.as_bytes()).is_err()
                         || stdin.write_all(&body).is_err()
@@ -264,6 +275,7 @@ impl Server {
                 utf16: AtomicBool::new(true),
                 capabilities: Mutex::default(),
                 child: Mutex::new(child),
+                stopped: AtomicBool::new(false),
                 stderr_tail,
                 wait_for_index: def.wait_for_index,
                 indexing: AtomicBool::new(false),
@@ -276,7 +288,29 @@ impl Server {
         self.child.lock().ok().map(|child| child.id())
     }
 
+    /// Asks the server to start work on `root`. One that refuses is ended:
+    /// its process would otherwise idle for as long as an editor tab held it,
+    /// out of the store's sight.
+    fn initialize(
+        self: &Arc<Self>,
+        root: &Path,
+    ) -> impl Future<Output = Result<lsp::InitializeResult>> + use<> {
+        let answer = self.request::<lsp::request::Initialize>(Self::initialize_params(root));
+        let server = self.clone();
+        async move {
+            let answer = answer.await;
+            if answer.is_err() {
+                server.stop();
+            }
+            answer
+        }
+    }
+
     fn send_raw(&self, message: &Value) -> Result<()> {
+        // Nothing reads a stopped server's answers: a request would wait forever.
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(anyhow!("language server is not running"));
+        }
         let body = serde_json::to_vec(message)?;
         self.outgoing
             .send(body)
@@ -284,7 +318,7 @@ impl Server {
     }
 
     pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::SeqCst)
+        self.ready.load(Ordering::SeqCst) && !self.stopped.load(Ordering::SeqCst)
     }
 
     /// Sends a request; the answer arrives on the returned future.
@@ -306,6 +340,9 @@ impl Server {
                     &json!({"jsonrpc": "2.0", "id": id, "method": R::METHOD, "params": params}),
                 )
             });
+        if sent.is_err() {
+            self.pending.lock().unwrap().remove(&id);
+        }
         async move {
             sent?;
             let value = rx.recv().await.map_err(|_| anyhow!("no response"))??;
@@ -321,6 +358,9 @@ impl Server {
             return;
         };
         let message = json!({"jsonrpc": "2.0", "method": N::METHOD, "params": params});
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
         if self.is_ready() {
             let _ = self.send_raw(&message);
         } else {
@@ -721,6 +761,12 @@ pub struct LspStore {
     servers: HashMap<String, ServerState>,
     /// Server command chosen for each language id, or why there is none.
     by_language: HashMap<String, Result<String, String>>,
+    /// The servers that would not start, with why: a language's next server
+    /// is tried instead, until the servers restart.
+    refused: HashMap<String, String>,
+    /// Stopped because the window was left in the background: no server
+    /// starts until [`Self::wake`].
+    asleep: bool,
     docs: HashMap<PathBuf, OpenDoc>,
     /// The Parameter Info being asked for.
     signature_task: Task<()>,
@@ -746,6 +792,8 @@ impl LspStore {
             root,
             servers: HashMap::new(),
             by_language: HashMap::new(),
+            refused: HashMap::new(),
+            asleep: false,
             docs: HashMap::new(),
             signature_task: Task::ready(()),
             raw_diagnostics: HashMap::new(),
@@ -771,6 +819,9 @@ impl LspStore {
 
     /// Short text for the status bar.
     pub fn server_label(&self, language: &str) -> Option<String> {
+        if self.asleep {
+            return Some("Language servers stopped (window idle)".into());
+        }
         match self.by_language.get(language)? {
             Ok(command) => Some(match self.servers.get(command)? {
                 ServerState::Starting(_) => format!("{command} (starting)"),
@@ -861,8 +912,21 @@ impl LspStore {
             }
             php["environment"] = json!({ "phpVersion": version });
         }
+        let bash = Languages::global(cx).get("bash");
+        let shell_files = shell_glob(
+            bash.iter()
+                .flat_map(|bash| bash.extensions.iter().map(String::as_str))
+                .chain(
+                    settings
+                        .file_associations
+                        .iter()
+                        .filter(|(_, l)| l.as_str() == "bash")
+                        .filter_map(|(pattern, _)| pattern.strip_prefix("*.")),
+                ),
+        );
         json!({
             "intelephense": php,
+            "bashIde": { "globPattern": shell_files },
             "yaml": yaml,
             "json": json_section,
             "http": { "proxyStrictSSL": true },
@@ -882,9 +946,36 @@ impl LspStore {
     pub fn restart_all(&mut self, cx: &mut Context<Self>) {
         self.stop_servers();
         self.by_language.clear();
+        self.refused.clear();
         self.docs.clear();
         self.progress.clear();
         self._tasks.clear();
+        cx.notify();
+    }
+
+    /// Stops the servers of a window left in the background, for the memory
+    /// they hold. Files that open meanwhile wait for [`Self::wake`].
+    pub fn sleep(&mut self, cx: &mut Context<Self>) {
+        if self.asleep {
+            return;
+        }
+        let running = self.server_processes().len();
+        self.restart_all(cx);
+        self.asleep = true;
+        log::info!(
+            "{}: stopped {running} language server(s), the window is idle",
+            self.root.display()
+        );
+    }
+
+    pub fn is_asleep(&self) -> bool {
+        self.asleep
+    }
+
+    /// Back in the window: servers start again as its files are opened on
+    /// them (the workspace does that next).
+    pub fn wake(&mut self, cx: &mut Context<Self>) {
+        self.asleep = false;
         cx.notify();
     }
 
@@ -903,56 +994,139 @@ impl LspStore {
         if language.servers.is_empty() {
             return None;
         }
-        let found = language
+        // The first installed server that starts. One that would not start
+        // earlier is passed over: TypeScript 7 has its own server, for one,
+        // and typescript-language-server does not work with it.
+        let installed: Vec<(ServerDef, PathBuf)> = language
             .servers
             .iter()
-            .find_map(|def| which(&def.command).map(|path| (def.clone(), path)));
-        let Some((def, program)) = found else {
-            self.by_language.insert(
-                language.id.clone(),
-                Err(format!(
-                    "not installed. {}",
-                    install_hint(&language.servers)
-                )),
-            );
-            let install = language
-                .servers
-                .iter()
-                .find_map(|s| s.installer().map(|i| (s.command.clone(), i.command)));
-            cx.emit(LspEvent::Missing {
-                language: language.display_name().to_string(),
-                install,
-                hint: install_hint(&language.servers),
-            });
-            cx.notify();
-            return None;
-        };
-        self.by_language
-            .insert(language.id.clone(), Ok(def.command.clone()));
-        if let Some(ServerState::Starting(s) | ServerState::Running(s)) =
-            self.servers.get(&def.command)
-        {
-            return Some(s.clone());
-        }
-        match Server::spawn(&def, &program, &self.root) {
-            Ok((server, incoming)) => {
-                self.servers
-                    .insert(def.command.clone(), ServerState::Starting(server.clone()));
-                self.start(server.clone(), def.command.clone(), incoming, cx);
-                cx.notify();
-                Some(server)
+            .filter_map(|def| which(&def.command).map(|path| (def.clone(), path)))
+            .collect();
+        for (def, program) in &installed {
+            if self.refused.contains_key(&def.command) {
+                continue;
             }
-            Err(err) => {
-                self.servers
-                    .insert(def.command.clone(), ServerState::Failed(format!("{err:#}")));
-                cx.emit(LspEvent::Failed {
-                    command: def.command.clone(),
-                    reason: format!("{err:#}"),
+            if let Some(ServerState::Starting(s) | ServerState::Running(s)) =
+                self.servers.get(&def.command)
+            {
+                let server = s.clone();
+                self.by_language
+                    .insert(language.id.clone(), Ok(def.command.clone()));
+                return Some(server);
+            }
+            match Server::spawn(def, program, &self.root) {
+                Ok((server, incoming)) => {
+                    self.by_language
+                        .insert(language.id.clone(), Ok(def.command.clone()));
+                    self.servers
+                        .insert(def.command.clone(), ServerState::Starting(server.clone()));
+                    self.start(server.clone(), def.command.clone(), incoming, cx);
+                    cx.notify();
+                    return Some(server);
+                }
+                Err(err) => {
+                    let reason = format!("{err:#}");
+                    log::info!("{} would not start: {reason}", def.command);
+                    self.servers
+                        .insert(def.command.clone(), ServerState::Failed(reason.clone()));
+                    self.refused.insert(def.command.clone(), reason);
+                }
+            }
+        }
+        // None did: say which is missing, or why the installed ones failed.
+        let tried: Vec<(&ServerDef, &str)> = installed
+            .iter()
+            .filter_map(|(def, _)| Some((def, self.refused.get(&def.command)?.as_str())))
+            .collect();
+        match no_server(&tried) {
+            NoServer::Missing => {
+                self.by_language.insert(
+                    language.id.clone(),
+                    Err(format!(
+                        "not installed. {}",
+                        install_hint(&language.servers)
+                    )),
+                );
+                let install = language
+                    .servers
+                    .iter()
+                    .find_map(|s| s.installer().map(|i| (s.command.clone(), i.command)));
+                cx.emit(LspEvent::Missing {
+                    language: language.display_name().to_string(),
+                    install,
+                    hint: install_hint(&language.servers),
                 });
-                cx.notify();
-                None
+            }
+            NoServer::Failed { command, reason } => {
+                self.by_language
+                    .insert(language.id.clone(), Ok(command.clone()));
+                cx.emit(LspEvent::Failed { command, reason });
             }
         }
+        cx.notify();
+        None
+    }
+
+    /// A server that would not start, or ended before it had: the files it
+    /// was to serve go to their language's next server, if there is one.
+    fn refused_to_start(&mut self, command: &str, reason: String, cx: &mut Context<Self>) {
+        if self.refused.contains_key(command) {
+            return;
+        }
+        log::info!("{command} would not start: {reason}");
+        self.servers
+            .insert(command.to_string(), ServerState::Failed(reason.clone()));
+        self.refused.insert(command.to_string(), reason);
+        self.progress.remove(command);
+        let languages: Vec<String> = self
+            .by_language
+            .iter()
+            .filter(|(_, choice)| choice.as_deref() == Ok(command))
+            .map(|(language, _)| language.clone())
+            .collect();
+        let waiting: Vec<PathBuf> = self
+            .docs
+            .iter()
+            .filter(|(_, doc)| doc.server == command)
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in &waiting {
+            self.docs.remove(path);
+        }
+        // The next server starts now (or the failure is reported), and the
+        // files open on it once this update is over: that needs the window.
+        for id in languages {
+            self.by_language.remove(&id);
+            if let Some(language) = Languages::global(cx).get(&id) {
+                self.server_for(&language, cx);
+            }
+        }
+        cx.notify();
+        let (Some(editor), Some(window)) =
+            (self.editor.as_ref().and_then(|e| e.upgrade()), self.window)
+        else {
+            return;
+        };
+        if waiting.is_empty() {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            _ = window.update(cx, |_, window, cx| {
+                let tabs: Vec<u64> = editor
+                    .read(cx)
+                    .tabs()
+                    .iter()
+                    .filter(|tab| waiting.contains(&tab.path))
+                    .map(|tab| tab.id)
+                    .collect();
+                _ = this.update(cx, |this, cx| {
+                    for id in tabs {
+                        this.did_open(&editor, id, window, cx);
+                    }
+                });
+            });
+        });
+        self._tasks.push(task);
     }
 
     fn start(
@@ -962,8 +1136,7 @@ impl LspStore {
         incoming: smol::channel::Receiver<Incoming>,
         cx: &mut Context<Self>,
     ) {
-        let init =
-            server.request::<lsp::request::Initialize>(Server::initialize_params(&self.root));
+        let init = server.initialize(&self.root);
         let init_server = server.clone();
         let init_command = command.clone();
         let init_task = cx.spawn(async move |this, cx| {
@@ -996,14 +1169,13 @@ impl LspStore {
                         );
                     }
                     Err(err) => {
-                        this.servers.insert(
-                            init_command.clone(),
-                            ServerState::Failed(format!("initialize: {err:#}")),
-                        );
-                        cx.emit(LspEvent::Failed {
-                            command: init_command.clone(),
-                            reason: format!("could not start: {err:#}"),
-                        });
+                        let said = init_server.stderr_tail.lock().unwrap().join("\n");
+                        let reason = if said.is_empty() {
+                            format!("could not start: {err:#}")
+                        } else {
+                            format!("could not start: {err:#}: {said}")
+                        };
+                        this.refused_to_start(&init_command, reason, cx);
                     }
                 }
                 cx.notify();
@@ -1037,6 +1209,12 @@ impl LspStore {
     ) {
         match message {
             Incoming::Exited => {
+                let ready = match self.servers.get(command) {
+                    // A server ended for refusing to start has said why already.
+                    Some(ServerState::Failed(_)) => return,
+                    Some(ServerState::Starting(_)) => false,
+                    _ => true,
+                };
                 let tail = server
                     .map(|s| s.stderr_tail.lock().unwrap().join("\n"))
                     .unwrap_or_default();
@@ -1045,6 +1223,11 @@ impl LspStore {
                 } else {
                     format!("exited: {tail}")
                 };
+                // Gone before it was ready: it would not start.
+                if !ready {
+                    self.refused_to_start(command, format!("could not start: {reason}"), cx);
+                    return;
+                }
                 self.servers
                     .insert(command.to_string(), ServerState::Failed(reason.clone()));
                 cx.emit(LspEvent::Failed {
@@ -1211,6 +1394,9 @@ impl LspStore {
     ) {
         self.editor = Some(editor.downgrade());
         self.window = Some(window.window_handle());
+        if self.asleep {
+            return;
+        }
         let Some(tab) = editor.read(cx).tab(tab_id) else {
             return;
         };
@@ -2214,6 +2400,55 @@ fn section(settings: &Value, name: Option<&str>) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// What to tell the user when none of a language's servers started.
+#[derive(Debug, PartialEq)]
+enum NoServer {
+    /// None is installed, or only ones that need not work everywhere: the
+    /// way to install one is what helps.
+    Missing,
+    /// The installed ones would not start.
+    Failed { command: String, reason: String },
+}
+
+/// `tried`: the installed servers in the language's order, each with why it
+/// would not start.
+fn no_server(tried: &[(&ServerDef, &str)]) -> NoServer {
+    let failed: Vec<&(&ServerDef, &str)> = tried.iter().filter(|(def, _)| !def.optional).collect();
+    match failed.as_slice() {
+        [] => NoServer::Missing,
+        [(def, reason)] => NoServer::Failed {
+            command: def.command.clone(),
+            reason: reason.to_string(),
+        },
+        several => NoServer::Failed {
+            command: several[several.len() - 1].0.command.clone(),
+            reason: several
+                .iter()
+                .map(|(def, reason)| format!("{}: {reason}", def.command))
+                .collect::<Vec<_>>()
+                .join("; "),
+        },
+    }
+}
+
+/// The files bash-language-server reads in the background, as its glob: the
+/// ones with these extensions. Its own choice takes `.inc` too, which in a
+/// PHP project is thousands of PHP files read as shell scripts.
+fn shell_glob<'a>(extensions: impl IntoIterator<Item = &'a str>) -> String {
+    let mut endings: Vec<String> = Vec::new();
+    for extension in extensions {
+        let plain = !extension.is_empty()
+            && extension
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        let ending = format!(".{extension}");
+        if plain && !endings.contains(&ending) {
+            endings.push(ending);
+        }
+    }
+    format!("**/*@({})", endings.join("|"))
+}
+
 fn install_hint(servers: &[ServerDef]) -> String {
     if let Some((server, installer)) = servers.iter().find_map(|s| s.installer().map(|i| (s, i))) {
         return if installer.downloads {
@@ -2957,8 +3192,122 @@ fn ranged_changes(
 mod tests {
     use super::{
         Incoming, Server, apply_text_edits, from_server_col, lsp, path_to_uri, ranged_changes,
-        to_server_col, uri_to_path,
+        shell_glob, to_server_col, uri_to_path,
     };
+
+    /// typescript-language-server answers `initialize` with an error when it
+    /// finds no TypeScript it can use, and then stays running.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_refuses_to_start_is_ended() {
+        // Waits for the request's first line, refuses it, and stays.
+        let refuse = r#"read -r _; body='{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"no TypeScript"}}'; printf 'Content-Length: %s\r\n\r\n%s' "${#body}" "$body"; exec sleep 600"#;
+        let def = crate::languages::ServerDef {
+            command: "sh".into(),
+            args: vec!["-c".into(), refuse.into()],
+            ..Default::default()
+        };
+        let (server, incoming) =
+            Server::spawn(&def, std::path::Path::new("sh"), &std::env::temp_dir()).unwrap();
+        let error = smol::block_on(server.initialize(&std::env::temp_dir())).unwrap_err();
+        assert!(format!("{error:#}").contains("no TypeScript"), "{error:#}");
+        assert!(server.child.lock().unwrap().try_wait().unwrap().is_some());
+        // The store hears that it ended, as for a server that crashes.
+        assert!(matches!(
+            smol::block_on(incoming.recv()),
+            Ok(Incoming::Exited)
+        ));
+    }
+
+    #[test]
+    fn what_is_said_when_no_server_started() {
+        use super::{NoServer, no_server};
+        let def = |command: &str, optional: bool| crate::languages::ServerDef {
+            command: command.into(),
+            optional,
+            ..Default::default()
+        };
+        let (wrapper, own) = (def("typescript-language-server", false), def("tsc", true));
+        // Nothing installed.
+        assert_eq!(no_server(&[]), NoServer::Missing);
+        // Only an older TypeScript, whose `tsc` is no language server: the
+        // advice is to install one, not that tsc failed.
+        assert_eq!(
+            no_server(&[(&own, "could not start: exited")]),
+            NoServer::Missing
+        );
+        assert_eq!(
+            no_server(&[(&wrapper, "no TypeScript"), (&own, "exited")]),
+            NoServer::Failed {
+                command: "typescript-language-server".into(),
+                reason: "no TypeScript".into()
+            }
+        );
+        let (first, second) = (def("basedpyright", false), def("pyright", false));
+        assert_eq!(
+            no_server(&[(&first, "no Python"), (&second, "broken")]),
+            NoServer::Failed {
+                command: "pyright".into(),
+                reason: "basedpyright: no Python; pyright: broken".into()
+            }
+        );
+    }
+
+    /// A stopped server's input closes, so a real server behind a launcher
+    /// ends too.
+    #[cfg(unix)]
+    #[test]
+    fn stopping_a_server_closes_its_input() {
+        // The launcher starts a second program that reads the same input
+        // until it ends, and waits for it: as `tsc` does on Windows.
+        let marker = |what: &str| {
+            std::env::temp_dir().join(format!("devixar-lsp-test-{}-{what}", std::process::id()))
+        };
+        let (started, ended) = (marker("started"), marker("ended"));
+        let _ = std::fs::remove_file(&started);
+        let _ = std::fs::remove_file(&ended);
+        let launch = format!(
+            "exec 3<&0; (echo 1 > '{}'; cat <&3 >/dev/null; echo 1 > '{}') & wait",
+            started.display(),
+            ended.display()
+        );
+        let def = crate::languages::ServerDef {
+            command: "sh".into(),
+            args: vec!["-c".into(), launch],
+            ..Default::default()
+        };
+        let (server, _incoming) =
+            Server::spawn(&def, std::path::Path::new("sh"), &std::env::temp_dir()).unwrap();
+        // An editor tab still holds the server, as after a project's servers stop.
+        let held_elsewhere = server.clone();
+        let appears = |file: &std::path::Path| {
+            (0..150).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                file.exists()
+            })
+        };
+        assert!(appears(&started), "the launcher did not start its program");
+        assert!(!ended.exists());
+        server.stop();
+        let done = appears(&ended);
+        let _ = std::fs::remove_file(&started);
+        let _ = std::fs::remove_file(&ended);
+        assert!(done, "the program behind the launcher is still running");
+        drop(held_elsewhere);
+    }
+
+    #[test]
+    fn the_bash_server_reads_shell_files_only() {
+        assert_eq!(
+            shell_glob(["sh", "bash", "zsh", "ksh", "sh"]),
+            "**/*@(.sh|.bash|.zsh|.ksh)"
+        );
+        // Associations are globs; one that is more than an extension is left out.
+        assert_eq!(
+            shell_glob(["sh", "{a,b}", "", "env.sh"]),
+            "**/*@(.sh|.env.sh)"
+        );
+    }
 
     /// A project that closes ends its servers even while an editor tab's
     /// providers still hold them.
