@@ -82,16 +82,18 @@ globset = "0.4"
 roxmltree = "0.21"
 # Grammars GPUI Kit does not bundle; registered in src/grammars.rs.
 tree-sitter-xml = "0.7"
-# Vendored: the published crate's build script passes a flag MSVC rejects.
-tree-sitter-scss = { path = "crates/tree-sitter-scss" }
+# Pinned to a commit: the release on crates.io (1.0.0) passes a compiler flag
+# MSVC rejects, fixed upstream since.
+tree-sitter-scss = { git = "https://github.com/tree-sitter-grammars/tree-sitter-scss", rev = "5da5ba71a558b007b352c505bfcd9095ae337022" }
 tree-sitter-hcl = "1.1"
 # Not on crates.io; pinned to a commit.
 tree-sitter-twig = { git = "https://github.com/gbprod/tree-sitter-twig", rev = "2208d2a3c3ee7ef378e97df2e51c18feb7ee9dfc" }
 tree-sitter-vcl = "0.4"
 tree-sitter-nginx = "1"
 tree-sitter-ini = "1.4"
-# Vendored: the published crate needs an older tree-sitter.
-tree-sitter-dockerfile = { path = "crates/tree-sitter-dockerfile" }
+# camdencheek/tree-sitter-dockerfile, regenerated: its own crate needs
+# tree-sitter 0.24, and Cargo allows only one tree-sitter in a build.
+arborium-dockerfile = "2.18"
 ureq = "3"
 minisign-verify = "0.3"
 # Memory of Devixar and the programs it started (src/memory.rs).

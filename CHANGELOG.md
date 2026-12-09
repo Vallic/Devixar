@@ -28,8 +28,22 @@ does the app when it offers the update (docs/releasing.md).
 - Settings → Language Servers: a button beside Install copies the install
   command.
 
+### Changed
+
+- SCSS uses [Some Sass](https://github.com/wkillerud/some-sass)
+  (`some-sass-language-server`) first: it follows `@use`, `@forward` and
+  `@import` across the project, for completions, go to definition, find
+  references and rename. vscode-css-language-server is used where it is not
+  installed. Indented `.sass` files are their own language, Sass, sent to
+  Some Sass as such.
+- The SCSS grammar is upstream's current one, and Dockerfile's comes from
+  crates.io (`arborium-dockerfile`): neither is kept in this repository any
+  more.
+
 ### Fixed
 
+- Go to Declaration (Ctrl+B, or Ctrl+click) to a definition in another file
+  closed Devixar (since 0.1.4).
 - Enter in a Settings text field (a coding agent, a file association, an
   Ollama host, a language's docsets) closed Settings after adding it.
 - The Agent tool window did not list Claude Code (or Codex) unless Zed's

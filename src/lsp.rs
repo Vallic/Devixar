@@ -1271,6 +1271,9 @@ impl LspStore {
             "yaml": yaml,
             "json": json_section,
             "http": { "proxyStrictSSL": true },
+            // Some Sass reads this section as an object: null stops its
+            // first scan of the project. Empty means its defaults.
+            "somesass": {},
             // It keeps watching the files itself, also those outside the
             // project (path dependencies), which Devixar does not watch.
             "rust-analyzer": { "files": { "watcher": "server" } },
@@ -2047,11 +2050,19 @@ impl LspStore {
                     return false;
                 }
                 let selection = params.selection.map(|s| s.start).unwrap_or_default();
-                editor
-                    .update(cx, |editor, cx| {
+                if editor.upgrade().is_none() {
+                    return false;
+                }
+                // Called while the editor's input is being updated: opening
+                // the file reads that input (the place to go back to), so it
+                // waits until the update is over.
+                let editor = editor.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = editor.update(cx, |editor, cx| {
                         editor.open_at(&target, selection.line, selection.character, window, cx);
-                    })
-                    .is_ok()
+                    });
+                });
+                true
             }));
         });
         let _ = window;

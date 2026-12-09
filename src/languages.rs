@@ -682,5 +682,6 @@ mod association_tests {
         assert_eq!(id("/p/theme/templates/page.html").as_deref(), Some("php"));
         assert_eq!(id("/p/other/page.html").as_deref(), Some("html"));
         assert_eq!(id("/p/style.scss").as_deref(), Some("scss"));
+        assert_eq!(id("/p/style.sass").as_deref(), Some("sass"));
     }
 }

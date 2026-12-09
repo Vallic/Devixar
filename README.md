@@ -124,7 +124,7 @@ More in [Getting started](docs/getting-started.md).
 ## License
 
 Devixar is licensed under GPL-3.0-or-later; see [LICENSE](LICENSE). Bundled
-third-party parts keep their own licenses: `crates/tree-sitter-dockerfile`
-and the highlight queries in `assets/grammars` are MIT. The Vallic Cloud,
+third-party parts keep their own licenses: the highlight queries in
+`assets/grammars` are MIT. The Vallic Cloud,
 MorphGate and Photos.sh logos in `site/static/logos` are their owners'
 trademarks, not covered by the GPL.

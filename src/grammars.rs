@@ -89,9 +89,9 @@ fn configs() -> Vec<(&'static str, LanguageConfig)> {
             "dockerfile",
             LanguageConfig::new(
                 "dockerfile",
-                tree_sitter_dockerfile::LANGUAGE.into(),
+                arborium_dockerfile::language().into(),
                 vec!["bash".into()],
-                tree_sitter_dockerfile::HIGHLIGHTS_QUERY,
+                arborium_dockerfile::HIGHLIGHTS_QUERY,
                 DOCKERFILE_INJECTIONS,
                 "",
             ),
@@ -160,12 +160,13 @@ pub(crate) mod tests {
     /// The grammars parse real files without errors.
     #[test]
     fn parses_samples() {
-        let samples: [(&str, tree_sitter::Language, &str); 5] = [
+        let samples: [(&str, tree_sitter::Language, &str); 6] = [
+            ("scss", tree_sitter_scss::language(), SCSS_SAMPLE),
             ("twig", tree_sitter_twig::LANGUAGE.into(), TWIG_SAMPLE),
             ("vcl", tree_sitter_vcl::LANGUAGE.into(), VCL_SAMPLE),
             (
                 "dockerfile",
-                tree_sitter_dockerfile::LANGUAGE.into(),
+                arborium_dockerfile::language().into(),
                 DOCKERFILE_SAMPLE,
             ),
             ("nginx", tree_sitter_nginx::LANGUAGE.into(), NGINX_SAMPLE),
@@ -195,6 +196,31 @@ COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
 WORKDIR /app
 EXPOSE 9000
 CMD ["php-fpm"]
+"#;
+
+    pub(crate) const SCSS_SAMPLE: &str = r#"@use "sass:math";
+@import "variables";
+
+$gutter: 1rem;
+%button-base { padding: 0.5rem 1rem; }
+
+@mixin respond($size) {
+  @media (min-width: map-get($breakpoints, $size)) { @content; }
+}
+
+@function rem($px) { @return math.div($px, 16px) * 1rem; }
+
+.card {
+  margin: rem(24px) auto;
+  color: rgba(#000, 0.8) !important;
+  &:hover, &.is-active { color: darken($primary, 10%); }
+  &__title { font-size: $size * 1.2; }
+  @include respond(large) { width: calc(100% - 2rem); }
+  @each $name, $value in $sizes {
+    .w-#{$name} { max-width: $value; }
+  }
+  @if $theme == dark { background: #111; } @else { background: white; }
+}
 "#;
 
     pub(crate) const NGINX_SAMPLE: &str = r#"server {

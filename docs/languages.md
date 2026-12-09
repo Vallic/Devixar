@@ -4,7 +4,7 @@
 
 Highlighting uses tree-sitter. Supported: PHP, JavaScript, TypeScript/TSX,
 Python, Go, Rust, Java, Kotlin, Swift, C, C++, C#, Ruby (and ERB), Bash, SQL,
-CSS, SCSS, HTML, Twig (with the HTML around its tags), XML, JSON, YAML, TOML,
+CSS, SCSS, Sass, HTML, Twig (with the HTML around its tags), XML, JSON, YAML, TOML,
 Markdown, Terraform/HCL, VCL (Varnish), Lua, Zig, Scala, Elixir, GraphQL,
 Protobuf, Svelte, CMake, Makefile, Dockerfile/Containerfile (with the shell
 in `RUN`), nginx, INI (php.ini, systemd units, Podman Quadlet files), `.env`
@@ -77,7 +77,7 @@ the Settings window lists the servers with their status too.
 | Java | jdtls | `brew install jdtls`, or unpack a [milestone](https://download.eclipse.org/jdtls/milestones/) and put `bin/jdtls` on `PATH` (Java 21+) |
 | Kotlin | kotlin-lsp (or kotlin-language-server) | `brew install JetBrains/utils/kotlin-lsp`, or the [releases](https://github.com/Kotlin/kotlin-lsp/releases) |
 | Swift | sourcekit-lsp | comes with the [Swift toolchain](https://www.swift.org/install/) |
-| SCSS | vscode-css-language-server | `npm install -g vscode-langservers-extracted` |
+| SCSS, Sass | some-sass-language-server (SCSS also vscode-css-language-server) | `npm install -g some-sass-language-server` (Node.js 20+) |
 | Twig | twiggy-language-server | `npm install -g twiggy-language-server` |
 | Dockerfile | docker-langserver | `npm install -g dockerfile-language-server-nodejs` |
 | nginx | nginx-language-server | `pipx install nginx-language-server` |
