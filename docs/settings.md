@@ -98,7 +98,7 @@ folders are elsewhere:
 
 | What | Linux | macOS | Windows |
 | --- | --- | --- | --- |
-| `settings.toml`, `keymap.toml`, `themes/`, `extensions/` | `~/.config/devixar/` | `~/Library/Application Support/devixar/` | `%APPDATA%\devixar\` |
+| `settings.toml`, `keymap.toml`, `trusted.toml`, `themes/`, `extensions/` | `~/.config/devixar/` | `~/Library/Application Support/devixar/` | `%APPDATA%\devixar\` |
 | Docsets, local history, sessions, downloaded language servers | `~/.local/share/devixar/` | `~/Library/Application Support/devixar/` | `%APPDATA%\devixar\` |
 
 On Linux, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` move them.

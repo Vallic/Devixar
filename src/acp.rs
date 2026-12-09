@@ -39,13 +39,21 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 
 /// Agents known to speak ACP: name, executable, command that starts it so.
 /// Claude Code and Codex need their adapters (npm's
-/// `@agentclientprotocol/claude-agent-acp`, `@zed-industries/codex-acp`).
+/// `@agentclientprotocol/claude-agent-acp` and `@agentclientprotocol/codex-acp`):
+/// an adapter installed is used, else npx runs it where Claude Code or Codex
+/// is installed. The first entry of a name that is found wins.
 pub const KNOWN: &[(&str, &str, &str)] = &[
     ("Antigravity", "agy", "agy acp"),
     ("Gemini CLI", "gemini", "gemini --acp"),
     ("Claude Code", "claude-agent-acp", "claude-agent-acp"),
     ("Claude Code", "claude-code-acp", "claude-code-acp"),
+    (
+        "Claude Code",
+        "claude",
+        "npx -y @agentclientprotocol/claude-agent-acp",
+    ),
     ("Codex", "codex-acp", "codex-acp"),
+    ("Codex", "codex", "npx -y @agentclientprotocol/codex-acp"),
     ("OpenCode", "opencode", "opencode acp"),
     ("Kimi Code", "kimi", "kimi acp"),
 ];
@@ -72,7 +80,13 @@ fn agents_with(custom: &BTreeMap<String, String>, found: impl Fn(&str) -> bool) 
         if custom.contains_key(*name) || list.iter().any(|a| a.name == *name) {
             continue;
         }
-        if found(executable) {
+        // The command's own program must be there too: npx for an adapter
+        // that is not installed.
+        let program = crate::platform::split_words(command)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        if found(executable) && found(&program) {
             list.push(AgentDef {
                 name: name.to_string(),
                 command: command.to_string(),
@@ -235,7 +249,7 @@ impl Connection {
                 command.env("PATH", joined);
             }
         }
-        no_console_window(&mut command);
+        crate::platform::no_console_window(&mut command);
         let mut child = command
             .spawn()
             .with_context(|| format!("starting {}", agent.command))?;
@@ -399,16 +413,6 @@ impl Drop for Connection {
         self.stop();
     }
 }
-
-#[cfg(windows)]
-fn no_console_window(command: &mut Command) {
-    use std::os::windows::process::CommandExt as _;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    command.creation_flags(CREATE_NO_WINDOW);
-}
-
-#[cfg(not(windows))]
-fn no_console_window(_: &mut Command) {}
 
 fn dispatch(
     message: Value,
@@ -911,7 +915,7 @@ mod tests {
             ("Mine".to_string(), "my-agent --acp".to_string()),
             ("Empty".to_string(), " ".to_string()),
         ]);
-        let found = |exe: &str| matches!(exe, "agy" | "gemini" | "claude-code-acp");
+        let found = |exe: &str| matches!(exe, "agy" | "gemini" | "claude-code-acp" | "codex");
         let list = agents_with(&custom, found);
         let names: Vec<(&str, &str)> = list
             .iter()
@@ -924,6 +928,24 @@ mod tests {
                 ("Claude Code", "claude-code-acp"),
                 ("Gemini CLI", "gemini --acp -m pro"),
                 ("Mine", "my-agent --acp"),
+            ],
+            "Codex without its adapter needs npx"
+        );
+    }
+
+    #[test]
+    fn runs_an_adapter_with_npx_where_it_is_not_installed() {
+        let found = |exe: &str| matches!(exe, "claude" | "claude-agent-acp" | "codex" | "npx");
+        let list = agents_with(&BTreeMap::new(), found);
+        let names: Vec<(&str, &str)> = list
+            .iter()
+            .map(|a| (a.name.as_str(), a.command.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("Claude Code", "claude-agent-acp"),
+                ("Codex", "npx -y @agentclientprotocol/codex-acp"),
             ]
         );
     }

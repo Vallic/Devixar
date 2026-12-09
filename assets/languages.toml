@@ -367,13 +367,31 @@ lsp_language_id = "dotenv"
 id = "scss"
 name = "SCSS"
 grammar = "scss"
-extensions = ["scss", "sass"]
+extensions = ["scss"]
 line_comment = "//"
 block_comment = ["/*", "*/"]
 lsp_language_id = "scss"
 docsets = ["sass", "css"]
+# Some Sass follows @use, @forward and @import across the project; VS Code's
+# CSS server sees one file at a time.
 servers = [
+    { command = "some-sass-language-server", args = ["--stdio"], install = "npm install -g some-sass-language-server" },
     { command = "vscode-css-language-server", args = ["--stdio"], install = "npm install -g vscode-langservers-extracted" },
+]
+
+# The indented syntax, without braces and semicolons. Highlighted with the
+# SCSS grammar, which has no other; Some Sass is the server that reads it.
+[[language]]
+id = "sass"
+name = "Sass"
+grammar = "scss"
+extensions = ["sass"]
+line_comment = "//"
+block_comment = ["/*", "*/"]
+lsp_language_id = "sass"
+docsets = ["sass", "css"]
+servers = [
+    { command = "some-sass-language-server", args = ["--stdio"], install = "npm install -g some-sass-language-server" },
 ]
 
 [[language]]

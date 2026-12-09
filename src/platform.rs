@@ -9,6 +9,17 @@ use std::process::Command;
 #[cfg(unix)]
 use std::time::Duration;
 
+/// A program started in the background opens no console window on Windows.
+#[cfg(windows)]
+pub fn no_console_window(command: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+pub fn no_console_window(_: &mut std::process::Command) {}
+
 /// The command that opens a URL, for a terminal task.
 pub fn open_command() -> &'static str {
     if cfg!(target_os = "macos") {

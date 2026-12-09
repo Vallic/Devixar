@@ -181,7 +181,9 @@ pub fn init(cx: &mut App) {
 }
 
 mod agent;
+mod hooks;
 mod ide;
+mod trust;
 
 type MenuAction = Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
 
@@ -236,6 +238,13 @@ pub struct Workspace {
     /// When saves after typing pauses last went to the local history, per
     /// file: those record at most every few minutes.
     idle_history: std::collections::HashMap<PathBuf, Instant>,
+    /// The extensions' hooks, and when each last ran.
+    hooks: crate::hooks::Hooks,
+    /// The extensions' status bar items, and the tasks that run them.
+    status_items: Vec<hooks::StatusItem>,
+    status_tasks: Vec<Task<()>>,
+    /// In a trusted folder ([`crate::trust`]); else restricted mode.
+    trusted: bool,
     lsp: Entity<LspStore>,
     /// Runs out when the window has been in the background for long enough
     /// to stop its language servers.
@@ -629,6 +638,7 @@ impl Workspace {
                 // Back from the terminal or another app: git may have moved on.
                 if window.is_window_active() {
                     this.refresh_git(cx);
+                    this.fire_hooks(crate::hooks::Event::Focus, None, cx);
                 } else {
                     // Nobody is looking: the moment to tidy up.
                     crate::memory::hand_back_soon(cx);
@@ -708,6 +718,9 @@ impl Workspace {
             },
         ));
         subscriptions.push(cx.observe_global_in::<Settings>(window, Self::apply_settings));
+        subscriptions.push(
+            cx.observe_global_in::<crate::extensions::Extensions>(window, Self::extensions_changed),
+        );
 
         let mut this = Self {
             root: root.clone(),
@@ -724,6 +737,10 @@ impl Workspace {
             containers,
             frameworks: Vec::new(),
             idle_history: Default::default(),
+            hooks: crate::hooks::Hooks::new(&crate::extensions::Extensions::global(cx).hooks),
+            trusted: crate::trust::is_trusted(&root),
+            status_items: Vec::new(),
+            status_tasks: Vec::new(),
             lsp,
             idle_servers: Task::ready(()),
             git_panel,
@@ -759,6 +776,13 @@ impl Workspace {
             ide: Default::default(),
             _subscriptions: subscriptions,
         };
+
+        this.start_status_items(cx);
+        if !this.trusted {
+            cx.defer_in(window, |this, window, cx| {
+                this.ask_trust(true, None, window, cx)
+            });
+        }
 
         // A window that opens behind others is idle from the start.
         cx.defer_in(window, |this, window, cx| {
@@ -1707,6 +1731,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.allowed("Git", window, cx) {
+            return;
+        }
         self.editor.update(cx, |editor, cx| {
             editor.autosave(crate::editor::SaveKind::Auto, window, cx)
         });
@@ -2191,6 +2218,9 @@ impl Workspace {
     /// Shift+F9: the Go test or program at the cursor with Delve, or the
     /// PHP file or test with Xdebug.
     fn on_debug(&mut self, _: &debugger::Debug, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.allowed("Debugging", window, cx) {
+            return;
+        }
         let Some((file, language, text, cursor)) = self.active_context(cx) else {
             window.push_notification("Open a Go or PHP file to debug.", cx);
             return;
@@ -2520,6 +2550,7 @@ impl Workspace {
     ) {
         match event {
             EditorPaneEvent::ActiveChanged => {
+                self.fire_hooks(crate::hooks::Event::Focus, None, cx);
                 self.active_changed(window, cx);
                 self.selection_changed(window, cx);
                 if Settings::global(cx).select_opened_file
@@ -2537,6 +2568,7 @@ impl Workspace {
             EditorPaneEvent::SaveAs(id) => self.save_as(*id, window, cx),
             EditorPaneEvent::Opened(id) => {
                 let id = *id;
+                self.fire_hooks(crate::hooks::Event::Open, Some(id), cx);
                 let editor = self.editor.clone();
                 self.lsp
                     .update(cx, |lsp, cx| lsp.did_open(&editor, id, window, cx));
@@ -2548,12 +2580,14 @@ impl Workspace {
             }
             EditorPaneEvent::Changed(id, edits) => {
                 let id = *id;
+                self.fire_hooks(crate::hooks::Event::Edit, Some(id), cx);
                 let editor = self.editor.clone();
                 self.lsp
                     .update(cx, |lsp, cx| lsp.did_change(&editor, id, edits, cx));
             }
             EditorPaneEvent::CaretMoved(id) => {
                 let id = *id;
+                self.fire_hooks(crate::hooks::Event::Caret, Some(id), cx);
                 let editor = self.editor.clone();
                 self.lsp
                     .update(cx, |lsp, cx| lsp.signature_help(&editor, id, false, cx));
@@ -2561,6 +2595,7 @@ impl Workspace {
             EditorPaneEvent::SelectionChanged => self.selection_changed(window, cx),
             EditorPaneEvent::Saved(id, kind) => {
                 let (id, kind) = (*id, *kind);
+                self.fire_hooks(crate::hooks::Event::Save, Some(id), cx);
                 let editor = self.editor.clone();
                 self.lsp.update(cx, |lsp, cx| lsp.did_save(&editor, id, cx));
                 if let Some(path) = self.tab_path(id, cx) {
@@ -3422,6 +3457,9 @@ impl Workspace {
     // ------------------------------------------------------------ tasks
 
     pub fn run_task(&mut self, task: TaskDef, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.allowed("Running a task", window, cx) {
+            return;
+        }
         // Save before running.
         self.editor.update(cx, |editor, cx| {
             editor.autosave(crate::editor::SaveKind::Auto, window, cx)
@@ -4812,6 +4850,12 @@ impl Workspace {
                 let path = Settings::ensure_file();
                 self.open_file(&path, window, cx);
             }
+            "trust-project" if self.trusted => {
+                self.message = Some("This project is trusted (Settings → Trusted Projects)".into());
+                cx.notify();
+            }
+            "trust-project" => self.ask_trust(false, None, window, cx),
+            "trusted-projects" => self.open_settings_at(Page::TrustedProjects, window, cx),
             "lsp-restart" => {
                 // An idle window's servers stay stopped (Restart from the
                 // memory window reaches every window).
@@ -5039,20 +5083,28 @@ impl Workspace {
         if !problems.is_empty() {
             window.push_notification(format!("File associations: {}", problems.join("; ")), cx);
         }
-        let retyped = self.editor.update(cx, |editor, cx| {
+        self.editor.update(cx, |editor, cx| {
             editor.apply_settings(&settings, window, cx);
-            editor.update_languages(cx)
         });
-        // Files whose language changed go to that language's server.
+        self.retype_files(window, cx);
+        self.project.update(cx, |project, cx| {
+            project.set_compact(settings.compact_folders, cx)
+        });
+        cx.notify();
+    }
+
+    /// The open files' languages again, after languages changed (file
+    /// associations, extensions): those whose language changed go to that
+    /// language's server.
+    fn retype_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let retyped = self
+            .editor
+            .update(cx, |editor, cx| editor.update_languages(cx));
         let editor = self.editor.clone();
         for id in retyped {
             self.lsp
                 .update(cx, |lsp, cx| lsp.did_open(&editor, id, window, cx));
         }
-        self.project.update(cx, |project, cx| {
-            project.set_compact(settings.compact_folders, cx)
-        });
-        cx.notify();
     }
 
     fn on_toggle_project(
@@ -5428,6 +5480,16 @@ impl Workspace {
         };
         let (state, path, style) = (tab.state.clone(), tab.path.clone(), tab.style.clone());
         if let Some(formatter) = style.formatter.clone().filter(|f| !f.trim().is_empty()) {
+            // The command comes from the code style, maybe the project's own:
+            // saved as it is, without asking on every Ctrl+S.
+            if !self.trusted {
+                self.editor
+                    .update(cx, |pane, cx| pane.save_id(id, window, cx));
+                self.message =
+                    Some("Saved without the formatter: the project is in restricted mode".into());
+                cx.notify();
+                return;
+            }
             self.run_formatter(formatter, path, window, cx);
             return;
         }
@@ -5457,6 +5519,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.allowed("Formatting with a formatter command", window, cx) {
+            return;
+        }
         self.editor
             .update(cx, |editor, cx| editor.save_active(window, cx));
         let root = crate::code_style::project_root(&path, &self.root);
@@ -5996,6 +6061,7 @@ impl Workspace {
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let restricted = self.restricted_status(cx);
         let theme = cx.theme();
         let mut right = h_flex().gap_3();
         let mut blame_note: Option<(String, String)> = None;
@@ -6165,6 +6231,8 @@ impl Workspace {
                     )
                 });
         }
+        right = right.children(restricted);
+        right = right.children(self.status_item_elements(cx));
         let update = match crate::update::Updater::status(cx) {
             crate::update::Status::Available(release) => {
                 Some(format!("Update to {}", release.version))
@@ -7084,6 +7152,8 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("docs-settings", "Documentation: Settings", ""),
     ("lsp-status", "Language Servers: Status", ""),
     ("lsp-restart", "Language Servers: Restart", ""),
+    ("trust-project", "Trust Project…", ""),
+    ("trusted-projects", "Trusted Projects", ""),
     ("extensions", "Extensions", ""),
     ("extensions-folder", "Open Extensions Folder", ""),
     ("refresh-tree", "Reload Project Tree", ""),

@@ -141,6 +141,8 @@ pub struct Settings {
     pub acp_agents: std::collections::BTreeMap<String, String>,
     /// The agent the Agent tool window starts: the one picked there last.
     pub acp_agent: String,
+    /// Extensions turned off in Settings → Extensions, by folder name.
+    pub disabled_extensions: Vec<String>,
     /// List the local Ollama models in the + menu.
     pub ollama_models_in_menu: bool,
     /// Claude Code started in this window's terminals (or connected with
@@ -216,6 +218,7 @@ impl Default for Settings {
             agents: Default::default(),
             acp_agents: Default::default(),
             acp_agent: String::new(),
+            disabled_extensions: Vec::new(),
             ollama_models_in_menu: true,
             claude_code_ide: true,
             gemini_cli_ide: true,

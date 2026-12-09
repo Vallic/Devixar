@@ -11,6 +11,7 @@ Highlighting uses tree-sitter; the terminal uses alacritty's terminal engine.
 | `src/workspace.rs` | Main window: layout, tool windows, actions, keymap, file watching |
 | `src/workspace/ide.rs` | The window's side of the coding agents' connections (Claude Code, Gemini CLI): their tool calls, proposed changes with Accept/Reject, selection and open-file updates |
 | `src/workspace/agent.rs` | The window's side of the Agent tool window: files read and written through the editor, its changes shown over the editor |
+| `src/workspace/hooks.rs` | The window's side of extension hooks and status bar items: hooks run on the editor's events, status items' output in the status bar |
 | `src/editor/` | Editor tabs, loading and saving, line operations (`edit_ops.rs`); the split editor (`groups.rs`); the find bar (`find.rs`); Home, Backspace and Enter (`caret.rs`); matching brackets and the word at the caret (`scan.rs`); selecting occurrences and by syntax (`select.rs`); changed-line marks and Rollback Lines (`changes.rs`); encodings (`encoding.rs`), a tab's encoding, line endings and language (`properties.rs`); tab titles and references (`titles.rs`); images (`image_view.rs`) |
 | `src/project_panel.rs` | Project tree |
 | `src/terminal/` | Terminal emulator view, PTY backend, tabs; keys as xterm and kitty keyboard protocol codes (`keys.rs`); links in the output and what they open (`links.rs`); find in the output (`find.rs`) |
@@ -46,6 +47,8 @@ Highlighting uses tree-sitter; the terminal uses alacritty's terminal engine.
 | `src/git.rs`, `src/git_panel.rs` | Branches, status and log through `git`; the Git tool window |
 | `src/languages.rs`, `assets/languages.toml` | Language definitions |
 | `src/extensions.rs` | Extension loading |
+| `src/trust.rs`, `src/workspace/trust.rs` | Trusted projects: the list, the trust prompt, restricted mode in a window |
+| `src/hooks.rs` | Extension hooks and status bar items: their definitions, placeholders, throttling, running a command with a timeout |
 | `src/run_context.rs` | Test at the cursor, per language and test runner |
 | `src/themes.rs`, `assets/themes/` | UI theme, syntax color schemes, fonts |
 | `src/fonts.rs` | The installed fonts for the font settings: which have letters and which are monospace, read from the font files with `fontdb` |

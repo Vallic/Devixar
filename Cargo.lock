@@ -345,6 +345,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
+name = "arborium-dockerfile"
+version = "2.18.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54f567b2f106cea694126516b8ad20d44cddc40df8c16c77acf61ada303bfd9e"
+dependencies = [
+ "arborium-sysroot",
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "arborium-sysroot"
+version = "2.18.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ddd9d120dd5df8b918cd96676a88f1233a66f10687d415b69f70b3396acddddf"
+dependencies = [
+ "cc",
+ "dlmalloc",
+]
+
+[[package]]
 name = "arc-swap"
 version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1394,10 +1415,11 @@ dependencies = [
 
 [[package]]
 name = "devixar"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
+ "arborium-dockerfile",
  "dirs 6.0.0",
  "dunce",
  "encoding_rs",
@@ -1426,7 +1448,6 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "toml_edit 0.25.21+spec-1.1.0",
  "tree-sitter",
- "tree-sitter-dockerfile",
  "tree-sitter-hcl",
  "tree-sitter-ini",
  "tree-sitter-nginx",
@@ -1539,6 +1560,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
  "libloading",
+]
+
+[[package]]
+name = "dlmalloc"
+version = "0.2.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad5208a115eaba24916f7456929832e310a81518c641f93fee4f89aa93aa3675"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7386,14 +7418,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tree-sitter-dockerfile"
-version = "0.2.0"
-dependencies = [
- "cc",
- "tree-sitter-language",
-]
-
-[[package]]
 name = "tree-sitter-elixir"
 version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7612,6 +7636,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-scss"
 version = "1.0.0"
+source = "git+https://github.com/tree-sitter-grammars/tree-sitter-scss?rev=5da5ba71a558b007b352c505bfcd9095ae337022#5da5ba71a558b007b352c505bfcd9095ae337022"
 dependencies = [
  "cc",
  "tree-sitter",

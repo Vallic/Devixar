@@ -7,6 +7,65 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
+## [0.2.0] - 2026-12-09
+
+### Added
+
+- Settings → Extensions installs an extension from a git URL (cloned) or a
+  folder (linked), and updates (`git pull`), opens, removes and turns off
+  each one. Changes apply at once in every window, without a restart;
+  Reload reads the extensions again after editing one by hand.
+- Extension hooks and status bar items. An extension's `[[hook]]` runs a
+  command when a file is opened, focused, edited or saved, or its caret
+  moves, with the file, line and project filled in and an optional
+  throttle; a `[[status]]` item shows the first line of a command's output
+  in the status bar, run again every few minutes, with a link to open on a
+  click. A failing command is reported once, with the extension's `help`.
+  WakaTime is now an extension:
+  [devixar-wakatime](https://github.com/valicm/devixar-wakatime), cloned
+  into the extensions folder. `wakatime-cli` is found in `~/.wakatime/`,
+  where WakaTime installs it.
+- Settings → Language Servers: a button beside Install copies the install
+  command.
+- Trusted projects. Opening a project can run its code (language servers run
+  build scripts, Git runs commands from a repository's configuration, and
+  `.devixar/` files name commands), so a project opened for the first time
+  asks whether to trust it, or a whole folder of projects. Until then it is
+  in restricted mode: files can be read and edited, and language servers,
+  Git, tasks, formatter commands, the debugger and the project's
+  `databases.toml` don't run. Projects opened before are trusted. Settings →
+  Trusted Projects lists the trusted folders.
+- `devixar://` links open a file at a line in Devixar:
+  `devixar://open?file=PATH&line=N&column=N` (as JetBrains IDEs take, for
+  Xdebug's `file_link_format` and Symfony's `framework.ide`) or
+  `devixar://file/PATH:N:N` (as VS Code takes). The packages register the
+  link handler. A link opens only a local file or folder, and its project
+  opens restricted until trusted.
+
+### Changed
+
+- SCSS uses [Some Sass](https://github.com/wkillerud/some-sass)
+  (`some-sass-language-server`) first: it follows `@use`, `@forward` and
+  `@import` across the project, for completions, go to definition, find
+  references and rename. vscode-css-language-server is used where it is not
+  installed. Indented `.sass` files are their own language, Sass, sent to
+  Some Sass as such.
+- SCSS highlighting uses the current tree-sitter-scss grammar.
+
+### Fixed
+
+- `devixar --install-desktop` run from an AppImage pointed the launcher
+  entry at the AppImage's temporary mount, which is gone once it closes; it
+  starts the AppImage file now.
+- Go to Declaration (Ctrl+B, or Ctrl+click) to a definition in another file
+  closed Devixar (since 0.1.4).
+- Enter in a Settings text field (a coding agent, a file association, an
+  Ollama host, a language's docsets) closed Settings after adding it.
+- The Agent tool window did not list Claude Code (or Codex) unless Zed's
+  ACP adapter for it was installed. Where Claude Code or Codex is installed
+  and its adapter is not, npx now runs the adapter
+  (`@agentclientprotocol/claude-agent-acp`, `@agentclientprotocol/codex-acp`).
+
 ## [0.1.6] - 2026-12-09
 
 ### Added
@@ -498,7 +557,8 @@ The first release.
   app or the terminal, before tasks and git operations, and on closing a
   tab; it never overwrites a file changed on disk.
 
-[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Vallic/Devixar/releases/tag/v0.2.0
 [0.1.6]: https://github.com/Vallic/Devixar/releases/tag/v0.1.6
 [0.1.5]: https://github.com/Vallic/Devixar/releases/tag/v0.1.5
 [0.1.4]: https://github.com/Vallic/Devixar/releases/tag/v0.1.4

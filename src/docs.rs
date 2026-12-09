@@ -73,7 +73,7 @@ pub fn language_web(language: &str) -> Vec<WebSearch> {
             "PHP Manual",
             "https://www.php.net/search.php?pattern={query}",
         )],
-        "javascript" | "typescript" | "tsx" | "css" | "scss" | "html" => vec![mdn],
+        "javascript" | "typescript" | "tsx" | "css" | "scss" | "sass" | "html" => vec![mdn],
         "python" => vec![WebSearch::new(
             "Python Docs",
             "https://docs.python.org/3/search.html?q={query}",

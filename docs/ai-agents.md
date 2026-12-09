@@ -131,6 +131,14 @@ your own. Picking one starts it, and the window starts it again next time.
 | OpenCode | `opencode acp` |
 | Kimi Code | `kimi acp` |
 
+Claude Code and Codex do not speak ACP themselves. Where Claude Code or
+Codex is installed and its adapter is not, Devixar runs the adapter with
+`npx -y @agentclientprotocol/claude-agent-acp` (or `…/codex-acp`), so it
+needs Node.js; the first start downloads it and takes a little longer. To
+install the adapter once instead: `npm install -g
+@agentclientprotocol/claude-agent-acp`. It signs in with your Claude Code
+login.
+
 - **It asks before it acts.** When the agent wants to run a tool or change a
   file, the tool in the conversation shows its choices, in its own words:
   Allow, Always Allow, Reject. A change to a file also shows as a diff over

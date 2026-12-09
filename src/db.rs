@@ -698,6 +698,14 @@ pub fn detect(root: &Path, containers: &[Container]) -> (Vec<Connection>, Vec<St
             "your databases.toml",
         ),
     ] {
+        // Its password_command is a shell command, run when connecting.
+        if source == "databases.toml" && path.exists() && !crate::trust::is_trusted(root) {
+            problems.push(format!(
+                "{}: not read in restricted mode; trust the project to use it.",
+                path.display()
+            ));
+            continue;
+        }
         match configured(&path, root, source) {
             Ok(list) => found.extend(list),
             Err(err) => problems.push(format!("{}: {err:#}", path.display())),
@@ -1567,6 +1575,7 @@ mod real_tests {
     fn real_project_connections() {
         let root =
             std::path::PathBuf::from(std::env::var("DEVIXAR_DB_ROOT").expect("DEVIXAR_DB_ROOT"));
+        crate::trust::trust_here(&root);
         let (containers, _) = crate::containers::list_all();
         let (found, problems) = super::detect(&root, &containers);
         println!("problems: {problems:?}");

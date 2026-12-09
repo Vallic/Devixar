@@ -1595,7 +1595,7 @@ fn load_gitignore(root: &Path) -> Gitignore {
     builder.build().unwrap_or_else(|_| Gitignore::empty())
 }
 
-fn delete_path(path: &Path) -> Result<(), String> {
+pub(crate) fn delete_path(path: &Path) -> Result<(), String> {
     // Prefer the trash so a mistake can be undone.
     if let Ok(status) = std::process::Command::new("gio")
         .arg("trash")

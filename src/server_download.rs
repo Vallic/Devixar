@@ -14,7 +14,8 @@ use crate::languages::{Languages, ServerDef, servers_dir};
 /// define it, and returns where it was put.
 pub fn run(name: &str) -> Result<PathBuf> {
     let mut languages = Languages::builtin();
-    languages.extend(crate::extensions::Extensions::load().languages);
+    let disabled = crate::settings::Settings::load().disabled_extensions;
+    languages.extend(crate::extensions::Extensions::load(&disabled).languages);
     let def: ServerDef = languages
         .all()
         .iter()

@@ -79,7 +79,7 @@ fn language_of_extension(ext: &str) -> Option<&'static str> {
         "sql" => "sql",
         "html" | "htm" => "html",
         "twig" => "twig",
-        "css" | "scss" | "less" => "css",
+        "css" | "scss" | "sass" | "less" => "css",
         "md" => "markdown",
         "yml" | "yaml" => "yaml",
         _ => return None,

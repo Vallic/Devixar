@@ -64,9 +64,20 @@
       </Component>
     </StandardDirectory>
 
+    <!-- devixar:// links (src/instance.rs, link_target), for the current user. -->
+    <Component Id="LinkScheme" Directory="INSTALLFOLDER" Guid="9B3E6C1A-4D2F-4E8B-A7C5-3F1D2E6B8A90">
+      <RegistryKey Root="HKCU" Key="Software\Classes\devixar">
+        <RegistryValue Type="string" Value="URL:Devixar link" KeyPath="yes" />
+        <RegistryValue Name="URL Protocol" Type="string" Value="" />
+        <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[#DevixarExe]&quot;,0" />
+        <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[#DevixarExe]&quot; &quot;%1&quot;" />
+      </RegistryKey>
+    </Component>
+
     <Feature Id="Main">
       <ComponentRef Id="DevixarExe" />
       <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="LinkScheme" />
     </Feature>
   </Package>
 </Wix>

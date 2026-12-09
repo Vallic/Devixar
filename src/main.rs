@@ -37,6 +37,7 @@ mod git;
 mod git_panel;
 mod grammars;
 mod grid;
+mod hooks;
 mod import;
 mod instance;
 mod keymap;
@@ -72,6 +73,7 @@ mod tasks;
 mod terminal;
 mod themes;
 mod tree_search;
+mod trust;
 mod update;
 mod web_preview;
 mod welcome;
@@ -114,14 +116,27 @@ fn split_location(path: PathBuf) -> (PathBuf, Option<(u32, u32)>) {
     }
 }
 
+/// What a URL handed to Devixar opens: a `devixar://` link, or a file.
+fn url_target(url: &str) -> Result<instance::Target, String> {
+    if url.starts_with(instance::LINK_SCHEME) {
+        return instance::link_target(url);
+    }
+    instance::file_url_path(url)
+        .map(|path| instance::Target { path, at: None })
+        .ok_or_else(|| format!("{url}: not a file or a {} link", instance::LINK_SCHEME))
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
     let arg = std::env::args_os().nth(1).map(PathBuf::from);
     match arg.as_deref().and_then(Path::to_str) {
         Some("--help" | "-h") => {
-            println!("Usage: {APP_NAME} [FOLDER | FILE[:LINE[:COLUMN]]]...");
+            println!("Usage: {APP_NAME} [FOLDER | FILE[:LINE[:COLUMN]] | LINK]...");
             println!("       (opened in the running {APP_TITLE}, if one runs)");
+            println!(
+                "       LINK: devixar://open?file=PATH&line=N&column=N, or devixar://file/PATH:N:N"
+            );
             println!("       {APP_NAME} --version             print the version");
             println!(
                 "       {APP_NAME} --install-server NAME download a language server, such as marksman"
@@ -173,6 +188,18 @@ fn main() {
     // agents print locations.
     let mut targets = Vec::new();
     for arg in std::env::args_os().skip(1).map(PathBuf::from) {
+        // A link (from a browser, or an error page), or a file:// URL from a
+        // desktop's launcher (`Exec=devixar %U`).
+        if let Some(url) = arg.to_str().filter(|a| a.contains("://")) {
+            match url_target(url) {
+                Ok(target) => targets.push(instance::Target {
+                    path: dunce::canonicalize(&target.path).unwrap_or(target.path),
+                    at: target.at,
+                }),
+                Err(err) => eprintln!("{APP_NAME}: {err}"),
+            }
+            continue;
+        }
         if arg.to_str().is_some_and(|a| a.starts_with('-')) {
             eprintln!(
                 "{APP_NAME}: unknown option {}; see {APP_NAME} --help",
@@ -211,8 +238,13 @@ fn main() {
     application.on_open_urls(move |urls| {
         let targets: Vec<instance::Target> = urls
             .iter()
-            .filter_map(|url| instance::file_url_path(url))
-            .map(|path| instance::Target { path, at: None })
+            .filter_map(|url| match url_target(url) {
+                Ok(target) => Some(target),
+                Err(err) => {
+                    log::warn!("{err}");
+                    None
+                }
+            })
             .collect();
         if !targets.is_empty() {
             let _ = opened_tx.try_send(targets);
@@ -222,7 +254,8 @@ fn main() {
         gpui_kit::init(cx);
 
         let settings = settings::Settings::load();
-        let extensions = extensions::Extensions::load();
+        trust::init();
+        let extensions = extensions::Extensions::load(&settings.disabled_extensions);
         let mut languages = languages::Languages::builtin();
         languages.extend(extensions.languages.clone());
         for problem in languages.set_associations(&settings.file_associations) {
