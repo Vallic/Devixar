@@ -1646,7 +1646,7 @@ impl AgentPanel {
             State::Ready => return None,
             State::NoAgents => v_flex().gap_2().child(message(
                 "No agent that speaks the Agent Client Protocol was found. Install Antigravity CLI (agy), Gemini CLI, \
-                 OpenCode, Kimi Code, or Claude Code or Codex with Node.js (npx runs their ACP adapters); \
+                 OpenCode, Kimi Code, Mistral Vibe, or Claude Code or Codex with Node.js (npx runs their ACP adapters); \
                  or add your own to settings.toml under [acp_agents]."
                     .into(),
             )),

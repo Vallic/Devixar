@@ -249,7 +249,12 @@ pub struct Workspace {
     left_tool: LeftTool,
     right: Option<RightTool>,
     bottom_open: bool,
-    files: Arc<Vec<String>>,
+    /// The project's files, relative to the root and sorted, as Go to File
+    /// lists them.
+    files: Arc<Vec<PathBuf>>,
+    /// The files were read at least once: a later reading tells the
+    /// language servers what was created and deleted, even from none.
+    files_scanned: bool,
     tasks: Rc<Vec<TaskDef>>,
     last_task: Option<TaskDef>,
     branch: Option<SharedString>,
@@ -661,34 +666,23 @@ impl Workspace {
         ];
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            let busy = weak
-                .update(cx, |this, cx| this.terminal.read(cx).busy_tabs(cx))
-                .unwrap_or_default();
-            let save = {
-                let weak = weak.clone();
-                move |window: &mut Window, cx: &mut App| {
-                    weak.update(cx, |this, cx| {
-                        this.editor
-                            .update(cx, |editor, cx| editor.save_all(window, cx));
-                        this.save_session(cx);
-                    })
-                    .ok();
-                }
-            };
-            if busy.is_empty() {
-                save(window, cx);
-                return true;
-            }
             // Asked already: the question is open.
             if window.has_active_dialog(cx) {
                 return false;
             }
+            let Ok((busy, unsaved)) = weak.update(cx, |this, cx| {
+                let unsaved = this.save_all(window, cx);
+                this.save_session(cx);
+                (this.terminal.read(cx).busy_tabs(cx), unsaved)
+            }) else {
+                return true;
+            };
+            if busy.is_empty() && unsaved.is_empty() {
+                return true;
+            }
             window.activate_window();
-            let save = Rc::new(save);
             window.open_alert_dialog(cx, move |alert, _, _| {
-                let save = save.clone();
-                busy_alert(alert, &busy, "Close Window").on_ok(move |_, window, cx| {
-                    save(window, cx);
+                leave_alert(alert, &unsaved, &busy, "Close Window").on_ok(|_, window, _| {
                     window.remove_window();
                     true
                 })
@@ -760,6 +754,7 @@ impl Workspace {
             right: None,
             bottom_open: true,
             files: Arc::new(Vec::new()),
+            files_scanned: false,
             tasks: Rc::new(Vec::new()),
             last_task: None,
             branch: read_branch(&root).map(Into::into),
@@ -1061,10 +1056,11 @@ impl Workspace {
         });
     }
 
-    /// Replace All in the Search tool window: saves the open files, lists
-    /// the files with matches to choose from, then replaces. An open file
-    /// changes in its tab (Ctrl+Z undoes), a closed one on disk after its
-    /// content went to Local History.
+    /// Replace All in the Search tool window: lists the files with matches
+    /// to choose from, then replaces. An open file changes in its tab
+    /// (Ctrl+Z undoes), where its matches are counted too, saved or not; a
+    /// closed one changes on disk after its content went to Local History.
+    /// Nothing is written before the list is confirmed.
     fn replace_in_files(
         &mut self,
         query: String,
@@ -1085,22 +1081,18 @@ impl Workspace {
                 return;
             }
         };
-        // What is searched is the files on disk: they hold the tabs' text.
-        self.editor.update(cx, |editor, cx| {
-            editor.autosave(crate::editor::SaveKind::Auto, window, cx)
-        });
+        let open = self.open_texts(cx);
         let root = self.root.clone();
         let expand = options.regex;
         let work = cx.background_spawn({
-            let (regex, replacement) = (regex.clone(), replacement.clone());
+            let regex = regex.clone();
             async move {
                 search::replace_targets(
                     &root,
                     &regex,
-                    &replacement,
-                    expand,
                     options.include_ignored,
                     mask.as_ref(),
+                    &open,
                 )
             }
         });
@@ -1213,6 +1205,19 @@ impl Workspace {
         });
     }
 
+    /// The text of every tab Replace in Files may change, by file.
+    fn open_texts(&self, cx: &App) -> std::collections::HashMap<PathBuf, String> {
+        self.editor
+            .read(cx)
+            .tabs()
+            .iter()
+            .filter(|tab| !tab.read_only && !tab.image_only)
+            .map(|tab| (tab.path.clone(), tab.text(cx)))
+            .collect()
+    }
+
+    /// Replaces in the files chosen from the list: each only if its text is
+    /// still the one its matches were counted in.
     fn apply_replace(
         &mut self,
         targets: Vec<search::ReplaceTarget>,
@@ -1222,13 +1227,34 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let open = self.editor.read(cx).open_paths();
-        let (in_tabs, on_disk): (Vec<_>, Vec<_>) =
-            targets.into_iter().partition(|t| open.contains(&t.path));
-        // The tabs were saved: Local History gets what is on disk now.
-        self.record_history(in_tabs.iter().map(|t| t.path.clone()).collect(), cx);
-        let (mut files, mut count, mut failed) = (0usize, 0usize, 0usize);
+        let open = self.open_texts(cx);
+        let (in_tabs, on_disk): (Vec<_>, Vec<_>) = targets
+            .into_iter()
+            .partition(|t| open.contains_key(&t.path));
+        let root = self.root.clone();
+        let days = Settings::global(cx).local_history_days;
+        let (mut files, mut count, mut failed, mut stale) = (0usize, 0usize, 0usize, 0usize);
         for target in &in_tabs {
+            let text = &open[&target.path];
+            if search::content_hash(text) != target.hash {
+                stale += 1;
+                continue;
+            }
+            // What the tab had, edits not saved included; Ctrl+Z also
+            // brings it back.
+            let crlf = self
+                .editor
+                .read(cx)
+                .tabs()
+                .iter()
+                .find(|tab| tab.path == target.path)
+                .is_some_and(|tab| tab.crlf);
+            let kept = if crlf {
+                text.replace('\n', "\r\n")
+            } else {
+                text.clone()
+            };
+            crate::local_history::record_bytes(&root, &target.path, kept.as_bytes(), days);
             let found = std::cell::Cell::new(0);
             let changed = self.editor.update(cx, |editor, cx| {
                 editor.replace_in_open(
@@ -1252,35 +1278,48 @@ impl Workspace {
                 None => failed += 1,
             }
         }
-        let root = self.root.clone();
-        let days = Settings::global(cx).local_history_days.max(1);
+        let days = days.max(1);
         let work = cx.background_spawn(async move {
-            let (mut files, mut count, mut failed) = (0usize, 0usize, 0usize);
+            let (mut files, mut count, mut failed, mut stale) = (0usize, 0usize, 0usize, 0usize);
             for target in on_disk {
-                crate::local_history::record(&root, &target.path, days);
-                let Ok(text) = std::fs::read_to_string(&target.path) else {
+                let Ok(bytes) = std::fs::read(&target.path) else {
                     failed += 1;
                     continue;
                 };
-                let Some((text, n)) = search::replace_in_text(&text, &regex, &replacement, expand)
+                let Ok(text) = search::replaceable_text(bytes) else {
+                    failed += 1;
+                    continue;
+                };
+                if search::content_hash(&text) != target.hash {
+                    stale += 1;
+                    continue;
+                }
+                let Some((new_text, n)) =
+                    search::replace_in_text(&text, &regex, &replacement, expand)
                 else {
                     continue;
                 };
-                if std::fs::write(&target.path, text).is_err() {
+                // The very content replaced, as Local History's version.
+                crate::local_history::record_bytes(&root, &target.path, text.as_bytes(), days);
+                if crate::safe_write::write(&target.path, new_text).is_err() {
                     failed += 1;
                     continue;
                 }
                 files += 1;
                 count += n;
             }
-            (files, count, failed)
+            (files, count, failed, stale)
         });
         self._background
             .push(cx.spawn_in(window, async move |this, cx| {
-                let (disk_files, disk_count, disk_failed) = work.await;
+                let (disk_files, disk_count, disk_failed, disk_stale) = work.await;
                 _ = this.update_in(cx, |ws, window, cx| {
-                    let (files, count, failed) =
-                        (files + disk_files, count + disk_count, failed + disk_failed);
+                    let (files, count, failed, stale) = (
+                        files + disk_files,
+                        count + disk_count,
+                        failed + disk_failed,
+                        stale + disk_stale,
+                    );
                     let mut note = format!(
                         "Replaced {count} occurrence{} in {files} file{}.",
                         if count == 1 { "" } else { "s" },
@@ -1290,6 +1329,14 @@ impl Workspace {
                         note.push_str(&format!(
                             " {failed} file{} could not be changed.",
                             if failed == 1 { "" } else { "s" }
+                        ));
+                    }
+                    if stale > 0 {
+                        note.push_str(&format!(
+                            " {stale} file{} changed after the list was made and {} left as {}: search again to replace there.",
+                            if stale == 1 { "" } else { "s" },
+                            if stale == 1 { "was" } else { "were" },
+                            if stale == 1 { "it is" } else { "they are" },
                         ));
                     }
                     window.push_notification(note, cx);
@@ -1471,7 +1518,7 @@ impl Workspace {
             }
             let days = Settings::global(cx).local_history_days;
             crate::local_history::record(&self.root, &path, days);
-            if let Err(err) = std::fs::write(&path, &text) {
+            if let Err(err) = crate::safe_write::write(&path, &text) {
                 window.push_notification(format!("Could not write {rel}: {err}"), cx);
                 return;
             }
@@ -2439,14 +2486,12 @@ impl Workspace {
 
     /// This window shows `root` instead of its project.
     fn replace_project(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.when_terminals_idle("Open Project", window, cx, move |ws, window, cx| {
+        self.when_left("Open Project", window, cx, move |ws, window, cx| {
             ws.replace_project_now(root.clone(), window, cx)
         });
     }
 
     fn replace_project_now(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor
-            .update(cx, |editor, cx| editor.save_all(window, cx));
         self.save_session(cx);
         *self = Self::new(root, window, cx);
         cx.notify();
@@ -2459,9 +2504,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Keep this window's files and session as they are now.
-        self.editor
-            .update(cx, |editor, cx| editor.save_all(window, cx));
+        // Keep this window's files and session as they are now. The files
+        // stay open here: those not saved keep their edits.
+        self.editor.update(cx, |editor, cx| {
+            editor.autosave(crate::editor::SaveKind::Auto, window, cx)
+        });
         self.save_session(cx);
         let near = crate::app_root::bounds_of(window);
         cx.defer(move |cx| {
@@ -3260,6 +3307,7 @@ impl Workspace {
         use notify::EventKind;
         let git_dir = self.root.join(".git");
         let mut changed = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut structure_changed = false;
         let mut branch_changed = false;
         let mut git_changed = false;
@@ -3279,8 +3327,15 @@ impl Workspace {
                     git_changed |= !path.starts_with(git_dir.join("objects"));
                     continue;
                 }
-                structure_changed |= created_or_removed;
-                if !changed.contains(&path) {
+                // A save's staging file, there for a moment.
+                if crate::safe_write::is_staging(&path) {
+                    continue;
+                }
+                // A save puts the new file in the old one's place: a rename
+                // onto a file the project has, which adds or removes none.
+                structure_changed |=
+                    created_or_removed && !(path.is_file() && self.has_file(&path));
+                if seen.insert(path.clone()) {
                     changed.push(path);
                 }
             }
@@ -3308,13 +3363,7 @@ impl Workspace {
         let open = self.editor.read(cx).open_paths();
         let history: Vec<PathBuf> = changed
             .iter()
-            .filter(|path| {
-                let rel = path
-                    .strip_prefix(&self.root)
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                self.files.binary_search(&rel).is_ok() || open.contains(path)
-            })
+            .filter(|path| self.has_file(path) || open.contains(path))
             .cloned()
             .collect();
         // To the language servers: what changed of the project's files.
@@ -3391,9 +3440,18 @@ impl Workspace {
         }
     }
 
+    /// Whether `path` is one of the project's files (not ignored).
+    fn has_file(&self, path: &Path) -> bool {
+        path.strip_prefix(&self.root).is_ok_and(|rel| {
+            self.files
+                .binary_search_by(|file| file.as_path().cmp(rel))
+                .is_ok()
+        })
+    }
+
     fn rescan_files(&mut self, cx: &mut Context<Self>) {
         let root = self.root.clone();
-        let old = self.files.clone();
+        let old = self.files_scanned.then(|| self.files.clone());
         self.scan = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(200))
@@ -3403,10 +3461,9 @@ impl Workspace {
                     let files = search::scan_files(&root, false);
                     // Files created and deleted, for the language servers;
                     // the first reading has nothing to compare with.
-                    let changes =
-                        if old.is_empty() {
-                            Vec::new()
-                        } else {
+                    let changes = match old {
+                        None => Vec::new(),
+                        Some(old) => {
                             let (created, deleted) = search::added_and_removed(&old, &files);
                             created
                                 .into_iter()
@@ -3415,12 +3472,14 @@ impl Workspace {
                                     (root.join(rel), lsp_types::FileChangeType::DELETED)
                                 }))
                                 .collect()
-                        };
+                        }
+                    };
                     (Arc::new(files), changes)
                 })
                 .await;
             _ = this.update(cx, |this, cx| {
                 this.files = files;
+                this.files_scanned = true;
                 this.lsp.read(cx).files_changed(&changes);
             });
         });
@@ -3700,36 +3759,44 @@ impl Workspace {
     }
 
     fn close_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.when_terminals_idle("Close Project", window, cx, |ws, window, cx| {
-            ws.editor
-                .update(cx, |editor, cx| editor.save_all(window, cx));
+        self.when_left("Close Project", window, cx, |ws, _, cx| {
             ws.save_session(cx);
             cx.emit(WorkspaceEvent::CloseProject);
         });
     }
 
-    /// Does `proceed` now, or, when programs still run in the terminal,
-    /// once it is confirmed that they may end. `what` names the button.
-    fn when_terminals_idle(
+    /// Saves every modified file, then runs `proceed`, which leaves the
+    /// project (closes it, or opens another in this window). Files that
+    /// could not be saved, and programs still running in the terminal, are
+    /// asked about first: `proceed` loses their edits and ends them.
+    fn when_left(
         &mut self,
         what: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
         proceed: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        let unsaved = self.save_all(window, cx);
         let busy = self.terminal.read(cx).busy_tabs(cx);
-        if busy.is_empty() {
+        if unsaved.is_empty() && busy.is_empty() {
             proceed(self, window, cx);
             return;
         }
         let (weak, proceed) = (cx.entity().downgrade(), Rc::new(proceed));
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (weak, proceed) = (weak.clone(), proceed.clone());
-            busy_alert(alert, &busy, what).on_ok(move |_, window, cx| {
+            leave_alert(alert, &unsaved, &busy, what).on_ok(move |_, window, cx| {
                 _ = weak.update(cx, |ws, cx| proceed(ws, window, cx));
                 true
             })
         });
+    }
+
+    /// Saves every modified file but those that changed or were deleted on
+    /// disk while edited here: the names of the files left unsaved.
+    pub fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<String> {
+        self.editor
+            .update(cx, |editor, cx| editor.save_all(window, cx))
     }
 
     fn on_edit_tasks(&mut self, _: &EditTasks, window: &mut Window, cx: &mut Context<Self>) {
@@ -4183,7 +4250,7 @@ impl Workspace {
         let include = Rc::new(std::cell::Cell::new(false));
         // With the ignored files: read once, when first asked for, and
         // kept only while the picker is open.
-        let all: Arc<std::sync::OnceLock<Arc<Vec<String>>>> = Arc::default();
+        let all: Arc<std::sync::OnceLock<Arc<Vec<PathBuf>>>> = Arc::default();
         let source: search::Source = Rc::new({
             let include = include.clone();
             move |query: String, cx: &mut App| {
@@ -4230,12 +4297,8 @@ impl Workspace {
             .iter()
             .filter(|p| Some(*p) != active.as_ref() && p.exists())
             .map(|path| {
-                let rel = path
-                    .strip_prefix(&self.root)
-                    .unwrap_or(path)
-                    .to_string_lossy()
-                    .to_string();
-                search::file_item(&self.root, &rel, Vec::new(), None, None)
+                let rel = path.strip_prefix(&self.root).unwrap_or(path);
+                search::file_item(&self.root, rel, Vec::new(), None, None)
             })
             .collect()
     }
@@ -4425,12 +4488,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let include = Rc::new(std::cell::Cell::new(false));
-        let source = search::find_source(
-            self.root.clone(),
-            scope,
-            search::FindOptions::default(),
-            include.clone(),
-        );
+        let source = search::find_source(scope, search::FindOptions::default(), include.clone());
         search::open_picker_with(
             "Find in Files",
             "Text to find (re: for regex, w: for whole words)",
@@ -5497,7 +5555,10 @@ impl Workspace {
             return;
         }
         match style.formatter.filter(|f| !f.trim().is_empty()) {
-            Some(formatter) => self.run_formatter(formatter, path, window, cx),
+            Some(formatter) => {
+                let id = tab.id;
+                self.run_formatter(formatter, id, path, window, cx)
+            }
             None => self
                 .lsp
                 .update(cx, |lsp, cx| lsp.format(state, &path, options, window, cx)),
@@ -5524,7 +5585,7 @@ impl Workspace {
                 cx.notify();
                 return;
             }
-            self.run_formatter(formatter, path, window, cx);
+            self.run_formatter(formatter, id, path, window, cx);
             return;
         }
         let options = lsp_types::FormattingOptions {
@@ -5546,9 +5607,14 @@ impl Workspace {
         }
     }
 
+    /// Saves tab `id`, runs the formatter command on its file, and takes
+    /// what it wrote as an undoable edit. Not when the save failed (the
+    /// command would format what is on disk), nor over edits made while it
+    /// ran: the file's banner then asks which to keep.
     fn run_formatter(
         &mut self,
         formatter: String,
+        id: u64,
         path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -5556,8 +5622,13 @@ impl Workspace {
         if !self.allowed("Formatting with a formatter command", window, cx) {
             return;
         }
-        self.editor
-            .update(cx, |editor, cx| editor.save_active(window, cx));
+        let saved = self
+            .editor
+            .update(cx, |editor, cx| editor.save_id(id, window, cx));
+        if !saved.saved() {
+            return;
+        }
+        let before = self.editor.read(cx).text_hash_of(id, cx);
         let root = crate::code_style::project_root(&path, &self.root);
         let tool = formatter
             .split_whitespace()
@@ -5576,9 +5647,22 @@ impl Workspace {
             _ = this.update_in(cx, |this, window, cx| {
                 this.message = None;
                 match result {
-                    Ok(()) => this
-                        .editor
-                        .update(cx, |editor, cx| editor.adopt_disk_text(&path, window, cx)),
+                    Ok(()) => {
+                        let now = this.editor.read(cx).text_hash_of(id, cx);
+                        if now.is_some() && now == before {
+                            this.editor.update(cx, |editor, cx| {
+                                editor.adopt_disk_text(&path, window, cx)
+                            });
+                        } else if now.is_some() {
+                            window.push_notification(
+                                format!(
+                                    "{} was edited while {tool} ran: its result stays on disk, and the tab asks which to keep.",
+                                    path.file_name().unwrap_or_default().to_string_lossy()
+                                ),
+                                cx,
+                            );
+                        }
+                    }
                     Err(err) => window.push_notification(err, cx),
                 }
                 cx.notify();
@@ -7234,6 +7318,44 @@ fn busy_alert(
             "In the terminal: {}. {what} ends them.",
             names.join(", ")
         ))
+        .confirm()
+        .ok_text(what)
+        .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+}
+
+/// Before a window closes or its project goes: files whose edits would be
+/// lost, and programs still running in the terminal.
+fn leave_alert(
+    alert: gpui_kit::component::dialog::AlertDialog,
+    unsaved: &[String],
+    busy: &[SharedString],
+    what: &'static str,
+) -> gpui_kit::component::dialog::AlertDialog {
+    if unsaved.is_empty() {
+        return busy_alert(alert, busy, what);
+    }
+    let quoted = |names: Vec<String>| -> String {
+        let mut names: Vec<String> = names.into_iter().map(|n| format!("“{n}”")).collect();
+        if names.len() > 5 {
+            let more = names.len() - 4;
+            names.truncate(4);
+            names.push(format!("{more} more"));
+        }
+        names.join(", ")
+    };
+    let mut description = format!(
+        "Not saved: {}. The tab or a notification says why. {what} loses the changes.",
+        quoted(unsaved.to_vec())
+    );
+    if !busy.is_empty() {
+        description.push_str(&format!(
+            " It also ends what still runs in the terminal: {}.",
+            quoted(busy.iter().map(|b| b.to_string()).collect())
+        ));
+    }
+    alert
+        .title("Unsaved changes")
+        .description(description)
         .confirm()
         .ok_text(what)
         .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)

@@ -298,6 +298,11 @@ pub struct EditorTab {
     snippet: Option<crate::snippet::Session>,
     /// Rendered Markdown for Markdown files, the picture for SVG and image files.
     preview: Option<Preview>,
+    /// The text version the preview shows: behind `version` after edits
+    /// until the preview is next refreshed.
+    preview_version: i32,
+    /// Waits for typing to pause before the preview is refreshed.
+    preview_task: Option<Task<()>>,
     pub layout: PreviewLayout,
     /// An image file: shown, not edited. Its text is empty and it is read-only.
     pub image_only: bool,
@@ -401,6 +406,10 @@ const HISTORY: usize = 50;
 /// The caret moving further than this in one step is a jump: where it was is
 /// a place to go back to. Steps and short moves are not.
 const JUMP_LINES: u32 = 10;
+/// How long typing pauses before the preview shows the text: parsing and
+/// laying out a long Markdown file, a table or an SVG on every key is not
+/// needed for what the eye can follow.
+const PREVIEW_DELAY: Duration = Duration::from_millis(150);
 
 enum Preview {
     Markdown(Entity<TextViewState>),
@@ -426,8 +435,16 @@ impl EditorTab {
         self.state.read(cx).value().to_string()
     }
 
+    /// Whether the preview is beside or instead of the editor, if the tab
+    /// is shown at all.
+    fn preview_in_layout(&self) -> bool {
+        self.preview.is_some() && (self.image_only || self.layout != PreviewLayout::Editor)
+    }
+
     /// Shows the tab's text in its preview (Markdown, SVG, table).
-    fn refresh_preview(&self, cx: &mut App) {
+    fn refresh_preview(&mut self, cx: &mut App) {
+        self.preview_version = self.version;
+        self.preview_task = None;
         match &self.preview {
             Some(Preview::Markdown(preview)) => {
                 let text = self.state.read(cx).value().clone();
@@ -463,6 +480,24 @@ pub enum SaveKind {
     Auto,
     /// Typing stopped for `autosave_delay` seconds.
     Idle,
+}
+
+/// What became of a save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Saved,
+    /// Not written: the file changed or was deleted on disk while it had
+    /// edits here. Its banner asks what to do.
+    Conflict,
+    /// Not written: the tab is read-only, its text cannot be written in its
+    /// encoding, or the write failed.
+    Failed,
+}
+
+impl SaveOutcome {
+    pub fn saved(self) -> bool {
+        self == Self::Saved
+    }
 }
 
 pub enum EditorPaneEvent {
@@ -576,6 +611,11 @@ impl EditorPane {
 
     pub fn tab(&self, id: u64) -> Option<&EditorTab> {
         self.tabs.iter().find(|t| t.id == id)
+    }
+
+    /// A hash of the text of tab `id`, to tell later whether it was edited.
+    pub fn text_hash_of(&self, id: u64, cx: &App) -> Option<u64> {
+        self.tab(id).map(|tab| text_hash(&tab.text(cx)))
     }
 
     pub fn active_tab(&self) -> Option<&EditorTab> {
@@ -916,11 +956,11 @@ impl EditorPane {
                             edited = true;
                         }
                         let edits = Rc::new(std::mem::take(&mut tab.pending_edits));
-                        tab.refresh_preview(cx);
                         cx.emit(EditorPaneEvent::Changed(id, edits));
                         cx.notify();
                         this.refresh_hints(id, cx);
                         this.refresh_changes(id, cx);
+                        this.schedule_preview(id, cx);
                     }
                     if this.find.is_some() && this.tabs.get(this.active).is_some_and(|t| t.id == id)
                     {
@@ -1058,6 +1098,8 @@ impl EditorPane {
                 pending_edits: Vec::new(),
                 snippet: None,
                 preview,
+                preview_version: 1,
+                preview_task: None,
                 layout: if image_only || table {
                     PreviewLayout::Preview
                 } else {
@@ -1279,7 +1321,7 @@ impl EditorPane {
         if tab.conflict || tab.deleted || tab.image_only {
             return Some(false);
         }
-        Some(self.save_tab(ix, SaveKind::Explicit, window, cx))
+        Some(self.save_tab(ix, SaveKind::Explicit, window, cx).saved())
     }
 
     /// Applies the settings an open editor can change in place.
@@ -1505,20 +1547,37 @@ impl EditorPane {
         Some(true)
     }
 
-    pub fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Saves every modified tab, but not one whose file changed or was
+    /// deleted on disk while it had edits here: its banner asks first. The
+    /// names of the files left unsaved, which keep their tabs' edits.
+    pub fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<String> {
+        let mut unsaved = Vec::new();
         for ix in 0..self.tabs.len() {
-            if self.tabs[ix].dirty {
-                self.save_tab(ix, SaveKind::Explicit, window, cx);
+            let tab = &self.tabs[ix];
+            if !tab.dirty {
+                continue;
+            }
+            if tab.conflict || tab.deleted {
+                unsaved.push(tab.file_name());
+                continue;
+            }
+            if !self.save_tab(ix, SaveKind::Explicit, window, cx).saved() {
+                unsaved.push(self.tabs[ix].file_name());
             }
         }
+        unsaved
     }
 
     /// Saves modified files without asking. Skips a file that changed on
     /// disk while it was edited here, or was deleted there, so an agent's or
     /// a tool's change is never overwritten: its banner asks instead.
     /// After typing stops, Devixar's own settings, keymap and themes wait for
-    /// an explicit save, so a half-typed line is not applied.
+    /// an explicit save, so a half-typed line is not applied. With the
+    /// `autosave` setting off, only the save after typing stops is made.
     pub fn autosave(&mut self, kind: SaveKind, window: &mut Window, cx: &mut Context<Self>) {
+        if kind == SaveKind::Auto && !Settings::global(cx).autosave {
+            return;
+        }
         self.idle_save = None;
         for ix in 0..self.tabs.len() {
             let tab = &self.tabs[ix];
@@ -1566,19 +1625,36 @@ impl EditorPane {
             return None;
         }
         self.replace_all(ix, text, false, window, cx);
-        Some(self.save_tab(ix, SaveKind::Auto, window, cx))
+        Some(self.save_tab(ix, SaveKind::Auto, window, cx).saved())
     }
 
-    /// Writes a tab to its file; false when it was not written.
+    /// Writes a tab to its file. Not one whose file changed on disk since
+    /// it was read or saved here, even before the watcher said so: that
+    /// change would be lost. A deleted file is written again by an explicit
+    /// save only, which its banner offers.
     fn save_tab(
         &mut self,
         ix: usize,
         kind: SaveKind,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> SaveOutcome {
         if self.tabs[ix].read_only {
-            return false;
+            return SaveOutcome::Failed;
+        }
+        self.check_disk(ix, window, cx);
+        let tab = &self.tabs[ix];
+        if tab.conflict || (tab.deleted && kind != SaveKind::Explicit) {
+            if kind == SaveKind::Explicit {
+                window.push_notification(
+                    format!(
+                        "{} is not saved: it changed on disk. Load the disk version or keep your changes first.",
+                        tab.file_name()
+                    ),
+                    cx,
+                );
+            }
+            return SaveOutcome::Conflict;
         }
         // Trailing whitespace and the final newline are fixed on the other
         // saves; while typing pauses they would move text under the cursor.
@@ -1605,10 +1681,10 @@ impl EditorPane {
                         cx,
                     );
                 }
-                return false;
+                return SaveOutcome::Failed;
             }
         };
-        match std::fs::write(&tab.path, bytes) {
+        match crate::safe_write::write(&tab.path, bytes) {
             Ok(()) => {
                 let tab = &mut self.tabs[ix];
                 tab.dirty = false;
@@ -1618,12 +1694,42 @@ impl EditorPane {
                 tab.mtime = std::fs::metadata(&tab.path).and_then(|m| m.modified()).ok();
                 cx.emit(EditorPaneEvent::Saved(tab.id, kind));
                 cx.notify();
-                true
+                SaveOutcome::Saved
             }
             Err(err) => {
                 window
                     .push_notification(format!("Could not save {}: {err}", tab.path.display()), cx);
-                false
+                SaveOutcome::Failed
+            }
+        }
+    }
+
+    /// Before a save: what the file watcher would say about the tab's file
+    /// now, as it may not have yet.
+    fn check_disk(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = &mut self.tabs[ix];
+        if tab.image_only {
+            return;
+        }
+        match std::fs::metadata(&tab.path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !tab.deleted {
+                    tab.deleted = true;
+                    cx.notify();
+                }
+            }
+            Err(_) => {}
+            Ok(meta) => {
+                let mtime = meta.modified().ok();
+                let changed = tab.deleted || (tab.mtime.is_some() && mtime != tab.mtime);
+                if changed && tab.dirty {
+                    tab.deleted = false;
+                    tab.conflict = true;
+                    cx.notify();
+                } else if changed {
+                    // No edits here: the new content, then, is what is saved.
+                    self.reload_tab(ix, window, cx);
+                }
             }
         }
     }
@@ -1667,10 +1773,13 @@ impl EditorPane {
             return;
         }
         let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        if mtime.is_some() && mtime == self.tabs[ix].mtime {
+        if mtime.is_some() && mtime == self.tabs[ix].mtime && !self.tabs[ix].deleted {
             return;
         }
         if self.tabs[ix].dirty {
+            // Back after it was deleted: another file now, as one that
+            // changed.
+            self.tabs[ix].deleted = false;
             self.tabs[ix].conflict = true;
             cx.notify();
             return;
@@ -1769,8 +1878,12 @@ impl EditorPane {
                             .show_cancel(true)
                             .on_ok(move |_, window, cx| {
                                 _ = save.update(cx, |pane, cx| {
-                                    if let Some(ix) = pane.tabs.iter().position(|t| t.id == id) {
-                                        pane.save_tab(ix, SaveKind::Explicit, window, cx);
+                                    // Not saved (the reason is shown): the
+                                    // tab stays, with its edits.
+                                    if let Some(ix) = pane.tabs.iter().position(|t| t.id == id)
+                                        && pane.save_tab(ix, SaveKind::Explicit, window, cx).saved()
+                                        && let Some(ix) = pane.index_of(id)
+                                    {
                                         pane.remove_tab(ix, window, cx);
                                     }
                                 });
@@ -1926,14 +2039,24 @@ impl EditorPane {
     }
 
     /// Saves the tab `id`, as Save does.
-    pub fn save_id(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.tabs.iter().position(|tab| tab.id == id) {
-            self.save_tab(ix, SaveKind::Explicit, window, cx);
+    pub fn save_id(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> SaveOutcome {
+        match self.tabs.iter().position(|tab| tab.id == id) {
+            Some(ix) => self.save_tab(ix, SaveKind::Explicit, window, cx),
+            None => SaveOutcome::Failed,
         }
     }
 
     fn on_save_all(&mut self, _: &SaveAll, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_all(window, cx);
+        let unsaved = self.save_all(window, cx);
+        if !unsaved.is_empty() {
+            window.push_notification(
+                format!(
+                    "Not saved: {}. A file that changed or was deleted on disk asks first, in its tab.",
+                    unsaved.join(", ")
+                ),
+                cx,
+            );
+        }
     }
 
     fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -3342,6 +3465,53 @@ impl EditorPane {
             ))
     }
 
+    /// After an edit: the preview follows once typing pauses, and only if
+    /// it is on screen. One that is not catches up when it is shown
+    /// (`refresh_shown_previews`).
+    fn schedule_preview(&mut self, id: u64, cx: &mut Context<Self>) {
+        let shown = self.shown_tabs();
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        if !tab.preview_in_layout() || !shown.contains(&id) {
+            tab.preview_task = None;
+            return;
+        }
+        tab.preview_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PREVIEW_DELAY).await;
+            _ = this.update(cx, |this, cx| {
+                if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) {
+                    tab.refresh_preview(cx);
+                }
+            });
+        }));
+    }
+
+    /// The tabs shown, one for each group.
+    fn shown_tabs(&self) -> Vec<u64> {
+        let groups = if self.split.is_some() { 2 } else { 1 };
+        (0..groups)
+            .filter_map(|group| self.shown_tab(group))
+            .map(|ix| self.tabs[ix].id)
+            .collect()
+    }
+
+    /// Brings up to date a preview about to be drawn that is behind its
+    /// text: one just shown again (another tab or layout before), or one
+    /// that was hidden while it changed. Not one that waits for typing to
+    /// pause.
+    fn refresh_shown_previews(&mut self, cx: &mut Context<Self>) {
+        for id in self.shown_tabs() {
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+                && tab.preview_in_layout()
+                && tab.preview_version != tab.version
+                && tab.preview_task.is_none()
+            {
+                tab.refresh_preview(cx);
+            }
+        }
+    }
+
     fn set_layout(
         &mut self,
         id: u64,
@@ -3438,6 +3608,7 @@ impl EditorPane {
 
 impl Render for EditorPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_shown_previews(cx);
         let content = match self.split {
             _ if self.tabs.is_empty() => self.render_empty(cx).into_any_element(),
             None => self.render_group(0, cx),

@@ -1717,12 +1717,31 @@ struct FindPaint {
 // ------------------------------------------------------------------ painting
 
 struct CellSnapshot {
-    text: String,
+    /// The character; none for the spacer after a wide one.
+    c: Option<char>,
+    /// Combining marks over it: rare, so only those cells allocate.
+    zerowidth: Option<Box<[char]>>,
     fg: Hsla,
     bg: Option<Hsla>,
     flags: Flags,
     /// Part of the link under the pointer.
     link: bool,
+}
+
+impl CellSnapshot {
+    fn push_text(&self, text: &mut String) {
+        if let Some(c) = self.c {
+            text.push(c);
+        }
+        if let Some(marks) = &self.zerowidth {
+            text.extend(marks.iter());
+        }
+    }
+
+    /// Nothing to draw but its background: a space, or a spacer.
+    fn is_blank(&self) -> bool {
+        self.c.is_none_or(char::is_whitespace) && self.zerowidth.is_none()
+    }
 }
 
 /// The narrowest grid a view is resized to.
@@ -1822,15 +1841,14 @@ fn paint_grid(
             if linked && !cell.flags.contains(Flags::INVERSE) {
                 fg = palette.link;
             }
-            let mut text = String::new();
-            if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                text.push(if cell.c == '\0' { ' ' } else { cell.c });
-                if let Some(zero_width) = cell.zerowidth() {
-                    text.extend(zero_width.iter());
-                }
-            }
+            // No allocation for a cell: a frame copies thousands.
+            let spacer = cell.flags.contains(Flags::WIDE_CHAR_SPACER);
             rows[row as usize].push(CellSnapshot {
-                text,
+                c: (!spacer).then_some(if cell.c == '\0' { ' ' } else { cell.c }),
+                zerowidth: cell
+                    .zerowidth()
+                    .filter(|_| !spacer)
+                    .map(|marks| marks.into()),
                 fg,
                 bg,
                 flags: cell.flags,
@@ -1879,9 +1897,9 @@ fn paint_grid(
         while col < row.len() {
             let start = col;
             let style = style_of(&row[col]);
-            let mut text = String::new();
+            let mut text = String::with_capacity(row.len() - col);
             while col < row.len() && style_of(&row[col]) == style {
-                text.push_str(&row[col].text);
+                row[col].push_text(&mut text);
                 let wide = row[col].flags.contains(Flags::WIDE_CHAR);
                 col += 1;
                 if wide {
@@ -1965,22 +1983,22 @@ fn paint_grid(
                     window.paint_quad(fill(cell_bounds, palette.cursor));
                     // Repaint the character under the block in the background color.
                     if let Some(cell) = rows.get(row).and_then(|r| r.get(col))
-                        && !cell.text.trim().is_empty()
+                        && !cell.is_blank()
                     {
+                        let mut text = String::new();
+                        cell.push_text(&mut text);
                         let run = TextRun {
-                            len: cell.text.len(),
+                            len: text.len(),
                             font: font.clone(),
                             color: palette.background,
                             background_color: None,
                             underline: None,
                             strikethrough: None,
                         };
-                        let shaped = window.text_system().shape_line(
-                            cell.text.clone().into(),
-                            font_size,
-                            &[run],
-                            None,
-                        );
+                        let shaped =
+                            window
+                                .text_system()
+                                .shape_line(text.into(), font_size, &[run], None);
                         let _ = shaped.paint(
                             point(x, y + text_offset_y),
                             font_size * 1.2,

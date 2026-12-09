@@ -385,12 +385,18 @@ impl Server {
         let (in_tx, in_rx) = smol::channel::unbounded();
         {
             let pending = pending.clone();
+            let command = def.command.clone();
             std::thread::Builder::new()
                 .name(format!("lsp-read-{}", def.command))
                 .spawn(move || {
                     let mut reader = BufReader::new(stdout);
                     while let Some(message) = read_message(&mut reader) {
-                        dispatch(message, &pending, &in_tx);
+                        match message {
+                            Some(message) => dispatch(message, &pending, &in_tx),
+                            // One message that is not JSON; the next ones
+                            // may well be.
+                            None => log::warn!("{command}: a message that is not JSON"),
+                        }
                     }
                     for (_, tx) in pending.lock().unwrap().drain() {
                         let _ = tx.try_send(Err(anyhow!("language server exited")));
@@ -692,7 +698,19 @@ impl Server {
     }
 }
 
-fn read_message(reader: &mut impl BufRead) -> Option<Value> {
+/// The length a `Content-Length` header line gives; None for another
+/// header. Header names are case-insensitive, as in HTTP: some servers and
+/// debug adapters write `content-length`.
+pub(crate) fn content_length(line: &str) -> Option<Option<usize>> {
+    let (name, value) = line.split_once(':')?;
+    name.trim()
+        .eq_ignore_ascii_case("content-length")
+        .then(|| value.trim().parse::<usize>().ok())
+}
+
+/// The next message: None at the end of the stream (or when its framing is
+/// lost), Some(None) for a message whose body is not JSON.
+fn read_message(reader: &mut impl BufRead) -> Option<Option<Value>> {
     let mut length = None;
     loop {
         let mut line = String::new();
@@ -703,13 +721,13 @@ fn read_message(reader: &mut impl BufRead) -> Option<Value> {
         if line.is_empty() {
             break;
         }
-        if let Some(value) = line.strip_prefix("Content-Length:") {
-            length = value.trim().parse::<usize>().ok();
+        if let Some(value) = content_length(line) {
+            length = value;
         }
     }
     let mut body = vec![0; length?];
     reader.read_exact(&mut body).ok()?;
-    serde_json::from_slice(&body).ok()
+    Some(serde_json::from_slice(&body).ok())
 }
 
 fn dispatch(message: Value, pending: &Pending, incoming: &smol::channel::Sender<Incoming>) {
@@ -2769,7 +2787,7 @@ impl LspStore {
                     } else {
                         let text = std::fs::read_to_string(&path)
                             .map_err(|e| format!("{}: {e}", path.display()))?;
-                        std::fs::write(&path, apply_text_edits(&text, &edits, utf16))
+                        crate::safe_write::write(&path, apply_text_edits(&text, &edits, utf16))
                             .map_err(|e| format!("{}: {e}", path.display()))?;
                     }
                 }
@@ -4305,6 +4323,24 @@ mod tests {
         Incoming, Server, apply_text_edits, from_server_col, lsp, path_to_uri, ranged_changes,
         shell_glob, to_server_col, uri_to_path,
     };
+
+    #[test]
+    fn reads_messages_whatever_the_header_case() {
+        let stream = "content-length: 2\r\n\r\n{}Content-Length:8\r\nContent-Type: x\r\n\r\nnot jsonCONTENT-LENGTH : 4\r\n\r\n[1]\n";
+        let mut reader = std::io::BufReader::new(stream.as_bytes());
+        assert_eq!(
+            super::read_message(&mut reader),
+            Some(Some(serde_json::json!({})))
+        );
+        // Not JSON: skipped, and the stream goes on.
+        assert_eq!(super::read_message(&mut reader), Some(None));
+        assert_eq!(
+            super::read_message(&mut reader),
+            Some(Some(serde_json::json!([1])))
+        );
+        assert_eq!(super::read_message(&mut reader), None);
+        assert_eq!(super::content_length("Content-Type: 3"), None);
+    }
 
     /// typescript-language-server answers `initialize` with an error when it
     /// finds no TypeScript it can use, and then stays running.

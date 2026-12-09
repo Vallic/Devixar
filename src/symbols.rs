@@ -156,7 +156,11 @@ pub fn of_text(path: &Path, grammar: &str, text: &str) -> Vec<ProjectSymbol> {
 }
 
 /// The symbols of the project's `files` (paths in `root`), read from disk.
-pub fn index(root: &Path, files: &[String], languages: &Languages) -> Vec<ProjectSymbol> {
+pub fn index(
+    root: &Path,
+    files: &[std::path::PathBuf],
+    languages: &Languages,
+) -> Vec<ProjectSymbol> {
     let mut found = Vec::new();
     for relative in files.iter().take(MOST_FILES) {
         let path = root.join(relative);

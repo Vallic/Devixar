@@ -56,6 +56,7 @@ pub const KNOWN: &[(&str, &str, &str)] = &[
     ("Codex", "codex", "npx -y @agentclientprotocol/codex-acp"),
     ("OpenCode", "opencode", "opencode acp"),
     ("Kimi Code", "kimi", "kimi acp"),
+    ("Mistral Vibe", "vibe-acp", "vibe-acp"),
 ];
 
 /// An agent Devixar can start.

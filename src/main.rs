@@ -58,6 +58,7 @@ mod projects;
 mod query_results;
 mod run_context;
 mod runtimes;
+mod safe_write;
 mod schemas;
 mod scratch;
 mod scrollbar;

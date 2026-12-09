@@ -123,7 +123,7 @@ impl LocalHistoryView {
             if let Some(dir) = version.path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            std::fs::write(&version.path, bytes)
+            crate::safe_write::write(&version.path, bytes)
         });
         match result {
             Ok(()) => {

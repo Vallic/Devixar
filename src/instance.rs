@@ -46,6 +46,8 @@ pub struct Server {
     listener: std::net::TcpListener,
     #[cfg(windows)]
     token: String,
+    /// Held while this Devixar runs; see [`Lock`].
+    _lock: Option<std::fs::File>,
 }
 
 /// Hands `targets` to a running Devixar, or makes this one the one that
@@ -93,46 +95,99 @@ fn answer(
     Ok(())
 }
 
-#[cfg(unix)]
-fn claim_in(dir: &Path, targets: &[Target]) -> Claim {
-    use std::os::unix::fs::PermissionsExt as _;
-    use std::os::unix::net::{UnixListener, UnixStream};
+/// Which Devixar runs is told by a lock on `instance.lock` in the data
+/// folder, held as long as it runs: a socket that does not answer yet may
+/// belong to one still starting, and is not taken from it.
+enum Lock {
+    /// This one holds it: no other runs.
+    Held(std::fs::File),
+    /// Another Devixar holds it.
+    Taken,
+    /// The lock file cannot be used (a file system without locks).
+    Unavailable,
+}
 
-    let path = dir.join("instance.sock");
-    let bind = || -> std::io::Result<UnixListener> {
-        let listener = UnixListener::bind(&path)?;
-        // Only this user may connect.
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        Ok(listener)
+fn lock(dir: &Path) -> Lock {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("instance.lock"));
+    let Ok(file) = file else {
+        return Lock::Unavailable;
     };
+    match file.try_lock() {
+        Ok(()) => Lock::Held(file),
+        Err(std::fs::TryLockError::WouldBlock) => Lock::Taken,
+        Err(std::fs::TryLockError::Error(_)) => Lock::Unavailable,
+    }
+}
+
+fn claim_in(dir: &Path, targets: &[Target]) -> Claim {
     if let Err(err) = std::fs::create_dir_all(dir) {
         log::warn!("{}: {err}", dir.display());
         return Claim::Alone;
     }
-    match bind() {
-        Ok(listener) => return Claim::Primary(Server { listener }),
-        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {}
-        Err(err) => {
-            log::warn!("{}: {err}", path.display());
-            return Claim::Alone;
+    match lock(dir) {
+        Lock::Held(lock) => listen(dir, Some(lock)),
+        Lock::Taken => {
+            // It may be starting still: it listens in a moment.
+            let deadline = std::time::Instant::now() + ANSWER;
+            loop {
+                match forward(dir, targets) {
+                    Ok(()) => return Claim::Forwarded,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(err) => {
+                        log::warn!("the running Devixar does not answer: {err}");
+                        return Claim::Alone;
+                    }
+                }
+            }
+        }
+        Lock::Unavailable => {
+            if forward(dir, targets).is_ok() {
+                return Claim::Forwarded;
+            }
+            listen(dir, None)
         }
     }
+}
+
+/// Hands `targets` to the running Devixar.
+#[cfg(unix)]
+fn forward(dir: &Path, targets: &[Target]) -> std::io::Result<()> {
+    let mut stream = std::os::unix::net::UnixStream::connect(dir.join("instance.sock"))?;
+    stream.set_read_timeout(Some(ANSWER))?;
+    stream.set_write_timeout(Some(ANSWER))?;
     let request = Request {
         token: String::new(),
         targets: targets.to_vec(),
     };
-    let forwarded = UnixStream::connect(&path).and_then(|mut stream| {
-        stream.set_read_timeout(Some(ANSWER))?;
-        stream.set_write_timeout(Some(ANSWER))?;
-        send(&mut stream, &request)
-    });
-    if forwarded.is_ok() {
-        return Claim::Forwarded;
-    }
-    // Nobody answers: the socket of a Devixar that crashed.
+    send(&mut stream, &request)
+}
+
+/// Starts listening for later starts. A socket left there is one of a
+/// Devixar that crashed: the lock says none runs.
+#[cfg(unix)]
+fn listen(dir: &Path, lock: Option<std::fs::File>) -> Claim {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixListener;
+
+    let path = dir.join("instance.sock");
     let _ = std::fs::remove_file(&path);
-    match bind() {
-        Ok(listener) => Claim::Primary(Server { listener }),
+    let bound = UnixListener::bind(&path).and_then(|listener| {
+        // Only this user may connect.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(listener)
+    });
+    match bound {
+        Ok(listener) => Claim::Primary(Server {
+            listener,
+            _lock: lock,
+        }),
         Err(err) => {
             log::warn!("{}: {err}", path.display());
             Claim::Alone
@@ -141,35 +196,34 @@ fn claim_in(dir: &Path, targets: &[Target]) -> Claim {
 }
 
 #[cfg(windows)]
-fn claim_in(dir: &Path, targets: &[Target]) -> Claim {
-    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+#[derive(Serialize, Deserialize)]
+struct Address {
+    port: u16,
+    token: String,
+}
 
-    #[derive(Serialize, Deserialize)]
-    struct Address {
-        port: u16,
-        token: String,
-    }
+#[cfg(windows)]
+fn forward(dir: &Path, targets: &[Target]) -> std::io::Result<()> {
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+
+    let text = std::fs::read_to_string(dir.join("instance.json"))?;
+    let address: Address = serde_json::from_str(&text)?;
+    let request = Request {
+        token: address.token,
+        targets: targets.to_vec(),
+    };
+    let at = SocketAddr::from((Ipv4Addr::LOCALHOST, address.port));
+    let mut stream = TcpStream::connect_timeout(&at, Duration::from_secs(1))?;
+    stream.set_read_timeout(Some(ANSWER))?;
+    stream.set_write_timeout(Some(ANSWER))?;
+    send(&mut stream, &request)
+}
+
+#[cfg(windows)]
+fn listen(dir: &Path, lock: Option<std::fs::File>) -> Claim {
+    use std::net::{Ipv4Addr, TcpListener};
 
     let path = dir.join("instance.json");
-    if let Some(address) = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Address>(&text).ok())
-    {
-        let request = Request {
-            token: address.token,
-            targets: targets.to_vec(),
-        };
-        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, address.port));
-        let forwarded =
-            TcpStream::connect_timeout(&at, Duration::from_secs(1)).and_then(|mut stream| {
-                stream.set_read_timeout(Some(ANSWER))?;
-                stream.set_write_timeout(Some(ANSWER))?;
-                send(&mut stream, &request)
-            });
-        if forwarded.is_ok() {
-            return Claim::Forwarded;
-        }
-    }
     let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) {
         Ok(listener) => listener,
         Err(err) => {
@@ -182,10 +236,12 @@ fn claim_in(dir: &Path, targets: &[Target]) -> Claim {
         port: listener.local_addr().map(|a| a.port()).unwrap_or_default(),
         token: token.clone(),
     };
-    let written = std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::write(&path, serde_json::to_string(&address).unwrap_or_default()));
-    match written {
-        Ok(()) => Claim::Primary(Server { listener, token }),
+    match std::fs::write(&path, serde_json::to_string(&address).unwrap_or_default()) {
+        Ok(()) => Claim::Primary(Server {
+            listener,
+            token,
+            _lock: lock,
+        }),
         Err(err) => {
             log::warn!("{}: {err}", path.display());
             Claim::Alone
@@ -213,11 +269,14 @@ impl Server {
         let spawned = std::thread::Builder::new()
             .name("devixar-instance".into())
             .spawn(move || {
+                // All of it, its lock too, for as long as the thread runs
+                // (a closure would take only the fields it uses).
+                let server = self;
                 #[cfg(unix)]
                 let token = String::new();
                 #[cfg(windows)]
-                let token = self.token.clone();
-                for stream in self.listener.incoming() {
+                let token = server.token.clone();
+                for stream in server.listener.incoming() {
                     let Ok(mut stream) = stream else { continue };
                     let _ = stream.set_read_timeout(Some(ANSWER));
                     let _ = stream.set_write_timeout(Some(ANSWER));
@@ -408,6 +467,33 @@ mod tests {
         };
         drop(server);
         assert!(matches!(claim_in(&dir, &[]), Claim::Primary(_)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_start_waits_for_one_still_starting() {
+        let dir = dir("starting");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Two start at once: the first has the lock, and listens a moment
+        // later. The second must not run too.
+        let super::Lock::Held(lock) = super::lock(&dir) else {
+            panic!("the lock should be free");
+        };
+        let (tx, rx) = smol::channel::unbounded();
+        let first = {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                let Claim::Primary(server) = super::listen(&dir, Some(lock)) else {
+                    panic!("the first start should listen");
+                };
+                server.serve(tx);
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            })
+        };
+        assert!(matches!(claim_in(&dir, &[]), Claim::Forwarded));
+        assert!(smol::block_on(rx.recv()).unwrap().is_empty());
+        first.join().unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 

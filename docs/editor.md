@@ -28,7 +28,8 @@ The title bar has the branch switcher next to Tasks, and the gear that opens
 
 **Files in the project tree.** Ctrl+click and Shift+click (or Shift+Up and
 Shift+Down) select several rows; the right-click menu and Delete then act
-on all of them. Ctrl+C or Ctrl+X and then Ctrl+V copy or move files into
+on all of them; Delete moves to the trash (a file that cannot go there is
+deleted for good only after a second question). Ctrl+C or Ctrl+X and then Ctrl+V copy or move files into
 the selected folder (a file's folder when a file is selected), and Ctrl+D
 duplicates: a copy that would take an existing name is called `a copy.txt`,
 then `a copy 2.txt`. Drag rows onto a folder to move them, after a
@@ -181,10 +182,12 @@ Settings → Editor → Emmet turns it off.
   `tests` folder).
 - **Replace in Files** (Ctrl+Shift+R, or the replace button): type the
   replacement and press Enter or "Replace All…". A list of the files with
-  matches comes first, each with a checkbox and its count; nothing changes
-  before you press Replace. Files open in a tab change there, where Ctrl+Z
-  undoes it; the others change on disk after their content went to Local
-  History. With a regular expression, `$1` or `${name}` put in a group
+  matches comes first, each with a checkbox and its count; nothing changes,
+  and nothing is saved, before you press Replace. Files open in a tab change
+  there, where Ctrl+Z undoes it, and their matches are counted in the tab,
+  unsaved edits included; the others change on disk after their content
+  went to Local History. A file that changed after the list was made is
+  left as it is, and the note after Replace says how many. With a regular expression, `$1` or `${name}` put in a group
   (`${1}x` when letters follow). Files over 2 MB and files that are not
   UTF-8 are left alone, and the list says how many.
 - **Go to File** (Ctrl+Shift+N): fuzzy; `file:line` works.
@@ -408,6 +411,15 @@ task passes. Short confirmations still pop up and fade.
   the first off.
 - Autosave never overwrites a file that changed on disk while you had
   unsaved edits in it, or one that was deleted: the tab's banner asks.
+  Neither do Save All and closing the window. Ctrl+S in such a tab asks you
+  to choose first (Load Disk Version or Keep My Changes); in a deleted
+  file's tab it creates the file again.
+- Closing the window or the project saves every modified file. A file that
+  could not be saved, or waits for its banner, is named in a question
+  before its edits are lost; so are programs still running in the terminal.
+- A save never leaves half a file: the new content is written beside it and
+  then takes its place. Permissions and symbolic links stay; a file with
+  other hard links, or another owner, is written in place.
 - Saves after a pause in typing skip trimming trailing whitespace and
   adding the final newline, which would move text under the cursor; the
   other saves do them. Devixar's own settings, keymap and themes wait for

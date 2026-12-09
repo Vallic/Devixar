@@ -46,6 +46,7 @@ install folders):
 | Qwen Code | `qwen` |
 | Goose | `goose session` |
 | Crush | `crush` |
+| Mistral Vibe | `vibe` |
 
 Settings → Coding Agents shows which of them were found, and where.
 
@@ -130,6 +131,7 @@ your own. Picking one starts it, and the window starts it again next time.
 | Codex | `codex-acp`, Zed's adapter for it |
 | OpenCode | `opencode acp` |
 | Kimi Code | `kimi acp` |
+| Mistral Vibe | `vibe-acp` |
 
 Claude Code and Codex do not speak ACP themselves. Where Claude Code or
 Codex is installed and its adapter is not, Devixar runs the adapter with

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,20 +46,29 @@ pub fn listen(
     }
     let (tx, rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
+    // Where to connect to wake each listener when the session ends.
+    let mut wake = Vec::new();
     for listener in listeners {
         let (tx, stop) = (tx.clone(), stop.clone());
-        listener.set_nonblocking(true)?;
+        if let Ok(mut addr) = listener.local_addr() {
+            if addr.ip().is_unspecified() {
+                addr.set_ip(match addr {
+                    SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+                    SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+                });
+            }
+            wake.push(addr);
+        }
+        // Blocks until a connection comes; the end of the session makes
+        // one, after which the loop sees `stop`.
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
+                    Ok(_) if stop.load(Ordering::Relaxed) => break,
                     Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
                         if tx.send(Input::Connected(stream)).is_err() {
                             return;
                         }
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(100));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(500)),
                 }
@@ -84,6 +93,9 @@ pub fn listen(
             }
         }
         stop.store(true, Ordering::Relaxed);
+        for addr in wake {
+            _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        }
         if let Some(conn) = manager.active.take() {
             let _ = conn.out.shutdown(Shutdown::Both);
         }

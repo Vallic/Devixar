@@ -4,7 +4,9 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -315,7 +317,13 @@ fn status_view(status: &Status) -> (String, Vec<Button>) {
                 })
                 .primary()
                 .small()
-                .on_click(|_, _, cx| update::install(cx));
+                .on_click(|_, window, cx| {
+                    // The Windows installer needs Devixar closed.
+                    if update::install_quits() && !saved_for_quitting(window, cx) {
+                        return;
+                    }
+                    update::install(cx)
+                });
             let notes = Button::new("update-notes")
                 .label("Release Notes")
                 .ghost()
@@ -332,8 +340,9 @@ fn status_view(status: &Status) -> (String, Vec<Button>) {
                 .primary()
                 .small()
                 .on_click(|_, window, cx| {
-                    window.dispatch_action(Box::new(crate::editor::SaveAll), cx);
-                    update::restart(cx);
+                    if saved_for_quitting(window, cx) {
+                        update::restart(cx);
+                    }
                 });
             (
                 format!("{} is installed. Restart to use it.", release.version),
@@ -342,6 +351,23 @@ fn status_view(status: &Status) -> (String, Vec<Button>) {
         }
         Status::Failed(err) => (format!("Could not update: {err}"), vec![check()]),
     }
+}
+
+/// Saves every window's files before Devixar quits for an update; false,
+/// with the reason shown, when some could not be saved.
+fn saved_for_quitting(window: &mut Window, cx: &mut App) -> bool {
+    let unsaved = crate::app_root::save_everything(window, cx);
+    if unsaved.is_empty() {
+        return true;
+    }
+    window.push_notification(
+        format!(
+            "Not saved: {}. Save or close them first; a file that changed on disk asks in its tab.",
+            unsaved.join(", ")
+        ),
+        cx,
+    );
+    false
 }
 
 #[cfg(test)]

@@ -31,9 +31,22 @@ fn project_dir(root: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    crate::settings::data_dir()
-        .join("history")
-        .join(format!("{name}-{hash:016x}"))
+    store().join(format!("{name}-{hash:016x}"))
+}
+
+/// Where the versions of every project are kept.
+fn store() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = TEST_STORE.with(|dir| dir.borrow().clone()) {
+        return dir;
+    }
+    crate::settings::data_dir().join("history")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own store, so that tests never write to the user's.
+    static TEST_STORE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 fn versions_dir(root: &Path, path: &Path) -> Option<PathBuf> {
@@ -63,6 +76,15 @@ pub fn record(root: &Path, path: &Path, days: u64) {
     let Ok(bytes) = std::fs::read(path) else {
         return;
     };
+    record_bytes(root, path, &bytes, days);
+}
+
+/// Keeps `bytes` as a version of `path`: the content it had when it was
+/// read, which may be gone from the disk by now.
+pub fn record_bytes(root: &Path, path: &Path, bytes: &[u8], days: u64) {
+    if days == 0 || bytes.len() as u64 > MAX_SIZE {
+        return;
+    }
     if bytes[..bytes.len().min(8000)].contains(&0) {
         return;
     }
@@ -80,7 +102,7 @@ pub fn record(root: &Path, path: &Path, days: u64) {
         return;
     }
     let copy = dir.join(format!("{}.{EXT}", millis(SystemTime::now())));
-    if let Err(err) = std::fs::write(&copy, &bytes) {
+    if let Err(err) = std::fs::write(&copy, bytes) {
         log::warn!("local history: {}: {err}", copy.display());
         return;
     }
@@ -257,6 +279,8 @@ mod tests {
     #[test]
     fn records_versions_without_duplicates() {
         let root = std::env::temp_dir().join(format!("devixar-history-{}", std::process::id()));
+        let store = root.with_extension("store");
+        TEST_STORE.with(|dir| *dir.borrow_mut() = Some(store.clone()));
         let file = root.join("src/a.txt");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "one").unwrap();
@@ -275,7 +299,13 @@ mod tests {
         std::fs::write(&file, "three").unwrap();
         record(&root, &file, 0);
         assert_eq!(versions(&root, &file).len(), 2);
-        let _ = std::fs::remove_dir_all(project_dir(&root));
+        // What was read before, though the disk has another content now.
+        std::thread::sleep(Duration::from_millis(5));
+        record_bytes(&root, &file, b"before", 3);
+        let found = versions(&root, &file);
+        assert_eq!(std::fs::read_to_string(&found[0].copy).unwrap(), "before");
+        assert!(project_dir(&root).starts_with(&store));
+        let _ = std::fs::remove_dir_all(&store);
         let _ = std::fs::remove_dir_all(&root);
     }
 
