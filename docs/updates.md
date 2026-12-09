@@ -14,7 +14,7 @@ How the update is installed depends on how Devixar was installed:
 
 | Installed as | Update |
 | --- | --- |
-| AppImage | The AppImage file is replaced; restart to use the new version. |
+| AppImage | The AppImage file is replaced under the same name; restart to use the new version. |
 | `.deb` / `.rpm` | The new package is installed with `pkexec` (apt, dnf, zypper or rpm), which asks for your password. |
 | macOS app | The app bundle is replaced; restart to use it. |
 | Windows installer | The new installer runs and Devixar closes. |
@@ -23,3 +23,14 @@ How the update is installed depends on how Devixar was installed:
 
 Settings → About shows which of these applies, the version, and the release
 notes of a new version.
+
+An updated AppImage keeps its file name, so a name with a version in it, such
+as `Devixar-0.1.0-x86_64.AppImage`, can show an older version than the one
+inside; Settings → About shows the one you run. Devixar doesn't rename the
+file: the app launcher entry, AppImage managers, docks and scripts start it by
+its path. Give it a name without a version instead, as
+[Getting started](getting-started.md#install-a-release) shows.
+
+AppImage managers can update Devixar too. Each AppImage carries update
+information that points to the latest release (dev builds: the `dev`
+pre-release), with a `.zsync` file next to it for each download.

@@ -16,6 +16,18 @@ Packages are published on the
 The Linux packages are built for x86_64 and aarch64. The macOS and Windows
 builds are new and less tested than the Linux ones.
 
+The AppImage runs from wherever you keep it. Save it under a name without the
+version: updates replace the file and keep its name, so the launcher entry,
+AppImage managers and anything else that starts it keep finding it. Then add
+it to the app launcher:
+
+```sh
+mkdir -p ~/Applications
+mv ~/Downloads/Devixar-X.Y.Z-x86_64.AppImage ~/Applications/Devixar.AppImage
+chmod +x ~/Applications/Devixar.AppImage
+~/Applications/Devixar.AppImage --install-desktop
+```
+
 Devixar checks for new versions; see [Updates](updates.md).
 
 ## Build from source
@@ -125,16 +137,16 @@ hands the folders and files to the running Devixar, which opens each in the
 window that shows its project, else in a new window, and exits. A file
 opens in the window whose project holds it.
 
-New Window in the same menu (or in Find Action) opens a window with the start
-screen. Close Project closes the window when other windows are open; in the
+Projects… in the same menu (in Find Action, "Projects… (New Window)") opens
+a window with the start screen. Close Project closes the window when other windows are open; in the
 last window it goes back to the start screen. Closing the last window quits
 Devixar.
 
 ## The start screen
 
-The start screen lists your projects, grouped by language or by folder
-(`project_grouping = "language"` or `"location"` in
-[settings](settings.md)). Projects can have names of your own: Rename… in a
+The start screen lists your projects, grouped by language or by folder, or
+as one list with the latest opened first (`project_grouping = "language"`,
+`"location"` or `"recent"` in [settings](settings.md)). Projects can have names of your own: Rename… in a
 project's menu.
 
 **Import…** brings over the projects of JetBrains IDEs and VS Code: it lists

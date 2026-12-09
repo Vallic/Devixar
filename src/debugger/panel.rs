@@ -14,7 +14,7 @@ impl Debugger {
         &self,
         id: &'static str,
         icon: IconName,
-        tooltip: &'static str,
+        tooltip: String,
         enabled: bool,
         cx: &mut Context<Self>,
         f: fn(&mut Self, &mut Context<Self>),
@@ -49,7 +49,7 @@ impl Debugger {
             .child(self.tool_button(
                 "debug-resume",
                 IconName::Play,
-                "Resume Program (F9)",
+                crate::shortcuts::hint("Resume Program", "debug-resume", cx),
                 paused,
                 cx,
                 |d, cx| d.step(Command::Resume, cx),
@@ -57,7 +57,7 @@ impl Debugger {
             .child(self.tool_button(
                 "debug-over",
                 IconName::RedoDot,
-                "Step Over (F8)",
+                crate::shortcuts::hint("Step Over", "step-over", cx),
                 paused,
                 cx,
                 |d, cx| d.step(Command::StepOver, cx),
@@ -65,7 +65,7 @@ impl Debugger {
             .child(self.tool_button(
                 "debug-into",
                 IconName::ArrowDownToDot,
-                "Step Into (F7)",
+                crate::shortcuts::hint("Step Into", "step-into", cx),
                 paused,
                 cx,
                 |d, cx| d.step(Command::StepInto, cx),
@@ -73,7 +73,7 @@ impl Debugger {
             .child(self.tool_button(
                 "debug-out",
                 IconName::ArrowUpFromDot,
-                "Step Out (Shift+F8)",
+                crate::shortcuts::hint("Step Out", "step-out", cx),
                 paused,
                 cx,
                 |d, cx| d.step(Command::StepOut, cx),
@@ -81,7 +81,7 @@ impl Debugger {
             .child(self.tool_button(
                 "debug-stop",
                 IconName::Square,
-                "Stop (Ctrl+F2)",
+                crate::shortcuts::hint("Stop", "debug-stop", cx),
                 self.handle.is_some(),
                 cx,
                 |d, cx| d.stop(cx),
@@ -126,15 +126,18 @@ impl Debugger {
             .overflow_y_scroll()
             .py_1();
         if self.frames.is_empty() {
+            let debug = crate::shortcuts::key("debug", cx);
             let hint = match (self.state, self.xdebug_port) {
                 (RunState::Running, _) => "Running…".to_string(),
                 (_, Some(port)) => format!(
-                    "Waiting for PHP on port {port}. Shift+F9 runs the PHP file or test at the cursor with Xdebug; \
+                    "Waiting for PHP on port {port}. {debug} runs the PHP file or test at the cursor with Xdebug; \
                      web requests come in when Xdebug is on (ddev xdebug on, or a browser Xdebug helper)."
                 ),
-                _ => "Shift+F9 debugs the Go test or program at the cursor (Delve), or the PHP file or test \
-                      (Xdebug). Click in the gutter or press Ctrl+F8 for a breakpoint."
-                    .to_string(),
+                _ => format!(
+                    "{debug} debugs the Go test or program at the cursor (Delve), or the PHP file or test \
+                     (Xdebug). Click in the gutter or press {} for a breakpoint.",
+                    crate::shortcuts::key("toggle-breakpoint", cx)
+                ),
             };
             return list.child(
                 div()

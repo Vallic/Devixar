@@ -224,8 +224,6 @@ impl CsvView {
 
     fn reparse(&mut self, delay: Duration, cx: &mut Context<Self>) {
         let (text, delimiter, header) = (self.text.clone(), self.delimiter, self.header);
-        // Query results write NULL for NULL.
-        let results = crate::db::is_results(&self.path);
         let char_width = cx.theme().font_size * 0.6;
         self.parse_task = cx.spawn(async move |this, cx| {
             if !delay.is_zero() {
@@ -245,8 +243,7 @@ impl CsvView {
                         .into_iter()
                         .map(|r| r.into_iter().map(SharedString::from).collect())
                         .collect();
-                    let grid = Grid::new(columns, rows, char_width);
-                    (if results { grid.null_as("NULL") } else { grid }, cut)
+                    (Grid::new(columns, rows, char_width), cut)
                 })
                 .await;
             this.update(cx, |this, cx| {

@@ -449,7 +449,9 @@ impl EditorPane {
                 None => (total, false),
             }
         };
-        let step = |id: &'static str, icon: IconName, tooltip: &'static str, forward: bool| {
+        let previous_tip = crate::shortcuts::hint("Previous match", "find-previous", cx);
+        let next_tip = crate::shortcuts::hint("Next match", "find-next", cx);
+        let step = |id: &'static str, icon: IconName, tooltip: String, forward: bool| {
             Button::new(id)
                 .icon(icon)
                 .ghost()
@@ -487,15 +489,10 @@ impl EditorPane {
             .child(step(
                 "find-previous",
                 IconName::ArrowUp,
-                "Previous match (Shift+F3)",
+                previous_tip,
                 false,
             ))
-            .child(step(
-                "find-next",
-                IconName::ArrowDown,
-                "Next match (F3)",
-                true,
-            ))
+            .child(step("find-next", IconName::ArrowDown, next_tip, true))
             .child(
                 div()
                     .px_1()
@@ -514,7 +511,7 @@ impl EditorPane {
                     .ghost()
                     .xsmall()
                     .selected(bar.replace)
-                    .tooltip("Replace (Ctrl+R)")
+                    .tooltip(crate::shortcuts::hint("Replace", "replace", cx))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(bar) = this.find.as_mut() {
                             bar.replace = !bar.replace;

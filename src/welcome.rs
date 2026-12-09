@@ -1,6 +1,6 @@
 //! The start screen: every project opened before, grouped by language or by
-//! the folder it is in, with a search box, Open… and Settings. Projects can
-//! be given a name of their own.
+//! the folder it is in, or listed latest first, with a search box, Open…
+//! and Settings. Projects can be given a name of their own.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -205,10 +205,12 @@ impl Welcome {
     }
 
     /// Indices into `projects` matching the search, grouped and sorted:
-    /// groups by name, projects by name.
+    /// groups by name, projects by name. Grouped by "recent", one group
+    /// in the order they were last opened.
     fn groups(&self, cx: &App) -> Vec<(String, Vec<usize>)> {
         let query = self.search.read(cx).value().trim().to_lowercase();
-        let by_location = Settings::global(cx).project_grouping == "location";
+        let grouping = Settings::global(cx).project_grouping.as_str();
+        let (by_location, recent) = (grouping == "location", grouping == "recent");
         let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
         for (ix, project) in self.projects.iter().enumerate() {
             if !query.is_empty()
@@ -217,7 +219,9 @@ impl Welcome {
             {
                 continue;
             }
-            let group = if by_location {
+            let group = if recent {
+                "Recent".into()
+            } else if by_location {
                 projects::tilde(&projects::location(&project.root))
             } else {
                 match &project.language {
@@ -229,6 +233,10 @@ impl Welcome {
                 Some((_, list)) => list.push(ix),
                 None => groups.push((group, vec![ix])),
             }
+        }
+        if recent {
+            // `projects` is the session's list: latest first.
+            return groups;
         }
         groups.sort_by_key(|(name, _)| (name == "Other", name.to_lowercase()));
         for (_, list) in &mut groups {
@@ -439,12 +447,12 @@ impl Render for Welcome {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let groups = self.groups(cx);
-        let by_location = Settings::global(cx).project_grouping == "location";
+        let grouping = Settings::global(cx).project_grouping.clone();
         let group_menu = Button::new("group-by")
-            .label(if by_location {
-                "Group by Location"
-            } else {
-                "Group by Language"
+            .label(match grouping.as_str() {
+                "location" => "Group by Location",
+                "recent" => "Most Recent First",
+                _ => "Group by Language",
             })
             .ghost()
             .small()
@@ -458,16 +466,23 @@ impl Render for Welcome {
                         cx.set_global(Settings::load());
                     }
                 };
-                menu.item(
-                    PopupMenuItem::new("Group by Language")
-                        .checked(!by_location)
-                        .on_click(set("language")),
-                )
-                .item(
-                    PopupMenuItem::new("Group by Location")
-                        .checked(by_location)
-                        .on_click(set("location")),
-                )
+                [
+                    ("Group by Language", "language"),
+                    ("Group by Location", "location"),
+                    ("Most Recent First", "recent"),
+                ]
+                .into_iter()
+                .fold(menu, |menu, (label, value)| {
+                    let checked = match value {
+                        "language" => !matches!(grouping.as_str(), "location" | "recent"),
+                        _ => grouping == value,
+                    };
+                    menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(checked)
+                            .on_click(set(value)),
+                    )
+                })
             });
 
         let mut list = v_flex().gap_4().pb_6();

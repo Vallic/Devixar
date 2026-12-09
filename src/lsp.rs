@@ -31,11 +31,14 @@ use crate::settings::Settings;
 actions!(lsp, [FormatDocument]);
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(
-        "ctrl-alt-l",
-        FormatDocument,
-        Some("Workspace && !Terminal"),
-    )]);
+    crate::keymap::bind_built_in(
+        cx,
+        [KeyBinding::new(
+            "ctrl-alt-l",
+            FormatDocument,
+            Some("Workspace && !Terminal"),
+        )],
+    );
 }
 
 // ------------------------------------------------------------------ uris
@@ -932,6 +935,9 @@ pub struct ServerStatus {
     /// When no server is installed: the server and the command that
     /// installs it here.
     pub install: Option<(String, String)>,
+    /// When no server is installed: the command to copy, the one that runs
+    /// here or else the first one listed (its package manager isn't here yet).
+    pub copy: Option<String>,
 }
 
 /// What the Notifications window hears about.
@@ -1223,11 +1229,20 @@ impl LspStore {
                         .find_map(|s| s.installer().map(|i| (s.command.clone(), i.command)))
                 })
                 .flatten();
+            let copy = match &install {
+                Some((_, command)) => Some(command.clone()),
+                None if !installed => language
+                    .servers
+                    .iter()
+                    .find_map(|s| s.install.first().cloned()),
+                None => None,
+            };
             out.push(ServerStatus {
                 language: language.display_name().to_string(),
                 health,
                 detail,
                 install,
+                copy,
             });
         }
         out
@@ -2056,12 +2071,17 @@ impl LspStore {
             comment: language.line_comment.clone(),
         });
         let editor = editor.downgrade();
+        let sql = language.id == "sql";
         // Wide enough for a class with its namespace beside it.
         let menu_width = gpui_kit::component::Theme::global(cx).font_size * 46.;
         state.update(cx, |state, _| {
             let lsp = state.lsp_mut();
             lsp.completion_menu.max_width = menu_width;
-            lsp.completion_provider = Some(provider.clone());
+            // SQL completes the tables and columns of the connection the
+            // file runs on (sql_complete), which a server does not know.
+            if !sql {
+                lsp.completion_provider = Some(provider.clone());
+            }
             lsp.hover_provider = Some(provider.clone());
             lsp.definition_provider = Some(provider.clone());
             lsp.code_action_providers = vec![provider];

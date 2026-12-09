@@ -13,7 +13,7 @@ the editor reloads them as they change.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/screenshot-dark.png">
-  <img alt="Devixar: project tree, editor, structure panel and terminal" src="docs/images/screenshot-light.png">
+  <img alt="Devixar: project tree, editor, structure panel and a test task run in the terminal" src="docs/images/screenshot-light.png">
 </picture>
 
 ## Features

@@ -17,11 +17,14 @@ const CONTEXT: &str = "Locations";
 
 pub fn init(cx: &mut App) {
     let context = Some(CONTEXT);
-    cx.bind_keys([
-        KeyBinding::new("up", SelectPrevious, context),
-        KeyBinding::new("down", SelectNext, context),
-        KeyBinding::new("enter", OpenSelected, context),
-    ]);
+    crate::keymap::bind_built_in(
+        cx,
+        [
+            KeyBinding::new("up", SelectPrevious, context),
+            KeyBinding::new("down", SelectNext, context),
+            KeyBinding::new("enter", OpenSelected, context),
+        ],
+    );
 }
 
 /// What a place is marked with.
@@ -119,7 +122,7 @@ impl Focusable for LocationsPanel {
 impl LocationsPanel {
     pub fn new(
         name: &'static str,
-        empty: &'static str,
+        empty: impl Into<SharedString>,
         root: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {

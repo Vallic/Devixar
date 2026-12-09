@@ -23,11 +23,14 @@ const LINE_LIMIT: usize = 1000;
 
 pub fn init(cx: &mut App) {
     let inner = Some("TreeSearch > Input");
-    cx.bind_keys([
-        KeyBinding::new("up", SelectPrevious, inner),
-        KeyBinding::new("down", SelectNext, inner),
-        KeyBinding::new("escape", ClearSearch, inner),
-    ]);
+    crate::keymap::bind_built_in(
+        cx,
+        [
+            KeyBinding::new("up", SelectPrevious, inner),
+            KeyBinding::new("down", SelectNext, inner),
+            KeyBinding::new("escape", ClearSearch, inner),
+        ],
+    );
 }
 
 pub enum TreeSearchEvent {

@@ -55,17 +55,20 @@ pub const EXECUTION_ICON: &str = "icons/devixar-execution.svg";
 
 pub fn init(cx: &mut App) {
     cx.set_global(DebugState::default());
-    cx.bind_keys([
-        KeyBinding::new("shift-f9", Debug, Some(WORKSPACE)),
-        KeyBinding::new("f9", Resume, Some(NOT_TERMINAL)),
-        KeyBinding::new("f8", StepOver, Some(NOT_TERMINAL)),
-        KeyBinding::new("f7", StepInto, Some(NOT_TERMINAL)),
-        KeyBinding::new("shift-f8", StepOut, Some(NOT_TERMINAL)),
-        KeyBinding::new("ctrl-f2", StopDebug, Some(WORKSPACE)),
-        KeyBinding::new("ctrl-f8", ToggleBreakpoint, Some(WORKSPACE)),
-        KeyBinding::new("ctrl-shift-f8", EditBreakpoint, Some(WORKSPACE)),
-        KeyBinding::new("alt-5", ToggleDebugWindow, Some(WORKSPACE)),
-    ]);
+    crate::keymap::bind_built_in(
+        cx,
+        [
+            KeyBinding::new("shift-f9", Debug, Some(WORKSPACE)),
+            KeyBinding::new("f9", Resume, Some(NOT_TERMINAL)),
+            KeyBinding::new("f8", StepOver, Some(NOT_TERMINAL)),
+            KeyBinding::new("f7", StepInto, Some(NOT_TERMINAL)),
+            KeyBinding::new("shift-f8", StepOut, Some(NOT_TERMINAL)),
+            KeyBinding::new("ctrl-f2", StopDebug, Some(WORKSPACE)),
+            KeyBinding::new("ctrl-f8", ToggleBreakpoint, Some(WORKSPACE)),
+            KeyBinding::new("ctrl-shift-f8", EditBreakpoint, Some(WORKSPACE)),
+            KeyBinding::new("alt-5", ToggleDebugWindow, Some(WORKSPACE)),
+        ],
+    );
 }
 
 // ------------------------------------------------------------ breakpoints

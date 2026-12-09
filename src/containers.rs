@@ -1,10 +1,14 @@
 //! The Containers tool window: Docker and Podman containers, grouped by
-//! their Compose project (DDEV's too), this project's first. Start, stop and
-//! restart them; logs and a shell open in terminal tabs. The list refreshes
+//! their Compose project (DDEV's too): this project's, or every project's.
+//! Start, stop and restart them; logs and a shell open in terminal tabs; the
+//! pages they serve open in the browser, by their site name (DDEV, Traefik,
+//! nginx-proxy) or the port published on this machine. The list refreshes
 //! every few seconds while the window shows.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
@@ -57,6 +61,17 @@ pub struct Container {
     pub service: Option<String>,
     /// The folder the Compose project was started from.
     pub working_dir: Option<PathBuf>,
+    /// The pages it serves, while it runs.
+    pub links: Vec<Link>,
+}
+
+/// A page a container serves: its site name through a router, or a port
+/// published on this machine.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub url: String,
+    /// "shop.ddev.site", ":8026", "localhost:8080".
+    pub label: String,
 }
 
 impl Container {
@@ -121,10 +136,204 @@ pub fn list(engine: Engine) -> anyhow::Result<Vec<Container>> {
         anyhow::bail!("{}: {}", engine.bin(), first_line(&message));
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    Ok(match engine {
+    let mut containers = match engine {
         Engine::Docker => parse_docker(&text),
         Engine::Podman => parse_podman(&text),
-    })
+    };
+    add_links(engine, &mut containers);
+    Ok(containers)
+}
+
+/// Ports whose protocol is not the web's: no page to open.
+const NOT_WEB: &[u16] = &[
+    21, 22, 25, 465, 587, 1025, 1433, 1521, 2181, 3306, 4369, 5432, 5671, 5672, 6379, 9042, 9092,
+    11211, 25672, 27017, 33060,
+];
+
+/// The ports published on this machine, from `docker ps`'s list
+/// ("0.0.0.0:8080->80/tcp, [::]:8080->80/tcp, 9000/tcp"): (here, inside).
+/// Ranges and UDP are left out.
+fn published(ports: &str) -> Vec<(u16, u16)> {
+    let mut found: Vec<(u16, u16)> = Vec::new();
+    for item in ports.split(',').map(str::trim) {
+        let Some((here, inside)) = item.split_once("->") else {
+            continue;
+        };
+        let (inside, protocol) = inside.split_once('/').unwrap_or((inside, "tcp"));
+        let here = here.rsplit(':').next().unwrap_or(here);
+        if protocol != "tcp" {
+            continue;
+        }
+        let (Ok(here), Ok(inside)) = (here.parse::<u16>(), inside.parse::<u16>()) else {
+            continue;
+        };
+        if !found.contains(&(here, inside)) {
+            found.push((here, inside));
+        }
+    }
+    found
+}
+
+/// The published ports that serve pages, on localhost.
+fn port_links(ports: &str) -> Vec<Link> {
+    published(ports)
+        .into_iter()
+        .filter(|(_, inside)| !NOT_WEB.contains(inside))
+        .map(|(here, inside)| {
+            let scheme = if matches!(inside, 443 | 8443) {
+                "https"
+            } else {
+                "http"
+            };
+            Link {
+                url: format!("{scheme}://localhost:{here}"),
+                label: format!("localhost:{here}"),
+            }
+        })
+        .collect()
+}
+
+/// The site names a router serves the container under, from its
+/// environment and labels: DDEV's and nginx-proxy's `VIRTUAL_HOST` (with
+/// DDEV's `HTTP_EXPOSE` and `HTTPS_EXPOSE`, "router port:container port"),
+/// Traefik's `Host(…)` rules.
+fn routed_links(env: &[&str], labels: &serde_json::Map<String, Value>) -> Vec<Link> {
+    let var = |name: &str| {
+        env.iter()
+            .find_map(|e| e.strip_prefix(name)?.strip_prefix('='))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let mut urls: Vec<(String, String, u16)> = Vec::new();
+    if let Some(host) =
+        var("VIRTUAL_HOST").and_then(|v| v.split(',').map(str::trim).find(|h| !h.is_empty()))
+    {
+        // By container port: HTTPS wins over HTTP for the same one.
+        let mut by_port: Vec<(String, (&str, u16))> = Vec::new();
+        for (scheme, name) in [("http", "HTTP_EXPOSE"), ("https", "HTTPS_EXPOSE")] {
+            for pair in var(name).unwrap_or_default().split(',') {
+                let Some((router, inside)) = pair.trim().split_once(':') else {
+                    continue;
+                };
+                let Ok(router) = router.parse::<u16>() else {
+                    continue;
+                };
+                match by_port.iter_mut().find(|(port, _)| port == inside) {
+                    Some((_, entry)) => *entry = (scheme, router),
+                    None => by_port.push((inside.to_string(), (scheme, router))),
+                }
+            }
+        }
+        if by_port.is_empty() {
+            urls.push(("http".into(), host.to_string(), 80));
+        }
+        for (_, (scheme, port)) in by_port {
+            urls.push((scheme.into(), host.to_string(), port));
+        }
+    }
+    for (key, value) in labels {
+        let Some(router) = key
+            .strip_prefix("traefik.http.routers.")
+            .and_then(|k| k.strip_suffix(".rule"))
+        else {
+            continue;
+        };
+        let label = |name: &str| {
+            labels
+                .get(&format!("traefik.http.routers.{router}.{name}"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        };
+        let secure = label("tls") == "true"
+            || !label("tls.certresolver").is_empty()
+            || label("entrypoints").contains("websecure")
+            || label("entrypoints").contains("https");
+        let scheme = if secure { "https" } else { "http" };
+        let port = if secure { 443 } else { 80 };
+        let rule = value.as_str().unwrap_or_default();
+        for part in rule.split("Host(").skip(1) {
+            let inside = part.split(')').next().unwrap_or_default();
+            for host in inside.split(',') {
+                let host = host
+                    .trim()
+                    .trim_matches(|c| c == '`' || c == '"' || c == '\'');
+                if !host.is_empty() && !host.contains('{') {
+                    urls.push((scheme.into(), host.to_string(), port));
+                }
+            }
+        }
+    }
+    let mut links: Vec<Link> = Vec::new();
+    for (scheme, host, port) in urls {
+        let default = matches!((scheme.as_str(), port), ("https", 443) | ("http", 80));
+        let url = if default {
+            format!("{scheme}://{host}")
+        } else {
+            format!("{scheme}://{host}:{port}")
+        };
+        if links.iter().any(|l| l.url == url) {
+            continue;
+        }
+        let label = if default {
+            host
+        } else {
+            format!("{host}:{port}")
+        };
+        links.push(Link { url, label });
+    }
+    links
+}
+
+/// The site names of containers, by id: what `inspect` gives does not change
+/// while the container lives.
+fn routes() -> &'static Mutex<HashMap<String, Vec<Link>>> {
+    static ROUTES: OnceLock<Mutex<HashMap<String, Vec<Link>>>> = OnceLock::new();
+    ROUTES.get_or_init(Default::default)
+}
+
+/// The running containers' pages: their site names, else their published
+/// ports.
+fn add_links(engine: Engine, containers: &mut [Container]) {
+    let unknown: Vec<String> = {
+        let routes = routes().lock().unwrap();
+        containers
+            .iter()
+            .filter(|c| c.running() && !routes.contains_key(&c.id))
+            .map(|c| c.id.clone())
+            .collect()
+    };
+    if !unknown.is_empty()
+        && let Ok(output) = Command::new(engine.bin())
+            .arg("inspect")
+            .args(&unknown)
+            .output()
+        && let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&output.stdout)
+    {
+        let mut routes = routes().lock().unwrap();
+        for item in &items {
+            let id: String = item["Id"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(12)
+                .collect();
+            let env: Vec<&str> = item["Config"]["Env"]
+                .as_array()
+                .map(|env| env.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let empty = serde_json::Map::new();
+            let labels = item["Config"]["Labels"].as_object().unwrap_or(&empty);
+            routes.insert(id, routed_links(&env, labels));
+        }
+        // Not inspected (gone meanwhile): asked again next time.
+    }
+    let routes = routes().lock().unwrap();
+    for container in containers.iter_mut().filter(|c| c.running()) {
+        container.links = match routes.get(&container.id) {
+            Some(links) if !links.is_empty() => links.clone(),
+            _ => port_links(&container.ports),
+        };
+    }
 }
 
 fn first_line(text: &str) -> &str {
@@ -154,6 +363,7 @@ fn parse_docker(text: &str) -> Vec<Container> {
                 project: non_empty(f[6]),
                 service: non_empty(f[7]),
                 working_dir: non_empty(f[8]).map(PathBuf::from),
+                links: Vec::new(),
             })
         })
         .collect()
@@ -204,6 +414,7 @@ fn parse_podman(text: &str) -> Vec<Container> {
                 working_dir: label("com.docker.compose.project.working_dir")
                     .or_else(|| label("io.podman.compose.project.working_dir"))
                     .map(PathBuf::from),
+                links: Vec::new(),
             }
         })
         .collect()
@@ -286,11 +497,13 @@ pub struct ContainersPanel {
     busy: Vec<String>,
     /// Stopped containers are listed too (old ones pile up).
     show_stopped: bool,
+    /// Every project's containers, not only this project's.
+    show_all: bool,
     /// Groups folded, by title.
     folded: std::collections::HashSet<String>,
     last_render: Instant,
     focus_handle: FocusHandle,
-    scroll: UniformListScrollHandle,
+    scroll: ScrollHandle,
     task: Task<()>,
     _poll: Task<()>,
 }
@@ -328,10 +541,11 @@ impl ContainersPanel {
             loading: false,
             busy: Vec::new(),
             show_stopped: false,
+            show_all: false,
             folded: Default::default(),
             last_render: Instant::now() - Duration::from_secs(60),
             focus_handle: cx.focus_handle(),
-            scroll: UniformListScrollHandle::new(),
+            scroll: ScrollHandle::new(),
             task: Task::ready(()),
             _poll: poll,
         }
@@ -363,9 +577,17 @@ impl ContainersPanel {
         cx.notify();
     }
 
+    /// The groups listed: this project's, or every one.
+    fn in_scope(&self) -> impl Iterator<Item = (usize, &Group)> {
+        self.groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| self.show_all || g.this_project)
+    }
+
     fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
-        for (g, group) in self.groups.iter().enumerate() {
+        for (g, group) in self.in_scope() {
             let shown: Vec<usize> = (0..group.containers.len())
                 .filter(|&c| self.show_stopped || group.containers[c].running())
                 .collect();
@@ -492,7 +714,7 @@ impl ContainersPanel {
                     .truncate()
                     .child(group.title.clone()),
             )
-            .when(group.this_project, |this| {
+            .when(group.this_project && self.show_all, |this| {
                 this.child(
                     div()
                         .flex_none()
@@ -546,15 +768,51 @@ impl ContainersPanel {
             _ => theme.muted_foreground,
         };
         let both = self.engines.len() > 1;
+        // The ports it publishes when they are not pages to open.
+        let ports = if container.links.is_empty() {
+            published(&container.ports)
+                .iter()
+                .map(|(here, inside)| format!("localhost:{here} → {inside}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            String::new()
+        };
         let detail = [
             Some(container.status.clone()),
-            (!container.ports.is_empty()).then(|| container.ports.clone()),
+            (!ports.is_empty()).then_some(ports),
             both.then(|| container.engine.bin().to_string()),
         ]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
         .join(" · ");
+        let links = container.links.iter().enumerate().map(|(ix, link)| {
+            let url = link.url.clone();
+            h_flex()
+                .id(SharedString::from(format!(
+                    "container-link-{}-{ix}",
+                    container.name
+                )))
+                .flex_none()
+                .gap_1()
+                .text_xs()
+                .text_color(theme.link)
+                .cursor_pointer()
+                .hover(|s| s.underline())
+                .child(Icon::new(IconName::ExternalLink).xsmall())
+                .tooltip({
+                    let tip = format!("Open {}", link.url);
+                    move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    }
+                })
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.open_url(&url)
+                })
+                .child(link.label.clone())
+        });
         let id = (g * 10_000 + c) as u64;
         let (start, logs, shell, restart) = (
             container.clone(),
@@ -563,17 +821,23 @@ impl ContainersPanel {
             container.clone(),
         );
         let running = container.running();
-        h_flex()
-            .id(SharedString::from(format!("container-{}", container.name)))
+        let has_links = !container.links.is_empty();
+        let row = h_flex()
+            .id(SharedString::from(format!(
+                "container-row-{}",
+                container.name
+            )))
             .h(px(ROW))
             .w_full()
             .overflow_hidden()
             .pl(px(22.))
             .pr_2()
             .gap_2()
-            .hover(|s| s.bg(theme.list_hover))
             .tooltip({
-                let text = format!("{}\n{}", container.name, container.image);
+                let text = format!(
+                    "{}\n{}\n{}",
+                    container.name, container.image, container.ports
+                );
                 move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
                 }
@@ -591,10 +855,15 @@ impl ContainersPanel {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .text_xs()
                             .truncate()
                             .text_color(theme.muted_foreground)
-                            .child(format!("{} · {detail}", short_image(&container.image))),
+                            .child(if has_links {
+                                detail
+                            } else {
+                                format!("{} · {detail}", short_image(&container.image))
+                            }),
                     ),
             )
             .child(
@@ -645,12 +914,32 @@ impl ContainersPanel {
                             .disabled(!running)
                             .on_click(cx.listener(move |this, _, _, cx| this.shell(&shell, cx))),
                     ),
-            )
+            );
+        // The links on a line of their own, as wide as the row, under the
+        // name (past the dot), wrapping when they don't fit.
+        v_flex()
+            .id(SharedString::from(format!("container-{}", container.name)))
+            .w_full()
+            .hover(|s| s.bg(theme.list_hover))
+            .child(row)
+            .when(has_links, |this| {
+                this.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_x_3()
+                        .gap_y_1()
+                        .pl(px(38.))
+                        .pr_2()
+                        .pb_2()
+                        .children(links),
+                )
+            })
             .into_any_element()
     }
 }
 
-/// Every row's height: the list draws rows of one height.
+/// A group's and a container's row height; a container's links add a line
+/// under it.
 const ROW: f32 = 40.;
 
 /// `ddev/ddev-dbserver-mysql-8.0:v1.25.6-foreo-built` → `ddev-dbserver-mysql-8.0:v1.25.6-foreo-built`.
@@ -670,20 +959,36 @@ impl Render for ContainersPanel {
             self.refresh(cx);
         }
         let theme = cx.theme().clone();
-        let rows = std::rc::Rc::new(self.rows());
-        let total: usize = self.groups.iter().map(|g| g.containers.len()).sum();
+        let list: Vec<AnyElement> = self
+            .rows()
+            .into_iter()
+            .map(|row| match row {
+                Row::Group(g) => self.render_group(g, cx),
+                Row::Container(g, c) => self.render_container(g, c, cx),
+            })
+            .collect();
+        let total: usize = self.in_scope().map(|(_, g)| g.containers.len()).sum();
         let running: usize = self
-            .groups
-            .iter()
-            .flat_map(|g| &g.containers)
+            .in_scope()
+            .flat_map(|(_, g)| &g.containers)
             .filter(|c| c.running())
             .count();
+        let elsewhere: usize = self
+            .groups
+            .iter()
+            .filter(|g| !g.this_project)
+            .map(|g| g.containers.len())
+            .sum();
         let status = if self.engines.is_empty() && self.loaded {
             "Neither Docker nor Podman is installed.".to_string()
         } else if !self.loaded {
             "Reading containers…".to_string()
         } else if total == 0 && self.errors.is_empty() {
-            "No containers.".to_string()
+            if self.show_all {
+                "No containers.".to_string()
+            } else {
+                "No containers of this project.".to_string()
+            }
         } else {
             let engines = self
                 .engines
@@ -693,7 +998,6 @@ impl Render for ContainersPanel {
                 .join(" and ");
             format!("{running} of {total} running · {engines}")
         };
-        let count = rows.len();
         v_flex()
             .size_full()
             .track_focus(&self.focus_handle)
@@ -712,10 +1016,26 @@ impl Render for ContainersPanel {
                             .child(status),
                     )
                     .child(
+                        Button::new("containers-scope")
+                            .icon(IconName::Globe)
+                            .ghost()
+                            .small()
+                            .selected(self.show_all)
+                            .tooltip(if self.show_all {
+                                "Show this project's containers only"
+                            } else {
+                                "Show every project's containers"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_all = !this.show_all;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         Button::new("containers-stopped")
                             .icon(IconName::Eye)
                             .ghost()
-                            .xsmall()
+                            .small()
                             .selected(self.show_stopped)
                             .tooltip(if self.show_stopped {
                                 "Hide stopped containers"
@@ -731,11 +1051,28 @@ impl Render for ContainersPanel {
                         Button::new("containers-refresh")
                             .icon(IconName::RefreshCw)
                             .ghost()
-                            .xsmall()
+                            .small()
                             .tooltip("Refresh")
                             .loading(self.loading)
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                     ),
+            )
+            .when(
+                self.loaded && !self.show_all && total == 0 && elsewhere > 0,
+                |this| {
+                    this.child(
+                        h_flex().px_3().py_1().child(
+                            Button::new("containers-show-all")
+                                .label(format!("Show all containers ({elsewhere})"))
+                                .outline()
+                                .xsmall()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_all = true;
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                },
             )
             .children(self.errors.iter().map(|err| {
                 div()
@@ -751,21 +1088,15 @@ impl Render for ContainersPanel {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    // Not a uniform list: a row with links is taller. Few
+                    // enough rows to draw them all.
                     .child(
-                        uniform_list(
-                            "containers",
-                            count,
-                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                                range
-                                    .map(|ix| match rows[ix] {
-                                        Row::Group(g) => this.render_group(g, cx),
-                                        Row::Container(g, c) => this.render_container(g, c, cx),
-                                    })
-                                    .collect()
-                            }),
-                        )
-                        .track_scroll(&self.scroll)
-                        .size_full(),
+                        div()
+                            .id("containers")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(v_flex().w_full().children(list)),
                     )
                     .vertical_scrollbar(&self.scroll),
             )
@@ -774,8 +1105,77 @@ impl Render for ContainersPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{Engine, group, parse_docker, parse_podman};
+    use super::{
+        Engine, Link, group, parse_docker, parse_podman, port_links, published, routed_links,
+    };
     use std::path::Path;
+
+    #[test]
+    fn published_ports_become_links_unless_not_web() {
+        let ports = "0.0.0.0:8080->80/tcp, [::]:8080->80/tcp, 127.0.0.1:24325->3306/tcp, \
+                     8086/tcp, 0.0.0.0:8025-8026->8025-8026/tcp, 127.0.0.1:21481->443/tcp, 0.0.0.0:53->53/udp";
+        assert_eq!(published(ports), [(8080, 80), (24325, 3306), (21481, 443)]);
+        let urls: Vec<String> = port_links(ports).into_iter().map(|l| l.url).collect();
+        assert_eq!(urls, ["http://localhost:8080", "https://localhost:21481"]);
+        // Podman's, as parse_podman writes them.
+        assert_eq!(published("8080->80/tcp"), [(8080, 80)]);
+    }
+
+    #[test]
+    fn ddev_and_traefik_name_their_sites() {
+        let empty = serde_json::Map::new();
+        // DDEV's web container: the site, and Mailpit on 8026.
+        let web = [
+            "VIRTUAL_HOST=shop.ddev.site,other.ddev.site",
+            "HTTP_EXPOSE=80:80,8025:8025",
+            "HTTPS_EXPOSE=443:80,8026:8025",
+        ];
+        assert_eq!(
+            routed_links(&web, &empty),
+            [
+                Link {
+                    url: "https://shop.ddev.site".into(),
+                    label: "shop.ddev.site".into()
+                },
+                Link {
+                    url: "https://shop.ddev.site:8026".into(),
+                    label: "shop.ddev.site:8026".into()
+                },
+            ]
+        );
+        // Solr: HTTP only, on its own port.
+        let solr = ["VIRTUAL_HOST=shop.ddev.site", "HTTP_EXPOSE=8983:8983"];
+        assert_eq!(
+            routed_links(&solr, &empty)[0].url,
+            "http://shop.ddev.site:8983"
+        );
+        // nginx-proxy: the host alone.
+        assert_eq!(
+            routed_links(&["VIRTUAL_HOST=app.localhost"], &empty)[0].url,
+            "http://app.localhost"
+        );
+        // Nothing to go by.
+        assert!(routed_links(&["PATH=/usr/bin"], &empty).is_empty());
+        let labels: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
+            r#"{"traefik.http.routers.app.rule":"Host(`app.test`) || Host(`www.app.test`)",
+                "traefik.http.routers.app.tls":"true",
+                "traefik.http.routers.api.rule":"Host(`api.test`) && PathPrefix(`/v1`)"}"#,
+        )
+        .unwrap();
+        let mut urls: Vec<String> = routed_links(&[], &labels)
+            .into_iter()
+            .map(|l| l.url)
+            .collect();
+        urls.sort();
+        assert_eq!(
+            urls,
+            [
+                "http://api.test",
+                "https://app.test",
+                "https://www.app.test"
+            ]
+        );
+    }
 
     #[test]
     fn docker_lines_and_podman_json_become_containers() {

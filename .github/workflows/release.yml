@@ -219,6 +219,7 @@ jobs:
       # Compiled in: what About shows and the updater compares (X.Y.Z-dev.N for dev builds).
       DEVIXAR_VERSION: ${{ needs.plan.outputs.version }}
       PACKAGE_VERSION: ${{ needs.plan.outputs.package_version }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
     steps:
       - uses: actions/checkout@v7
 
@@ -306,7 +307,15 @@ jobs:
           (cd "$tool" && ./appimagetool.AppImage --appimage-extract >/dev/null)
           # VERSION (the job's) goes into the AppImage's desktop entry. The AppStream check wants
           # the metainfo named after the desktop file; it's validated where it is made instead.
-          "$tool/squashfs-root/AppRun" --no-appstream "$appdir" "dist/Devixar-${VERSION}-${ARCH}.AppImage"
+          # The update information (-u) tells AppImage managers where newer builds are: this
+          # channel's latest release, or the `dev` pre-release. appimagetool also writes the
+          # .zsync file they read, into the current directory, or into $OWD when that is set.
+          mkdir -p dist
+          if [ "$CHANNEL" = dev ]; then release=dev; else release=latest; fi
+          update="gh-releases-zsync|${GITHUB_REPOSITORY%%/*}|${GITHUB_REPOSITORY#*/}|$release|Devixar-*-$ARCH.AppImage.zsync"
+          (cd dist && env -u OWD "$tool/squashfs-root/AppRun" --no-appstream -u "$update" \
+            "$appdir" "Devixar-${VERSION}-${ARCH}.AppImage")
+          test -s "dist/Devixar-${VERSION}-${ARCH}.AppImage.zsync"
           ls -l dist
 
       # ---------------------------------------------------------------- macOS: app, dmg, app.tar.gz
@@ -529,6 +538,7 @@ jobs:
             "devixar_${VERSION}_amd64.deb" "devixar_${VERSION}_arm64.deb"
             "devixar-${VERSION}-1.x86_64.rpm" "devixar-${VERSION}-1.aarch64.rpm"
             "Devixar-${VERSION}-x86_64.AppImage" "Devixar-${VERSION}-aarch64.AppImage"
+            "Devixar-${VERSION}-x86_64.AppImage.zsync" "Devixar-${VERSION}-aarch64.AppImage.zsync"
             "Devixar-${VERSION}-macos-universal.dmg" "Devixar-${VERSION}-macos-universal.app.tar.gz"
             "Devixar-${VERSION}-windows-x86_64.msi" "Devixar-${VERSION}-windows-x86_64.zip"
           )

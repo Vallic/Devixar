@@ -16,10 +16,13 @@ actions!(grid, [CopyCell, CopyRow]);
 pub const CONTEXT: &str = "Grid";
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("ctrl-c", CopyCell, Some(CONTEXT)),
-        KeyBinding::new("ctrl-shift-c", CopyRow, Some(CONTEXT)),
-    ]);
+    crate::keymap::bind_built_in(
+        cx,
+        [
+            KeyBinding::new("ctrl-c", CopyCell, Some(CONTEXT)),
+            KeyBinding::new("ctrl-shift-c", CopyRow, Some(CONTEXT)),
+        ],
+    );
 }
 
 /// The cells, and which of them are shown in what order.
@@ -146,6 +149,15 @@ impl Grid {
             ColumnSort::Descending => self.order.sort_by(|a, b| compare(b, a)),
             ColumnSort::Default => {}
         }
+    }
+
+    pub fn column_names(&self) -> &[SharedString] {
+        &self.columns
+    }
+
+    /// The rows shown, filtered and in their order.
+    pub fn shown_rows(&self) -> impl Iterator<Item = &[SharedString]> {
+        self.order.iter().map(|&ix| self.rows[ix].as_slice())
     }
 
     /// The cell at a shown row.

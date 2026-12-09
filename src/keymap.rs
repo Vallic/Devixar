@@ -9,15 +9,22 @@
 //! format = ["ctrl-alt-l", "ctrl-shift-i"]
 //! ```
 //!
-//! Keys are GPUI keystrokes: modifiers (ctrl, alt, shift, super) and a key
-//! joined with "-", two keystrokes separated by a space for a chord. They
-//! are added to the built-in shortcuts; a later binding wins.
+//! Keys are GPUI keystrokes: modifiers (ctrl, alt, shift, cmd or super) and
+//! a key joined with "-", two keystrokes separated by a space for a chord.
+//! They are added to the built-in shortcuts; a later binding wins.
+//!
+//! The built-in shortcuts are written as on Windows and Linux, JetBrains'
+//! keymap there. On macOS they become JetBrains' macOS keymap: Cmd where
+//! the others have Ctrl, and the keys of the table `MACOS` where that keymap
+//! differs.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate};
+use gpui_kit::{
+    Action, App, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex, KeybindingKeystroke,
+};
 use serde::Deserialize;
 
 use crate::editor;
@@ -320,21 +327,226 @@ pub fn command(id: &str) -> Option<(Box<dyn Action>, &'static str)> {
     Some((action, context))
 }
 
-/// Binds `keys` to command `id`. Errors name what is wrong.
-fn bind(id: &str, keys: &str, cx: &mut App) -> Result<(), String> {
+/// Marks the built-in shortcuts and those of keymap.toml and its preset,
+/// for showing a command's own key first.
+pub const BUILT_IN: KeyBindingMetaIndex = KeyBindingMetaIndex(1);
+pub const YOURS: KeyBindingMetaIndex = KeyBindingMetaIndex(2);
+
+/// Binds `keys` to command `id`. Errors name what is wrong. `native`: keys
+/// written as on Windows and Linux, which macOS gets as its own.
+fn bind(id: &str, keys: &str, native: bool, cx: &mut App) -> Result<(), String> {
     let (action, context) = command(id).ok_or_else(|| format!("unknown command “{id}”"))?;
+    if native && cfg!(target_os = "macos") {
+        for keys in macos_keys(action.name(), keys) {
+            bind(id, &keys, false, cx)?;
+        }
+        return Ok(());
+    }
     let predicate = KeyBindingContextPredicate::parse(context).ok().map(Rc::new);
     let binding = KeyBinding::load(keys, action, predicate.clone(), false, None, cx)
-        .map_err(|err| format!("{id} = “{keys}”: {err}"))?;
+        .map_err(|err| format!("{id} = “{keys}”: {err}"))?
+        .with_meta(YOURS);
     cx.bind_keys([binding]);
     // The same keys as Linux and macOS report them.
     if let Some(keys) = shifted_spelling(keys)
         && let Some((action, _)) = command(id)
         && let Ok(binding) = KeyBinding::load(&keys, action, predicate, false, None, cx)
     {
-        cx.bind_keys([binding]);
+        cx.bind_keys([binding.with_meta(YOURS)]);
     }
     Ok(())
+}
+
+/// Binds Devixar's own shortcuts, written as on Windows and Linux; macOS
+/// gets them as JetBrains' macOS keymap has them.
+pub fn bind_built_in(cx: &mut App, bindings: impl IntoIterator<Item = KeyBinding>) {
+    if !cfg!(target_os = "macos") {
+        cx.bind_keys(
+            bindings
+                .into_iter()
+                .map(|binding| binding.with_meta(BUILT_IN)),
+        );
+        return;
+    }
+    let mut native: Vec<KeyBinding> = Vec::new();
+    // Two spellings of one key ("ctrl-shift-/", "ctrl-?") can become one.
+    let mut seen: Vec<(String, String, String)> = Vec::new();
+    for binding in bindings {
+        let action = binding.action();
+        let context = format!("{:?}", binding.predicate());
+        let keys = macos_keys(action.name(), &spell(binding.keystrokes()));
+        // A symbol typed with Shift arrives without it: Cmd+Shift+] as "cmd-}".
+        let shifted: Vec<String> = keys.iter().filter_map(|k| shifted_spelling(k)).collect();
+        for keys in keys.into_iter().chain(shifted) {
+            let key = (action.name().to_string(), keys.clone(), context.clone());
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            match KeyBinding::load(
+                &keys,
+                action.boxed_clone(),
+                binding.predicate(),
+                false,
+                None,
+                cx,
+            ) {
+                Ok(binding) => native.push(binding.with_meta(BUILT_IN)),
+                Err(err) => log::warn!("{} = “{keys}”: {err}", action.name()),
+            }
+        }
+    }
+    cx.bind_keys(native);
+}
+
+/// A binding's keys as written in keymap.toml.
+fn spell(keystrokes: &[KeybindingKeystroke]) -> String {
+    keystrokes
+        .iter()
+        .map(|stroke| {
+            let m = stroke.modifiers();
+            let mut parts: Vec<&str> = Vec::new();
+            for (on, name) in [
+                (m.control, "ctrl"),
+                (m.alt, "alt"),
+                (m.shift, "shift"),
+                (m.platform, "cmd"),
+                (m.function, "fn"),
+            ] {
+                if on {
+                    parts.push(name);
+                }
+            }
+            parts.push(stroke.key());
+            parts.join("-")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `keys` with its modifiers in the order `spell` writes them.
+fn canonical(keys: &str) -> String {
+    keys.split(' ')
+        .map(|stroke| {
+            let (modifiers, key) = match stroke.strip_suffix("--") {
+                Some(modifiers) => (modifiers, "-"),
+                None => stroke.rsplit_once('-').unwrap_or(("", stroke)),
+            };
+            let modifiers: Vec<&str> = modifiers.split('-').collect();
+            let mut parts: Vec<&str> = ["ctrl", "alt", "shift", "cmd", "fn"]
+                .into_iter()
+                .filter(|m| modifiers.contains(m))
+                .collect();
+            parts.push(key);
+            parts.join("-")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// JetBrains' macOS keymap where it is not the Windows and Linux one with
+/// Cmd for Ctrl: (action, keys there, keys on macOS). Several macOS keys
+/// are separated by "|"; none, the shortcut is left out.
+const MACOS: &[(&str, &str, &str)] = &[
+    // General.
+    ("OpenSettings", "ctrl-alt-s", "cmd-,"),
+    // Cmd+? opens a Mac app's help; F1 is Quick Documentation.
+    ("ShowShortcuts", "f1", "cmd-shift-/"),
+    ("ShowHover", "ctrl-q", "f1|ctrl-j"),
+    // Alt with a digit types a character on a Mac.
+    ("ToggleProject", "alt-1", "cmd-1"),
+    ("ToggleSearch", "alt-3", "cmd-3"),
+    ("ToggleDebugWindow", "alt-5", "cmd-5"),
+    ("ToggleProblems", "alt-6", "cmd-6"),
+    ("ToggleStructure", "alt-7", "cmd-7"),
+    ("ToggleDocs", "alt-8", "cmd-8"),
+    ("ToggleGit", "alt-9", "cmd-9"),
+    ("NewScratchFile", "ctrl-alt-shift-insert", "cmd-shift-n"),
+    // Control stays Control.
+    ("ShowCompletions", "ctrl-space", "ctrl-space"),
+    ("SwitchFile", "ctrl-tab", "ctrl-tab"),
+    ("SwitcherNext", "ctrl-tab", "ctrl-tab"),
+    ("SwitcherPrevious", "ctrl-shift-tab", "ctrl-shift-tab"),
+    ("OptimizeImports", "ctrl-alt-o", "ctrl-alt-o"),
+    ("AutoIndentLines", "ctrl-alt-i", "ctrl-alt-i"),
+    ("JoinLines", "ctrl-shift-j", "ctrl-shift-j"),
+    ("NextChange", "ctrl-alt-shift-down", "ctrl-alt-shift-down"),
+    ("PreviousChange", "ctrl-alt-shift-up", "ctrl-alt-shift-up"),
+    // Navigation.
+    ("GoToFile", "ctrl-shift-n", "cmd-shift-o"),
+    ("GoToSymbol", "ctrl-n", "cmd-o"),
+    ("GoToSymbol", "ctrl-alt-shift-n", "cmd-alt-o"),
+    ("GoToLine", "ctrl-g", "cmd-l"),
+    ("FindNext", "f3", "cmd-g"),
+    ("FindPrevious", "shift-f3", "cmd-shift-g"),
+    // Option with an arrow moves by words in text.
+    ("NextTab", "alt-right", "cmd-shift-]"),
+    ("PreviousTab", "alt-left", "cmd-shift-["),
+    ("NextTab", "ctrl-pagedown", "ctrl-pagedown"),
+    ("PreviousTab", "ctrl-pageup", "ctrl-pageup"),
+    ("NextTerminalTab", "ctrl-pagedown", "cmd-shift-]"),
+    ("PreviousTerminalTab", "ctrl-pageup", "cmd-shift-["),
+    ("CloseTab", "ctrl-f4", "cmd-w"),
+    ("CloseTerminalTab", "ctrl-f4", "cmd-w"),
+    // VS Code's second pair, on macOS.
+    ("NavigateBack", "ctrl-alt--", "ctrl--"),
+    ("NavigateForward", "ctrl-shift--", "ctrl-shift--"),
+    ("NavigateForward", "ctrl-_", "ctrl-_"),
+    // Editing.
+    ("DeleteLine", "ctrl-y", "cmd-backspace"),
+    ("ToggleBlockComment", "ctrl-shift-/", "cmd-alt-/"),
+    ("ToggleBlockComment", "ctrl-?", "cmd-alt-/"),
+    // Cmd+Shift+[ and ] switch tabs: VS Code's folding keys on macOS.
+    ("Collapse", "ctrl-shift-[", "cmd-alt-["),
+    ("Collapse", "ctrl-{", "cmd-alt-["),
+    ("Expand", "ctrl-shift-]", "cmd-alt-]"),
+    ("Expand", "ctrl-}", "cmd-alt-]"),
+    ("SelectNextOccurrence", "alt-j", "ctrl-g"),
+    ("UnselectOccurrence", "alt-shift-j", "ctrl-shift-g"),
+    ("SelectAllOccurrences", "ctrl-alt-shift-j", "ctrl-cmd-g"),
+    ("ToggleCodeActions", "ctrl-alt-shift-t", "ctrl-t"),
+    // Mission Control's keys.
+    ("ScrollLineUp", "ctrl-up", ""),
+    ("ScrollLineDown", "ctrl-down", ""),
+    // A Mac keyboard has no Delete key: Finder's Move to Trash.
+    ("DeleteSelected", "delete", "delete|cmd-backspace"),
+    ("OpenSelected", "f4", "f4|cmd-down"),
+    // Running and debugging.
+    ("RunTask", "alt-shift-f10", "ctrl-alt-r"),
+    ("RerunTask", "shift-f10", "ctrl-r"),
+    // Cmd+F5 turns VoiceOver on.
+    ("RerunLast", "ctrl-f5", "cmd-r"),
+    ("RunContext", "ctrl-shift-f10", "ctrl-shift-r"),
+    ("Debug", "shift-f9", "ctrl-d"),
+    ("Resume", "f9", "cmd-alt-r"),
+    // The terminal's Find: Ctrl+F stays with the shell.
+    ("Find", "ctrl-shift-f", "cmd-f"),
+];
+
+/// The macOS keys of `action`'s shortcut `keys`, written for Windows and
+/// Linux: the table above, else Cmd for Ctrl.
+pub fn macos_keys(action: &str, keys: &str) -> Vec<String> {
+    let name = action.rsplit("::").next().unwrap_or(action);
+    let keys = canonical(keys);
+    let mut listed = MACOS
+        .iter()
+        .filter(|(a, k, _)| *a == name && canonical(k) == keys)
+        .peekable();
+    if listed.peek().is_some() {
+        return listed
+            .flat_map(|(_, _, mac)| mac.split('|'))
+            .filter(|mac| !mac.is_empty())
+            .map(String::from)
+            .collect();
+    }
+    let cmd: Vec<String> = keys
+        .split(' ')
+        .map(|stroke| match stroke.strip_prefix("ctrl-") {
+            Some(rest) => canonical(&format!("cmd-{rest}")),
+            None => stroke.to_string(),
+        })
+        .collect();
+    vec![cmd.join(" ")]
 }
 
 /// The US layout's symbol keys, and what each types with Shift.
@@ -409,17 +621,17 @@ pub fn apply(cx: &mut App) -> Vec<String> {
     let mut problems = Vec::new();
     if file.preset.eq_ignore_ascii_case("vscode") {
         for (id, keys) in crate::import::vscode_default_keymap() {
-            if let Err(err) = bind(&id, &keys, cx) {
+            if let Err(err) = bind(&id, &keys, true, cx) {
                 problems.push(err);
             }
         }
     } else {
         // Here, not with the editor's keys: VS Code's Ctrl+P is Go to File.
-        problems.extend(bind("parameter-info", "ctrl-p", cx).err());
+        problems.extend(bind("parameter-info", "ctrl-p", true, cx).err());
     }
     for (id, keys) in &file.bindings {
         for keys in keys.list() {
-            if let Err(err) = bind(id, keys, cx) {
+            if let Err(err) = bind(id, keys, false, cx) {
                 problems.push(err);
             }
         }
@@ -486,8 +698,8 @@ pub const TEMPLATE: &str = "# Your own shortcuts, added to the built-in ones.\n\
 # go-to-file = \"ctrl-p\"\n\
 # format = [\"ctrl-alt-l\", \"ctrl-shift-i\"]\n\
 #\n\
-# Command ids are listed in Settings → Keymap. Changes apply when you save\n\
-# this file; removing a shortcut takes a restart.\n\
+# Help → Keyboard Shortcuts shows each command's id. Changes apply when\n\
+# you save this file; removing a shortcut takes a restart.\n\
 \n\
 preset = \"default\"\n\
 \n\
@@ -495,7 +707,97 @@ preset = \"default\"\n\
 
 #[cfg(test)]
 mod tests {
-    use super::{COMMANDS, KeymapFile, command};
+    use super::{COMMANDS, KeymapFile, MACOS, canonical, command, macos_keys};
+
+    #[test]
+    fn macos_gets_jetbrains_macos_keys() {
+        // Cmd for Ctrl, where the table says nothing.
+        assert_eq!(
+            macos_keys("workspace::FindAction", "ctrl-shift-a"),
+            ["shift-cmd-a"]
+        );
+        assert_eq!(macos_keys("editor::Save", "ctrl-s"), ["cmd-s"]);
+        // Keys without Ctrl stay.
+        assert_eq!(macos_keys("debugger::StepOver", "f8"), ["f8"]);
+        // The macOS keymap's own.
+        assert_eq!(
+            macos_keys("workspace::OpenSettings", "ctrl-alt-s"),
+            ["cmd-,"]
+        );
+        assert_eq!(
+            macos_keys("workspace::GoToFile", "ctrl-shift-n"),
+            ["cmd-shift-o"]
+        );
+        assert_eq!(macos_keys("input::ShowHover", "ctrl-q"), ["f1", "ctrl-j"]);
+        // Control stays, and Mission Control's keys are left out.
+        assert_eq!(
+            macos_keys("input::ShowCompletions", "ctrl-space"),
+            ["ctrl-space"]
+        );
+        assert!(macos_keys("editor::ScrollLineUp", "ctrl-up").is_empty());
+        // The same keys for another command are not taken for these.
+        assert_eq!(
+            macos_keys("workspace::SwitchFile", "ctrl-shift-n"),
+            ["shift-cmd-n"]
+        );
+    }
+
+    #[test]
+    fn canonical_orders_modifiers() {
+        assert_eq!(canonical("shift-ctrl-alt-n"), "ctrl-alt-shift-n");
+        assert_eq!(canonical("ctrl-alt--"), "ctrl-alt--");
+        assert_eq!(canonical("ctrl-k ctrl-f"), "ctrl-k ctrl-f");
+    }
+
+    /// Each row of the macOS table is a built-in binding: renaming an action
+    /// or changing its keys must not leave a row behind.
+    #[test]
+    fn macos_rows_name_built_in_bindings() {
+        let mut found: Vec<(String, String)> = Vec::new();
+        let mut dirs = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src"
+        ))];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (ix, _) in text.match_indices("KeyBinding::new(") {
+                    let rest = text[ix + "KeyBinding::new(".len()..].trim_start();
+                    let Some(rest) = rest.strip_prefix('"') else {
+                        continue;
+                    };
+                    let Some(end) = rest.find('"') else {
+                        continue;
+                    };
+                    let keys = &rest[..end];
+                    let after = rest[end + 1..]
+                        .trim_start()
+                        .trim_start_matches(',')
+                        .trim_start();
+                    let path: String = after
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':')
+                        .collect();
+                    let name = path.rsplit("::").next().unwrap_or(&path).to_string();
+                    found.push((name, canonical(keys)));
+                }
+            }
+        }
+        for (action, keys, _) in MACOS {
+            assert!(
+                found.contains(&(action.to_string(), canonical(keys))),
+                "no built-in binding {action} = {keys}"
+            );
+        }
+    }
 
     /// Find Action is where a command is looked up by name: one that has a
     /// shortcut and is missing there looks as if it did not exist.

@@ -5,6 +5,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::settings::Settings;
@@ -129,8 +130,14 @@ pub fn page(cx: &App) -> SettingPage {
         )
 }
 
-fn updates_group(_cx: &App) -> SettingGroup {
-    crate::settings_view::section("Updates").items([
+fn updates_group(cx: &App) -> SettingGroup {
+    // Built each frame: the release notes show while an update is offered.
+    let notes = match Updater::status(cx) {
+        Status::Available(release) => Some(note_blocks(&release.notes)),
+        _ => None,
+    }
+    .filter(|blocks| !blocks.is_empty());
+    let group = crate::settings_view::section("Updates").items([
         SettingItem::new(
             "Check for updates automatically",
             SettingField::switch(|cx| Settings::global(cx).check_for_updates, |value, cx| {
@@ -155,7 +162,107 @@ fn updates_group(_cx: &App) -> SettingGroup {
             }),
         )
         .description(update_description()),
-    ])
+    ]);
+    match notes {
+        Some(blocks) => group.item(SettingItem::render(move |_, _, cx| notes_view(&blocks, cx))),
+        None => group,
+    }
+}
+
+/// A piece of release notes (a section of CHANGELOG.md).
+#[derive(Debug, PartialEq)]
+enum NoteBlock {
+    Heading(String),
+    Bullet(String),
+    Text(String),
+}
+
+/// Release notes as headings, list items and paragraphs, with the lines
+/// Markdown wraps joined, and links and code marks reduced to their text.
+fn note_blocks(notes: &str) -> Vec<NoteBlock> {
+    let mut blocks = Vec::new();
+    // The last block takes the lines that continue it.
+    let mut open = false;
+    for line in notes.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            open = false;
+        } else if let Some(heading) = line.strip_prefix('#') {
+            blocks.push(NoteBlock::Heading(
+                heading.trim_start_matches('#').trim().into(),
+            ));
+            open = false;
+        } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            blocks.push(NoteBlock::Bullet(item.trim().into()));
+            open = true;
+        } else if open
+            && let Some(NoteBlock::Bullet(text) | NoteBlock::Text(text)) = blocks.last_mut()
+        {
+            text.push(' ');
+            text.push_str(line);
+        } else {
+            blocks.push(NoteBlock::Text(line.into()));
+            open = true;
+        }
+    }
+    let link = regex::Regex::new(r"\[([^\]]*)\]\([^)]*\)").expect("valid pattern");
+    let plain = |text: &mut String| {
+        *text = link
+            .replace_all(text, "$1")
+            .replace("**", "")
+            .replace('`', "");
+    };
+    for block in &mut blocks {
+        match block {
+            NoteBlock::Heading(text) | NoteBlock::Bullet(text) | NoteBlock::Text(text) => {
+                plain(text)
+            }
+        }
+    }
+    blocks
+}
+
+/// The release notes, the width of the page, under the update's status.
+fn notes_view(blocks: &[NoteBlock], cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let mut list = v_flex()
+        .w_full()
+        .gap_1()
+        .p_3()
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.secondary)
+        .text_sm();
+    for (ix, block) in blocks.iter().enumerate() {
+        list = list.child(match block {
+            NoteBlock::Heading(text) => div()
+                .when(ix > 0, |d| d.pt_2())
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(text.clone()),
+            NoteBlock::Bullet(text) => h_flex()
+                .items_start()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(theme.muted_foreground)
+                        .child("•"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .child(text.clone()),
+                ),
+            NoteBlock::Text(text) => div()
+                .whitespace_normal()
+                .text_color(theme.muted_foreground)
+                .child(text.clone()),
+        });
+    }
+    list.into_any_element()
 }
 
 fn update_description() -> String {
@@ -214,23 +321,8 @@ fn status_view(status: &Status) -> (String, Vec<Button>) {
                 .ghost()
                 .small()
                 .on_click(move |_, _, cx| cx.open_url(&page));
-            // Markdown headings read as plain lines here.
-            let summary: Vec<&str> = release
-                .notes
-                .lines()
-                .map(|l| l.trim().trim_start_matches('#').trim())
-                .filter(|l| !l.is_empty())
-                .take(6)
-                .collect();
-            let text = if summary.is_empty() {
-                format!("Version {} is available.", release.version)
-            } else {
-                format!(
-                    "Version {} is available:\n{}",
-                    release.version,
-                    summary.join("\n")
-                )
-            };
+            // What it brings shows below, the width of the page.
+            let text = format!("Version {} is available.", release.version);
             (text, vec![notes, install])
         }
         Status::Installing(release) => (format!("Installing {}…", release.version), vec![]),
@@ -249,5 +341,26 @@ fn status_view(status: &Status) -> (String, Vec<Button>) {
             )
         }
         Status::Failed(err) => (format!("Could not update: {err}"), vec![check()]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NoteBlock, note_blocks};
+
+    #[test]
+    fn release_notes_join_wrapped_lines() {
+        let notes = "### Added\n\n- Settings → Extensions installs\n  from a [git URL](https://x.y) or a `folder`.\n- **Trusted** projects.\n\nA paragraph\nthat wraps.\n";
+        assert_eq!(
+            note_blocks(notes),
+            vec![
+                NoteBlock::Heading("Added".into()),
+                NoteBlock::Bullet(
+                    "Settings → Extensions installs from a git URL or a folder.".into()
+                ),
+                NoteBlock::Bullet("Trusted projects.".into()),
+                NoteBlock::Text("A paragraph that wraps.".into()),
+            ]
+        );
     }
 }

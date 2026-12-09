@@ -80,10 +80,13 @@ actions!(licenses, [SelectPreviousComponent, SelectNextComponent]);
 
 pub fn init(cx: &mut App) {
     let inner = Some("Licenses > Input");
-    cx.bind_keys([
-        KeyBinding::new("up", SelectPreviousComponent, inner),
-        KeyBinding::new("down", SelectNextComponent, inner),
-    ]);
+    crate::keymap::bind_built_in(
+        cx,
+        [
+            KeyBinding::new("up", SelectPreviousComponent, inner),
+            KeyBinding::new("down", SelectNextComponent, inner),
+        ],
+    );
 }
 
 struct LicensesView {

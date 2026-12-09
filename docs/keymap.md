@@ -1,8 +1,10 @@
 # Keymap
 
-The default shortcuts are those of JetBrains IDEs (their Linux/Windows
-keymap), so they carry over for anyone switching. **F1** shows them all in a
-searchable popup, with your own shortcuts included.
+The default shortcuts are those of JetBrains IDEs, so they carry over for
+anyone switching: their Windows/Linux keymap, listed below, and on macOS
+their macOS keymap ([below](#macos)). **F1** (**Cmd+?** on macOS) shows them
+all in a searchable popup, with your own shortcuts included, as your system
+has them.
 
 | Action | Keys |
 | --- | --- |
@@ -119,9 +121,52 @@ go-to-file = "ctrl-p"
 format = ["ctrl-alt-l", "ctrl-shift-i"]
 ```
 
-The command ids are listed in Settings → Keymap. A shortcut for a project
+Keyboard Shortcuts (F1) shows each command's id. A shortcut for a project
 task goes in the task itself (`key` in [`.devixar/tasks.toml`](tasks.md#project-tasks)).
 
 Shortcuts from JetBrains IDEs and VS Code can also be
 [imported](import.md). On macOS and Windows the file is in a different
 folder; see [Settings](settings.md#where-files-are-kept).
+
+## macOS
+
+On macOS the shortcuts are those of JetBrains' macOS keymap: Cmd where the
+table above has Ctrl (Cmd+S, Cmd+Shift+A, Cmd+B, Cmd+/, …), Option for Alt,
+and these where that keymap has its own:
+
+| Action | Keys on macOS |
+| --- | --- |
+| Settings | Cmd+, |
+| Keyboard shortcuts | Cmd+? (Cmd+Shift+/) |
+| Quick documentation | F1, Ctrl+J |
+| Go to File / Go to Symbol | Cmd+Shift+O / Cmd+O, Cmd+Option+O |
+| Go to line | Cmd+L |
+| Next / previous match | Cmd+G / Cmd+Shift+G |
+| Tool windows | Cmd+1, Cmd+3, Cmd+5 … Cmd+9 |
+| Next / previous tab (editor and terminal) | Cmd+Shift+] / Cmd+Shift+[ |
+| Close tab | Cmd+W |
+| Delete line | Cmd+Backspace |
+| Comment block | Cmd+Option+/ |
+| Collapse / expand the block at the caret | Cmd+Option+[ / Cmd+Option+] |
+| Select next occurrence / undo / select all | Ctrl+G / Ctrl+Shift+G / Ctrl+Cmd+G |
+| Refactor this (quick fixes and refactorings) | Option+Enter, Ctrl+T |
+| New scratch file | Cmd+Shift+N |
+| Run Task… / Run / run test at cursor / rerun last | Ctrl+Option+R / Ctrl+R / Ctrl+Shift+R / Cmd+R |
+| Debug / resume | Ctrl+D / Cmd+Option+R |
+| Move to trash (project tree), open | Cmd+Backspace, Cmd+Down |
+| Find in the terminal's output | Cmd+F |
+| Copy / paste in the terminal | Cmd+C / Cmd+V |
+
+Control stays Control where JetBrains keeps it: completion (Ctrl+Space),
+Switch File (Ctrl+Tab), optimize imports (Ctrl+Option+O), auto-indent
+(Ctrl+Option+I), join lines (Ctrl+Shift+J). Ctrl+Up and Ctrl+Down, which
+scroll by a line elsewhere, are Mission Control's. Ctrl+Space switches the
+input source on a Mac by default: turn that off in System Settings →
+Keyboard → Keyboard Shortcuts → Input Sources to complete with it.
+
+Your keymap.toml takes keys as written: `cmd-` for Cmd there. The VS Code
+preset follows VS Code on macOS: Cmd where it has Ctrl.
+
+On Windows, Ctrl+V pastes in the terminal as well as Ctrl+Shift+V, as in
+Windows Terminal; Ctrl+C copies when text is selected and interrupts
+otherwise.

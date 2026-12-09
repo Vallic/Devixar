@@ -143,136 +143,119 @@ const NOT_TERMINAL: &str = "Workspace && !Terminal";
 
 pub fn init(cx: &mut App) {
     image_view::init(cx);
-    cx.bind_keys([
-        KeyBinding::new("ctrl-s", Save, Some("Workspace && !Terminal")),
-        KeyBinding::new("ctrl-shift-s", SaveAll, Some("Workspace && !Terminal")),
-        KeyBinding::new("ctrl-f4", CloseTab, Some("Workspace")),
-        KeyBinding::new("ctrl-w", CloseTab, Some(INNER)),
-        KeyBinding::new("alt-right", NextTab, Some("Workspace && !Terminal")),
-        KeyBinding::new("alt-left", PreviousTab, Some("Workspace && !Terminal")),
-        KeyBinding::new("ctrl-pagedown", NextTab, Some("Workspace && !Terminal")),
-        KeyBinding::new("ctrl-pageup", PreviousTab, Some("Workspace && !Terminal")),
-        KeyBinding::new("ctrl-/", ToggleLineComment, Some(TEXT)),
-        KeyBinding::new("ctrl-shift-/", ToggleBlockComment, Some(TEXT)),
-        // On Linux a symbol typed with Shift arrives as the shifted symbol,
-        // without Shift: Ctrl+Shift+/ is "ctrl-?". Both forms are bound.
-        KeyBinding::new("ctrl-?", ToggleBlockComment, Some(TEXT)),
-        KeyBinding::new("ctrl-d", DuplicateLine, Some(TEXT)),
-        KeyBinding::new("ctrl-y", DeleteLine, Some(TEXT)),
-        KeyBinding::new("alt-shift-up", MoveLineUp, Some(TEXT)),
-        KeyBinding::new("alt-shift-down", MoveLineDown, Some(TEXT)),
-        KeyBinding::new("ctrl-shift-up", MoveLineUp, Some(TEXT)),
-        KeyBinding::new("ctrl-shift-down", MoveLineDown, Some(TEXT)),
-        KeyBinding::new("ctrl-g", GoToLine, Some(INNER)),
-        KeyBinding::new("ctrl-alt-i", AutoIndentLines, Some(TEXT)),
-        KeyBinding::new("ctrl-alt-o", OptimizeImports, Some(TEXT)),
-        KeyBinding::new("ctrl-shift-j", JoinLines, Some(TEXT)),
-        KeyBinding::new("ctrl-shift-u", ToggleCase, Some(TEXT)),
-        KeyBinding::new("shift-enter", StartNewLine, Some(TEXT)),
-        KeyBinding::new("ctrl-alt-enter", StartNewLineAbove, Some(TEXT)),
-        KeyBinding::new("f2", NextProblem, Some(TEXT)),
-        KeyBinding::new("shift-f2", PreviousProblem, Some(TEXT)),
-        // JetBrains' keys, which GNOME takes for moving windows, and VS Code's.
-        KeyBinding::new("ctrl-alt-shift-down", NextChange, Some(TEXT)),
-        KeyBinding::new("ctrl-alt-shift-up", PreviousChange, Some(TEXT)),
-        KeyBinding::new("alt-f5", NextChange, Some(TEXT)),
-        KeyBinding::new("alt-shift-f5", PreviousChange, Some(TEXT)),
-        KeyBinding::new("ctrl-alt-z", RollbackLines, Some(TEXT)),
-        KeyBinding::new("ctrl-shift-[", Collapse, Some(TEXT)),
-        KeyBinding::new("ctrl-shift-]", Expand, Some(TEXT)),
-        KeyBinding::new("ctrl-{", Collapse, Some(TEXT)),
-        KeyBinding::new("ctrl-}", Expand, Some(TEXT)),
-        // With nothing selected, Cut and Paste work on the whole line. Copy
-        // needs no key: the editor passes it on when it has no selection.
-        KeyBinding::new(
-            if cfg!(target_os = "macos") {
-                "cmd-x"
-            } else {
-                "ctrl-x"
-            },
-            CutLine,
-            Some(TEXT),
-        ),
-        // Before the text field's own Tab, which runs when these pass.
-        KeyBinding::new("tab", TabForward, Some(TEXT)),
-        KeyBinding::new("shift-tab", TabBackward, Some(TEXT)),
-        KeyBinding::new(
-            if cfg!(target_os = "macos") {
-                "cmd-v"
-            } else {
-                "ctrl-v"
-            },
-            PasteLine,
-            Some(TEXT),
-        ),
-        // Ctrl+Alt+Left and Right are the desktop's on GNOME: the second pair
-        // is VS Code's on Linux.
-        KeyBinding::new("ctrl-alt-left", NavigateBack, Some(NOT_TERMINAL)),
-        KeyBinding::new("ctrl-alt-right", NavigateForward, Some(NOT_TERMINAL)),
-        KeyBinding::new("ctrl-alt--", NavigateBack, Some(NOT_TERMINAL)),
-        KeyBinding::new("ctrl-shift--", NavigateForward, Some(NOT_TERMINAL)),
-        KeyBinding::new("ctrl-_", NavigateForward, Some(NOT_TERMINAL)),
-        KeyBinding::new(
-            "ctrl-shift-m",
-            TogglePreview,
-            Some("Workspace && !Terminal"),
-        ),
-        KeyBinding::new("ctrl-shift-z", Redo, Some(INNER)),
-        KeyBinding::new("ctrl-r", Replace, Some(INNER)),
-        KeyBinding::new("ctrl-b", GoToDefinition, Some(INNER)),
-        KeyBinding::new("shift-f6", RenameSymbol, Some(INNER)),
-        KeyBinding::new("alt-f7", FindUsages, Some(INNER)),
-        KeyBinding::new("ctrl-alt-f7", ShowUsages, Some(INNER)),
-        KeyBinding::new("ctrl-alt-b", GoToImplementation, Some(INNER)),
-        KeyBinding::new("ctrl-shift-b", GoToTypeDeclaration, Some(INNER)),
-        // The language server's quick fixes and refactorings.
-        KeyBinding::new(
-            "alt-enter",
-            gpui_kit::component::input::ToggleCodeActions,
-            Some(INNER),
-        ),
-        KeyBinding::new(
-            "ctrl-alt-shift-t",
-            gpui_kit::component::input::ToggleCodeActions,
-            Some(INNER),
-        ),
-        KeyBinding::new("f12", GoToDefinition, Some(INNER)),
-        KeyBinding::new("ctrl-space", ShowCompletions, Some(INNER)),
-        KeyBinding::new("ctrl-q", ShowHover, Some(INNER)),
-        // Keys the editor has itself, done better where one caret is in the
-        // text; otherwise they are passed on to it.
-        KeyBinding::new("home", SmartHome, Some(TEXT)),
-        KeyBinding::new("shift-home", SmartHomeSelect, Some(TEXT)),
-        KeyBinding::new("backspace", SmartBackspace, Some(TEXT)),
-        KeyBinding::new("enter", SmartEnter, Some(TEXT)),
-        KeyBinding::new("ctrl-shift-\\", GoToMatchingBracket, Some(TEXT)),
-        KeyBinding::new("ctrl-|", GoToMatchingBracket, Some(TEXT)),
-        KeyBinding::new("ctrl-alt-up", AddCaretAbove, Some(TEXT)),
-        KeyBinding::new("ctrl-alt-down", AddCaretBelow, Some(TEXT)),
-        KeyBinding::new("ctrl-shift-c", CopyPath, Some(CONTEXT)),
-        KeyBinding::new("ctrl-alt-shift-c", CopyReference, Some(CONTEXT)),
-        KeyBinding::new("alt-j", SelectNextOccurrence, Some(TEXT)),
-        KeyBinding::new("alt-shift-j", UnselectOccurrence, Some(TEXT)),
-        KeyBinding::new("ctrl-alt-shift-j", SelectAllOccurrences, Some(TEXT)),
-        // JetBrains has these on Ctrl+W, which closes the tab here.
-        KeyBinding::new("alt-up", ExpandSelection, Some(TEXT)),
-        KeyBinding::new("alt-down", ShrinkSelection, Some(TEXT)),
-        KeyBinding::new("shift-pageup", SelectPageUp, Some(TEXT)),
-        KeyBinding::new("shift-pagedown", SelectPageDown, Some(TEXT)),
-        // F3 from the text and from the find bar's fields alike.
-        KeyBinding::new("f3", FindNext, Some(INNER)),
-        KeyBinding::new("shift-f3", FindPrevious, Some(INNER)),
-        KeyBinding::new("escape", CloseFind, Some("FindBar > Input")),
-        // Escape the editor itself has no use for (it propagates then).
-        KeyBinding::new("escape", HideParameterInfo, Some(CONTEXT)),
-    ]);
-    // On macOS these keys are Mission Control's.
-    if !cfg!(target_os = "macos") {
-        cx.bind_keys([
+    crate::keymap::bind_built_in(
+        cx,
+        [
+            KeyBinding::new("ctrl-s", Save, Some("Workspace && !Terminal")),
+            KeyBinding::new("ctrl-shift-s", SaveAll, Some("Workspace && !Terminal")),
+            KeyBinding::new("ctrl-f4", CloseTab, Some("Workspace")),
+            KeyBinding::new("ctrl-w", CloseTab, Some(INNER)),
+            KeyBinding::new("alt-right", NextTab, Some("Workspace && !Terminal")),
+            KeyBinding::new("alt-left", PreviousTab, Some("Workspace && !Terminal")),
+            KeyBinding::new("ctrl-pagedown", NextTab, Some("Workspace && !Terminal")),
+            KeyBinding::new("ctrl-pageup", PreviousTab, Some("Workspace && !Terminal")),
+            KeyBinding::new("ctrl-/", ToggleLineComment, Some(TEXT)),
+            KeyBinding::new("ctrl-shift-/", ToggleBlockComment, Some(TEXT)),
+            // On Linux a symbol typed with Shift arrives as the shifted symbol,
+            // without Shift: Ctrl+Shift+/ is "ctrl-?". Both forms are bound.
+            KeyBinding::new("ctrl-?", ToggleBlockComment, Some(TEXT)),
+            KeyBinding::new("ctrl-d", DuplicateLine, Some(TEXT)),
+            KeyBinding::new("ctrl-y", DeleteLine, Some(TEXT)),
+            KeyBinding::new("alt-shift-up", MoveLineUp, Some(TEXT)),
+            KeyBinding::new("alt-shift-down", MoveLineDown, Some(TEXT)),
+            KeyBinding::new("ctrl-shift-up", MoveLineUp, Some(TEXT)),
+            KeyBinding::new("ctrl-shift-down", MoveLineDown, Some(TEXT)),
+            KeyBinding::new("ctrl-g", GoToLine, Some(INNER)),
+            KeyBinding::new("ctrl-alt-i", AutoIndentLines, Some(TEXT)),
+            KeyBinding::new("ctrl-alt-o", OptimizeImports, Some(TEXT)),
+            KeyBinding::new("ctrl-shift-j", JoinLines, Some(TEXT)),
+            KeyBinding::new("ctrl-shift-u", ToggleCase, Some(TEXT)),
+            KeyBinding::new("shift-enter", StartNewLine, Some(TEXT)),
+            KeyBinding::new("ctrl-alt-enter", StartNewLineAbove, Some(TEXT)),
+            KeyBinding::new("f2", NextProblem, Some(TEXT)),
+            KeyBinding::new("shift-f2", PreviousProblem, Some(TEXT)),
+            // JetBrains' keys, which GNOME takes for moving windows, and VS Code's.
+            KeyBinding::new("ctrl-alt-shift-down", NextChange, Some(TEXT)),
+            KeyBinding::new("ctrl-alt-shift-up", PreviousChange, Some(TEXT)),
+            KeyBinding::new("alt-f5", NextChange, Some(TEXT)),
+            KeyBinding::new("alt-shift-f5", PreviousChange, Some(TEXT)),
+            KeyBinding::new("ctrl-alt-z", RollbackLines, Some(TEXT)),
+            KeyBinding::new("ctrl-shift-[", Collapse, Some(TEXT)),
+            KeyBinding::new("ctrl-shift-]", Expand, Some(TEXT)),
+            KeyBinding::new("ctrl-{", Collapse, Some(TEXT)),
+            KeyBinding::new("ctrl-}", Expand, Some(TEXT)),
+            // With nothing selected, Cut and Paste work on the whole line. Copy
+            // needs no key: the editor passes it on when it has no selection.
+            KeyBinding::new("ctrl-x", CutLine, Some(TEXT)),
+            // Before the text field's own Tab, which runs when these pass.
+            KeyBinding::new("tab", TabForward, Some(TEXT)),
+            KeyBinding::new("shift-tab", TabBackward, Some(TEXT)),
+            KeyBinding::new("ctrl-v", PasteLine, Some(TEXT)),
+            // Ctrl+Alt+Left and Right are the desktop's on GNOME: the second pair
+            // is VS Code's on Linux.
+            KeyBinding::new("ctrl-alt-left", NavigateBack, Some(NOT_TERMINAL)),
+            KeyBinding::new("ctrl-alt-right", NavigateForward, Some(NOT_TERMINAL)),
+            KeyBinding::new("ctrl-alt--", NavigateBack, Some(NOT_TERMINAL)),
+            KeyBinding::new("ctrl-shift--", NavigateForward, Some(NOT_TERMINAL)),
+            KeyBinding::new("ctrl-_", NavigateForward, Some(NOT_TERMINAL)),
+            KeyBinding::new(
+                "ctrl-shift-m",
+                TogglePreview,
+                Some("Workspace && !Terminal"),
+            ),
+            KeyBinding::new("ctrl-shift-z", Redo, Some(INNER)),
+            KeyBinding::new("ctrl-r", Replace, Some(INNER)),
+            KeyBinding::new("ctrl-b", GoToDefinition, Some(INNER)),
+            KeyBinding::new("shift-f6", RenameSymbol, Some(INNER)),
+            KeyBinding::new("alt-f7", FindUsages, Some(INNER)),
+            KeyBinding::new("ctrl-alt-f7", ShowUsages, Some(INNER)),
+            KeyBinding::new("ctrl-alt-b", GoToImplementation, Some(INNER)),
+            KeyBinding::new("ctrl-shift-b", GoToTypeDeclaration, Some(INNER)),
+            // The language server's quick fixes and refactorings.
+            KeyBinding::new(
+                "alt-enter",
+                gpui_kit::component::input::ToggleCodeActions,
+                Some(INNER),
+            ),
+            KeyBinding::new(
+                "ctrl-alt-shift-t",
+                gpui_kit::component::input::ToggleCodeActions,
+                Some(INNER),
+            ),
+            KeyBinding::new("f12", GoToDefinition, Some(INNER)),
+            KeyBinding::new("ctrl-space", ShowCompletions, Some(INNER)),
+            KeyBinding::new("ctrl-q", ShowHover, Some(INNER)),
+            // Keys the editor has itself, done better where one caret is in the
+            // text; otherwise they are passed on to it.
+            KeyBinding::new("home", SmartHome, Some(TEXT)),
+            KeyBinding::new("shift-home", SmartHomeSelect, Some(TEXT)),
+            KeyBinding::new("backspace", SmartBackspace, Some(TEXT)),
+            KeyBinding::new("enter", SmartEnter, Some(TEXT)),
+            KeyBinding::new("ctrl-shift-\\", GoToMatchingBracket, Some(TEXT)),
+            KeyBinding::new("ctrl-|", GoToMatchingBracket, Some(TEXT)),
+            KeyBinding::new("ctrl-alt-up", AddCaretAbove, Some(TEXT)),
+            KeyBinding::new("ctrl-alt-down", AddCaretBelow, Some(TEXT)),
+            KeyBinding::new("ctrl-shift-c", CopyPath, Some(CONTEXT)),
+            KeyBinding::new("ctrl-alt-shift-c", CopyReference, Some(CONTEXT)),
+            KeyBinding::new("alt-j", SelectNextOccurrence, Some(TEXT)),
+            KeyBinding::new("alt-shift-j", UnselectOccurrence, Some(TEXT)),
+            KeyBinding::new("ctrl-alt-shift-j", SelectAllOccurrences, Some(TEXT)),
+            // JetBrains has these on Ctrl+W, which closes the tab here.
+            KeyBinding::new("alt-up", ExpandSelection, Some(TEXT)),
+            KeyBinding::new("alt-down", ShrinkSelection, Some(TEXT)),
+            KeyBinding::new("shift-pageup", SelectPageUp, Some(TEXT)),
+            KeyBinding::new("shift-pagedown", SelectPageDown, Some(TEXT)),
+            // F3 from the text and from the find bar's fields alike.
+            KeyBinding::new("f3", FindNext, Some(INNER)),
+            KeyBinding::new("shift-f3", FindPrevious, Some(INNER)),
+            KeyBinding::new("escape", CloseFind, Some("FindBar > Input")),
+            // Escape the editor itself has no use for (it propagates then).
+            KeyBinding::new("escape", HideParameterInfo, Some(CONTEXT)),
+            // Not on macOS, where these keys are Mission Control's.
             KeyBinding::new("ctrl-up", ScrollLineUp, Some(TEXT)),
             KeyBinding::new("ctrl-down", ScrollLineDown, Some(TEXT)),
-        ]);
-    }
+        ],
+    );
 }
 
 /// Files larger than this open read-only and without highlighting.
@@ -339,6 +322,8 @@ pub struct EditorTab {
     multi: bool,
     /// What Select Next Occurrence selected so far.
     occurrences: Option<select::Occurrences>,
+    /// The rows a .sql file's statements gave, under its text.
+    results: Option<(Entity<crate::query_results::ResultsView>, Subscription)>,
     /// Parameter Info, while the caret is in a call.
     pub signature: Option<Rc<crate::signature::Signature>>,
     /// Where the caret was when Parameter Info was last asked for.
@@ -439,6 +424,25 @@ pub type Edits = Rc<Vec<(InputEdit, Rope)>>;
 impl EditorTab {
     pub fn text(&self, cx: &App) -> String {
         self.state.read(cx).value().to_string()
+    }
+
+    /// Shows the tab's text in its preview (Markdown, SVG, table).
+    fn refresh_preview(&self, cx: &mut App) {
+        match &self.preview {
+            Some(Preview::Markdown(preview)) => {
+                let text = self.state.read(cx).value().clone();
+                preview.update(cx, |preview, cx| preview.set_text(&text, cx));
+            }
+            Some(Preview::Image(view)) => {
+                let text = self.text(cx);
+                view.update(cx, |view, cx| view.set_svg_text(&text, cx));
+            }
+            Some(Preview::Table(view)) => {
+                let text = self.text(cx);
+                view.update(cx, |view, cx| view.set_text(&text, cx));
+            }
+            None => {}
+        }
     }
 
     pub fn file_name(&self) -> String {
@@ -580,6 +584,42 @@ impl EditorPane {
 
     pub fn active_path(&self) -> Option<&Path> {
         self.active_tab().map(|t| t.path.as_path())
+    }
+
+    /// Shows rows under the text of the tab of `path`, replacing the ones
+    /// there; false when no tab has it open.
+    pub fn show_results(
+        &mut self,
+        path: &Path,
+        results: &crate::query_results::Results,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let path = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.path == path) else {
+            return false;
+        };
+        match &tab.results {
+            Some((view, _)) => view.update(cx, |view, cx| view.set(results, window, cx)),
+            None => {
+                let view =
+                    cx.new(|cx| crate::query_results::ResultsView::new(results, dir, window, cx));
+                let id = tab.id;
+                let subscription = cx.subscribe(
+                    &view,
+                    move |this, _, _: &crate::query_results::CloseResults, cx| {
+                        if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) {
+                            tab.results = None;
+                        }
+                        cx.notify();
+                    },
+                );
+                tab.results = Some((view, subscription));
+            }
+        }
+        cx.notify();
+        true
     }
 
     pub fn open_paths(&self) -> Vec<PathBuf> {
@@ -876,21 +916,7 @@ impl EditorPane {
                             edited = true;
                         }
                         let edits = Rc::new(std::mem::take(&mut tab.pending_edits));
-                        match &tab.preview {
-                            Some(Preview::Markdown(preview)) => {
-                                let text = tab.state.read(cx).value().clone();
-                                preview.update(cx, |preview, cx| preview.set_text(&text, cx));
-                            }
-                            Some(Preview::Image(view)) => {
-                                let text = tab.state.read(cx).value().to_string();
-                                view.update(cx, |view, cx| view.set_svg_text(&text, cx));
-                            }
-                            Some(Preview::Table(view)) => {
-                                let text = tab.state.read(cx).value().to_string();
-                                view.update(cx, |view, cx| view.set_text(&text, cx));
-                            }
-                            None => {}
-                        }
+                        tab.refresh_preview(cx);
                         cx.emit(EditorPaneEvent::Changed(id, edits));
                         cx.notify();
                         this.refresh_hints(id, cx);
@@ -1049,6 +1075,7 @@ impl EditorPane {
                 marks_task: Task::ready(()),
                 multi: false,
                 occurrences: None,
+                results: None,
                 signature: None,
                 signature_cursor: None,
                 last_caret: Position::new(0, 0),
@@ -1699,11 +1726,12 @@ impl EditorPane {
             place_caret(state, cursor, cx);
             state.set_scroll_offset(scroll, cx);
         });
-        // `set_value` reports no change: count the new text here, and tell
-        // the language servers, which have the old one. No edits: they get
-        // what differs.
+        // `set_value` reports no change: count the new text here, show it
+        // in the preview, and tell the language servers, which have the old
+        // one. No edits: they get what differs.
         tab.version += 1;
         tab.pending_edits.clear();
+        tab.refresh_preview(cx);
         let id = tab.id;
         cx.emit(EditorPaneEvent::Changed(id, Rc::new(Vec::new())));
         self.refresh_changes(id, cx);
@@ -3109,11 +3137,31 @@ impl EditorPane {
                     .into_any_element();
             }
             if tab.language.as_ref().is_some_and(|l| l.id == "sql") {
-                return div()
+                let text = div()
                     .relative()
                     .size_full()
                     .child(editor())
-                    .child(Self::render_sql_buttons(&tab.path, cx))
+                    .child(Self::render_sql_buttons(&tab.path, cx));
+                let Some((results, _)) = &tab.results else {
+                    return text.into_any_element();
+                };
+                // The statements above a third, their rows below; the
+                // border between them moves.
+                return v_resizable(("sql-results", tab.id as usize))
+                    .child(
+                        resizable_panel()
+                            .size_range(px(60.)..Pixels::MAX)
+                            .flex_basis(px(0.))
+                            .flex_grow(1.)
+                            .child(text),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size_range(px(80.)..Pixels::MAX)
+                            .flex_basis(px(0.))
+                            .flex_grow(2.)
+                            .child(results.clone()),
+                    )
                     .into_any_element();
             }
             return editor().into_any_element();
@@ -3161,14 +3209,15 @@ impl EditorPane {
     }
 
     /// A web page's buttons: Preview in Browser and Open in Browser.
-    /// Run (Ctrl+Enter) on the file's database, and the Databases window.
+    /// Run (Ctrl+Enter, Cmd+Enter on macOS) on the file's database, and the
+    /// Databases window.
     fn render_sql_buttons(path: &Path, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::assets::IconName;
         let target = cx
             .try_global::<crate::databases::SqlTarget>()
             .cloned()
             .unwrap_or_default();
-        let name = target.consoles.get(path).cloned().or(target.name);
+        let name = target.connection_for(path);
         h_flex()
             .absolute()
             .top_1()
@@ -3185,7 +3234,10 @@ impl EditorPane {
                     .label(name.clone().unwrap_or_else(|| "No database".into()))
                     .xsmall()
                     .ghost()
-                    .tooltip("Run the statement at the caret, or the selected ones (Ctrl+Enter)")
+                    .tooltip(format!(
+                        "Run the statement at the caret, or the selected ones ({})",
+                        crate::shortcuts::action_key(&crate::workspace::RunSql, cx)
+                    ))
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(crate::workspace::RunSql), cx)
                     }),
@@ -3219,9 +3271,10 @@ impl EditorPane {
                     .icon(IconName::Globe)
                     .xsmall()
                     .ghost()
-                    .tooltip(
-                        "Preview in Browser (Alt+F2): served from the project, reloads on changes",
-                    )
+                    .tooltip(format!(
+                        "Preview in Browser ({}): served from the project, reloads on changes",
+                        crate::shortcuts::action_key(&crate::workspace::PreviewInBrowser, cx)
+                    ))
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(crate::workspace::PreviewInBrowser), cx)
                     }),
@@ -3359,13 +3412,13 @@ impl EditorPane {
 
     fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let row = |label: &'static str, keys: &'static str| {
+        let row = |label: &'static str, command: &str| {
             h_flex()
                 .gap_3()
                 .justify_between()
                 .w(px(320.))
                 .child(div().text_color(theme.muted_foreground).child(label))
-                .child(Kbd::new(Keystroke::parse(keys).unwrap()))
+                .child(Kbd::label(crate::shortcuts::key(command, cx)))
         };
         v_flex()
             .size_full()
@@ -3373,13 +3426,13 @@ impl EditorPane {
             .justify_center()
             .gap_2()
             .text_sm()
-            .child(row("Go to File", "ctrl-shift-n"))
-            .child(row("Recent Files", "ctrl-e"))
-            .child(row("Find in Files", "ctrl-shift-f"))
-            .child(row("Find Action", "ctrl-shift-a"))
-            .child(row("Run Task", "alt-shift-f10"))
-            .child(row("Terminal", "alt-f12"))
-            .child(row("Documentation", "alt-8"))
+            .child(row("Go to File", "go-to-file"))
+            .child(row("Recent Files", "recent-files"))
+            .child(row("Find in Files", "find-in-files"))
+            .child(row("Find Action", "find-action"))
+            .child(row("Run Task", "run-task"))
+            .child(row("Terminal", "toggle-terminal"))
+            .child(row("Documentation", "toggle-docs"))
     }
 }
 

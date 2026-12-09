@@ -96,13 +96,45 @@ pub const TASK_EXIT_TITLE: &str = "devixar-exit:";
 /// Runs a task ($2) in the user's shell ($1, interactive so its rc file sets
 /// PATH as in a terminal, and a login shell where terminals start one: $3
 /// is `-l` there, else empty), reports and prints its exit code, then
-/// becomes that shell for whatever comes next.
+/// becomes that shell for whatever comes next: through Devixar's own
+/// program ($4, [`FOREGROUND_ARG`]), which first takes the terminal back
+/// from the task.
 #[cfg(unix)]
 const TASK_WRAPPER: &str = r#""$1" $3 -i -c "$2"; s=$?
 printf '\033]2;devixar-exit:%d\007' "$s"
 if [ "$s" -eq 0 ]; then printf '\n\033[2mProcess finished with exit code 0\033[0m\n'
 else printf '\n\033[31mProcess finished with exit code %d\033[0m\n' "$s"; fi
+[ -x "$4" ] && exec "$4" --task-shell "$1" $3
 exec "$1" $3"#;
+
+/// The first argument that runs Devixar's program as [`foreground_exec`].
+#[cfg(unix)]
+pub const FOREGROUND_ARG: &str = "--task-shell";
+
+/// Gives the terminal on standard input to this process's group, then runs
+/// `args` (a program and its arguments) in its place. The end of a task:
+/// the task's shell may have moved the terminal to a process group of its
+/// own and ended without giving it back, as zsh does, and a shell started
+/// outside the terminal's group can't read it ("zsh: can't set tty pgrp",
+/// "error on TTY read: Input/output error").
+#[cfg(unix)]
+pub fn foreground_exec(args: &[std::ffi::OsString]) -> ! {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: plain libc calls on the standard input, before anything else
+    // runs. With SIGTTOU ignored, a process outside the terminal's group may
+    // set it, rather than be stopped or refused.
+    unsafe {
+        let old = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+        libc::tcsetpgrp(0, libc::getpgrp());
+        libc::signal(libc::SIGTTOU, old);
+    }
+    let Some((program, rest)) = args.split_first() else {
+        std::process::exit(2);
+    };
+    let err = std::process::Command::new(program).args(rest).exec();
+    eprintln!("{}: {}: {err}", crate::APP_NAME, program.to_string_lossy());
+    std::process::exit(127);
+}
 
 pub struct Session {
     term: Arc<FairMutex<Term<EventProxy>>>,
@@ -205,6 +237,9 @@ impl Session {
                     default_shell(),
                     command.clone(),
                     login_args.join(" "),
+                    std::env::current_exe()
+                        .map(|exe| exe.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
                 ],
             ),
             _ => tty::Shell::new(default_shell(), login_args),
@@ -485,6 +520,18 @@ mod tests {
         assert!(
             text.contains("Process finished with exit code 3"),
             "{text:?}"
+        );
+    }
+
+    /// The wrapper ends in Devixar's program, which `main` turns into the
+    /// shell, in the terminal's foreground.
+    #[test]
+    fn task_wrapper_hands_the_terminal_back() {
+        let end = format!("exec \"$4\" {} \"$1\" $3", super::FOREGROUND_ARG);
+        assert!(
+            super::TASK_WRAPPER.contains(&end),
+            "{}",
+            super::TASK_WRAPPER
         );
     }
 

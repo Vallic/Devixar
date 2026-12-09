@@ -38,30 +38,31 @@ actions!(
 const CONTEXT: &str = "ProjectPanel";
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("down", SelectNext, Some(CONTEXT)),
-        KeyBinding::new("up", SelectPrevious, Some(CONTEXT)),
-        KeyBinding::new("right", ExpandSelected, Some(CONTEXT)),
-        KeyBinding::new("left", CollapseSelected, Some(CONTEXT)),
-        KeyBinding::new("enter", OpenSelected, Some(CONTEXT)),
-        KeyBinding::new("f4", OpenSelected, Some(CONTEXT)),
-        KeyBinding::new("delete", DeleteSelected, Some(CONTEXT)),
-        KeyBinding::new("shift-f6", RenameSelected, Some(CONTEXT)),
-        KeyBinding::new("shift-down", ExtendNext, Some(CONTEXT)),
-        KeyBinding::new("shift-up", ExtendPrevious, Some(CONTEXT)),
-    ]);
-    let [all, copy, cut, paste, duplicate] = if cfg!(target_os = "macos") {
-        ["cmd-a", "cmd-c", "cmd-x", "cmd-v", "cmd-d"]
-    } else {
-        ["ctrl-a", "ctrl-c", "ctrl-x", "ctrl-v", "ctrl-d"]
-    };
-    cx.bind_keys([
-        KeyBinding::new(all, SelectAllEntries, Some(CONTEXT)),
-        KeyBinding::new(copy, CopyFiles, Some(CONTEXT)),
-        KeyBinding::new(cut, CutFiles, Some(CONTEXT)),
-        KeyBinding::new(paste, PasteFiles, Some(CONTEXT)),
-        KeyBinding::new(duplicate, DuplicateFiles, Some(CONTEXT)),
-    ]);
+    crate::keymap::bind_built_in(
+        cx,
+        [
+            KeyBinding::new("down", SelectNext, Some(CONTEXT)),
+            KeyBinding::new("up", SelectPrevious, Some(CONTEXT)),
+            KeyBinding::new("right", ExpandSelected, Some(CONTEXT)),
+            KeyBinding::new("left", CollapseSelected, Some(CONTEXT)),
+            KeyBinding::new("enter", OpenSelected, Some(CONTEXT)),
+            KeyBinding::new("f4", OpenSelected, Some(CONTEXT)),
+            KeyBinding::new("delete", DeleteSelected, Some(CONTEXT)),
+            KeyBinding::new("shift-f6", RenameSelected, Some(CONTEXT)),
+            KeyBinding::new("shift-down", ExtendNext, Some(CONTEXT)),
+            KeyBinding::new("shift-up", ExtendPrevious, Some(CONTEXT)),
+        ],
+    );
+    crate::keymap::bind_built_in(
+        cx,
+        [
+            KeyBinding::new("ctrl-a", SelectAllEntries, Some(CONTEXT)),
+            KeyBinding::new("ctrl-c", CopyFiles, Some(CONTEXT)),
+            KeyBinding::new("ctrl-x", CutFiles, Some(CONTEXT)),
+            KeyBinding::new("ctrl-v", PasteFiles, Some(CONTEXT)),
+            KeyBinding::new("ctrl-d", DuplicateFiles, Some(CONTEXT)),
+        ],
+    );
 }
 
 /// Files copied or cut in the tree, as the clipboard carries them next to
@@ -1283,10 +1284,21 @@ impl ProjectPanel {
             .context_menu({
                 let panel = cx.entity().downgrade();
                 move |menu, window, cx| {
-                    let item = |label: &'static str, f: MenuAction| {
+                    use crate::shortcuts::menu_label;
+                    let paste_label = menu_label("Paste", &PasteFiles, cx);
+                    let cut_label = menu_label("Cut", &CutFiles, cx);
+                    let copy_label = menu_label("Copy", &CopyFiles, cx);
+                    let duplicate_label = menu_label("Duplicate", &DuplicateFiles, cx);
+                    let browser_label = menu_label(
+                        "Preview in Browser",
+                        &crate::workspace::PreviewInBrowser,
+                        cx,
+                    );
+                    let format_label = menu_label("Reformat File", &crate::lsp::FormatDocument, cx);
+                    let item = |label: &str, f: MenuAction| {
                         let panel = panel.clone();
                         let f = std::rc::Rc::new(f);
-                        PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        PopupMenuItem::new(label.to_string()).on_click(move |_, window, cx| {
                             let f = f.clone();
                             _ = panel.update(cx, |this, cx| f(this, window, cx));
                         })
@@ -1302,7 +1314,7 @@ impl ProjectPanel {
                     let paste = {
                         let dest = dest.clone();
                         item(
-                            "Paste   Ctrl+V",
+                            &paste_label,
                             Box::new(move |this, window, cx| {
                                 this.paste_into(dest.clone(), window, cx)
                             }),
@@ -1340,15 +1352,15 @@ impl ProjectPanel {
                         };
                         return menu
                             .item(item(
-                                "Cut   Ctrl+X",
+                                &cut_label,
                                 all(|this, t, _, cx| this.clip(t, true, cx)),
                             ))
                             .item(item(
-                                "Copy   Ctrl+C",
+                                &copy_label,
                                 all(|this, t, _, cx| this.clip(t, false, cx)),
                             ))
                             .item(item(
-                                "Duplicate   Ctrl+D",
+                                &duplicate_label,
                                 all(|this, t, window, cx| this.duplicate(t, window, cx)),
                             ))
                             .separator()
@@ -1385,16 +1397,16 @@ impl ProjectPanel {
                                 })
                             }))
                             .separator()
-                            .item(item("Cut   Ctrl+X", {
+                            .item(item(&cut_label, {
                                 let p = p.clone();
                                 Box::new(move |this, _, cx| this.clip(vec![p.clone()], true, cx))
                             }))
-                            .item(item("Copy   Ctrl+C", {
+                            .item(item(&copy_label, {
                                 let p = p.clone();
                                 Box::new(move |this, _, cx| this.clip(vec![p.clone()], false, cx))
                             }))
                             .item(paste)
-                            .item(item("Duplicate   Ctrl+D", {
+                            .item(item(&duplicate_label, {
                                 let p = p.clone();
                                 Box::new(move |this, window, cx| {
                                     this.duplicate(vec![p.clone()], window, cx)
@@ -1425,7 +1437,7 @@ impl ProjectPanel {
                         .separator();
                     if !is_dir && crate::web_preview::is_web_page(&p) {
                         menu = menu
-                            .item(item("Preview in Browser   Alt+F2", {
+                            .item(item(&browser_label, {
                                 let p = p.clone();
                                 Box::new(move |_, _, cx| {
                                     cx.emit(ProjectPanelEvent::OpenInBrowser(p.clone(), true))
@@ -1466,7 +1478,7 @@ impl ProjectPanel {
                         .separator();
                     if !is_dir {
                         menu = menu
-                            .item(item("Reformat File   Ctrl+Alt+L", {
+                            .item(item(&format_label, {
                                 let p = p.clone();
                                 Box::new(move |_, _, cx| {
                                     cx.emit(ProjectPanelEvent::Reformat(p.clone()))

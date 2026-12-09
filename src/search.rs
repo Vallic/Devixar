@@ -83,12 +83,15 @@ actions!(search, [ToggleIncluded, SwitcherNext, SwitcherPrevious]);
 const PICKER: &str = "Picker";
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("alt-i", ToggleIncluded, Some(PICKER)),
-        // Tab again, with Ctrl still held, in the Ctrl+Tab switcher.
-        KeyBinding::new("ctrl-tab", SwitcherNext, Some(PICKER)),
-        KeyBinding::new("ctrl-shift-tab", SwitcherPrevious, Some(PICKER)),
-    ]);
+    crate::keymap::bind_built_in(
+        cx,
+        [
+            KeyBinding::new("alt-i", ToggleIncluded, Some(PICKER)),
+            // Tab again, with Ctrl still held, in the Ctrl+Tab switcher.
+            KeyBinding::new("ctrl-tab", SwitcherNext, Some(PICKER)),
+            KeyBinding::new("ctrl-shift-tab", SwitcherPrevious, Some(PICKER)),
+        ],
+    );
 }
 
 /// What switches a picker's toggle and searches again.
@@ -432,7 +435,10 @@ fn open(
     window.open_dialog(cx, move |dialog, _, cx| {
         let checkbox = switch.clone().map(|(switch, label, on)| {
             Checkbox::new("picker-toggle")
-                .label(format!("{label} (Alt+I)"))
+                .label(format!(
+                    "{label} ({})",
+                    crate::shortcuts::action_key(&ToggleIncluded, cx)
+                ))
                 .checked(on.get())
                 .small()
                 .on_click(move |_, window, cx| switch(window, cx))

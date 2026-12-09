@@ -55,6 +55,7 @@ mod php_imports;
 mod platform;
 mod project_panel;
 mod projects;
+mod query_results;
 mod run_context;
 mod runtimes;
 mod schemas;
@@ -67,6 +68,7 @@ mod settings_view;
 mod shortcuts;
 mod signature;
 mod snippet;
+mod sql_complete;
 mod structure_panel;
 mod symbols;
 mod tasks;
@@ -127,6 +129,16 @@ fn url_target(url: &str) -> Result<instance::Target, String> {
 }
 
 fn main() {
+    // The end of a task in a terminal tab: become the user's shell, in the
+    // terminal's foreground (see TASK_WRAPPER).
+    #[cfg(unix)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == terminal::FOREGROUND_ARG)
+    {
+        let args: Vec<_> = std::env::args_os().skip(2).collect();
+        terminal::foreground_exec(&args);
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
     let arg = std::env::args_os().nth(1).map(PathBuf::from);

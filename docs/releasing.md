@@ -32,6 +32,7 @@ previous dev build stays. Pull requests run CI on its own.
 | `devixar_X.Y.Z_amd64.deb`, `devixar_X.Y.Z_arm64.deb` | Debian, Ubuntu |
 | `devixar-X.Y.Z-1.x86_64.rpm`, `devixar-X.Y.Z-1.aarch64.rpm` | Fedora, openSUSE and other RPM distributions |
 | `Devixar-X.Y.Z-x86_64.AppImage`, `Devixar-X.Y.Z-aarch64.AppImage` | any Linux |
+| `Devixar-X.Y.Z-x86_64.AppImage.zsync`, `Devixar-X.Y.Z-aarch64.AppImage.zsync` | AppImage managers, for updates |
 | `Devixar-X.Y.Z-macos-universal.dmg` | macOS 12 or later, Apple silicon and Intel |
 | `Devixar-X.Y.Z-macos-universal.app.tar.gz` | the macOS app, for the updater |
 | `Devixar-X.Y.Z-windows-x86_64.msi` | Windows: installs for the current user, no administrator rights needed |
@@ -326,6 +327,12 @@ ln -s devixar.png "$appdir/.DirIcon"
 ln -s usr/bin/devixar "$appdir/AppRun"
 ARCH=x86_64 ./appimagetool-x86_64.AppImage --no-appstream "$appdir" target/Devixar-0.1.0-x86_64.AppImage
 ```
+
+A release build also embeds update information with `-u`, such as
+`gh-releases-zsync|Vallic|Devixar|latest|Devixar-*-x86_64.AppImage.zsync`
+(`dev` instead of `latest` for dev builds). AppImage managers read it to find
+newer builds. With it, appimagetool also writes the AppImage's `.zsync` file,
+into the current directory, or into `$OWD` when that is set.
 
 ### macOS
 
