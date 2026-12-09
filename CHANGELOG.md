@@ -21,9 +21,17 @@ does the app when it offers the update (docs/releasing.md).
   [devixar-wakatime](https://github.com/valicm/devixar-wakatime), cloned
   into the extensions folder. `wakatime-cli` is found in `~/.wakatime/`,
   where WakaTime installs it.
+- Settings → Extensions installs an extension from a git URL (cloned) or a
+  folder (linked), and updates (`git pull`), opens, removes and turns off
+  each one. Changes apply at once in every window, without a restart;
+  Reload reads the extensions again after editing one by hand.
+- Settings → Language Servers: a button beside Install copies the install
+  command.
 
 ### Fixed
 
+- Enter in a Settings text field (a coding agent, a file association, an
+  Ollama host, a language's docsets) closed Settings after adding it.
 - The Agent tool window did not list Claude Code (or Codex) unless Zed's
   ACP adapter for it was installed. Where Claude Code or Codex is installed
   and its adapter is not, npx now runs the adapter

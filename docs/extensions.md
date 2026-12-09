@@ -5,9 +5,30 @@ An extension is a folder in `~/.config/devixar/extensions/` with an
 [`assets/languages.toml`](../assets/languages.toml)), add tasks and
 docsets, run commands when files are opened, edited or saved
 ([hooks](#hooks)), and show a command's output in the status bar
-([status bar items](#status-bar-items)). Restart to load changes. Settings
-→ Extensions lists the loaded extensions. A folder can also be a link to
-one kept elsewhere, such as a git clone.
+([status bar items](#status-bar-items)).
+
+## Installing and managing them
+
+Settings → Extensions installs, updates, turns off and removes them, and
+each change applies at once, in every window:
+
+- **Install an extension** takes a git URL, such as
+  `https://github.com/valicm/devixar-wakatime` (or `github.com/…` without
+  the `https://`), and clones it into the extensions folder; it needs git.
+  A folder on this computer is linked instead (copied on Windows), so you
+  can keep working on it where it is.
+- Each installed extension lists what it adds and where it comes from, with
+  **Update** (a `git pull`, for a clone), **Open Folder**, **Remove** and a
+  switch that turns it off. Removing a link leaves the folder it leads to;
+  removing a folder moves it to the trash when possible. An extension that
+  is turned off stays listed, and its folder name goes in `settings.toml`
+  as `disabled_extensions`.
+- **Reload** reads the extensions again, after you edit an
+  `extension.toml` by hand. Running language servers keep going until
+  they restart.
+
+A folder you add to the extensions folder yourself, or a link to one kept
+elsewhere, works the same; choose Reload to load it.
 
 ```toml
 name = "laravel"

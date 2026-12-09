@@ -39,7 +39,9 @@ the server.
 
 The Install button (in the notice, and in Settings → Language Servers)
 runs the first install command whose tool is on this computer (npm, pipx,
-brew, dnf, apt, …) in a terminal tab. A server that is released as a
+brew, dnf, apt, …) in a terminal tab. In Settings, the button beside it
+copies that command, to run it yourself (with `sudo`, in another terminal,
+on another machine). A server that is released as a
 single program, such as marksman, Devixar downloads itself when no package
 manager has it:
 
