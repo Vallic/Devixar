@@ -465,7 +465,7 @@ pub fn formatter_command(formatter: &str, path: &Path, root: &Path) -> Vec<Strin
         .to_string_lossy()
         .to_string();
     let file = path.to_string_lossy().to_string();
-    let mut words = split_words(formatter);
+    let mut words = crate::platform::split_words(formatter);
     if words.is_empty() {
         return words;
     }
@@ -496,35 +496,6 @@ pub fn formatter_command(formatter: &str, path: &Path, root: &Path) -> Vec<Strin
 fn which(tool: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(tool).is_file()))
-}
-
-/// Splits a command line on spaces, keeping quoted parts together.
-fn split_words(line: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut quote = None;
-    let mut has_word = false;
-    for ch in line.chars() {
-        match (quote, ch) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), c) => word.push(c),
-            (None, '"' | '\'') => {
-                quote = Some(ch);
-                has_word = true;
-            }
-            (None, c) if c.is_whitespace() => {
-                if has_word || !word.is_empty() {
-                    words.push(std::mem::take(&mut word));
-                    has_word = false;
-                }
-            }
-            (None, c) => word.push(c),
-        }
-    }
-    if has_word || !word.is_empty() {
-        words.push(word);
-    }
-    words
 }
 
 /// Runs the formatter on the file on disk. Formatters report "fixed
@@ -769,7 +740,7 @@ mod tests {
     #[test]
     fn command_words() {
         assert_eq!(
-            split_words(r#"phpcbf --standard="Drupal, X" ${file}"#),
+            crate::platform::split_words(r#"phpcbf --standard="Drupal, X" ${file}"#),
             ["phpcbf", "--standard=Drupal, X", "${file}"]
         );
         let words = formatter_command("gofmt -w ${file}", Path::new("/p/a.go"), Path::new("/p"));

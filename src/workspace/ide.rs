@@ -29,9 +29,30 @@ const SELECTION_PAUSE: Duration = Duration::from_millis(120);
 const GEMINI_FILES: usize = 10;
 const GEMINI_SELECTION: usize = 16 * 1024;
 
+/// Who a diff over the editor is for.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Asker {
+    /// Claude Code or Gemini CLI, through its editor connection.
+    Ide(Agent),
+    /// An agent in the Agent tool window, waiting on question `key`.
+    Acp { name: String, key: u64 },
+    /// A change an agent in the Agent tool window made or proposed, shown
+    /// to look at: nothing waits on it.
+    View { name: String },
+}
+
+impl Asker {
+    fn name(&self) -> &str {
+        match self {
+            Asker::Ide(agent) => agent.name(),
+            Asker::Acp { name, .. } | Asker::View { name } => name,
+        }
+    }
+}
+
 /// Changes an agent proposes for a file, waiting for Accept or Reject.
 pub(super) struct Proposal {
-    agent: Agent,
+    pub(super) agent: Asker,
     client: u64,
     /// What the agent calls this diff: Claude Code's tab name, the path as
     /// Gemini CLI sent it.
@@ -48,8 +69,8 @@ pub(super) struct Proposal {
 }
 
 impl Proposal {
-    fn new(
-        agent: Agent,
+    pub(super) fn new(
+        agent: Asker,
         client: u64,
         tab_name: String,
         path: PathBuf,
@@ -122,7 +143,7 @@ impl Workspace {
         let mut changed = false;
         if claude != self.ide.claude.is_some() {
             changed = true;
-            self.close_proposals(|p| p.agent == Agent::Claude, cx);
+            self.close_proposals(|p| p.agent == Asker::Ide(Agent::Claude), cx);
             self.ide.claude = None;
             self.ide._claude_incoming = None;
             if claude {
@@ -139,7 +160,7 @@ impl Workspace {
         }
         if gemini != self.ide.gemini.is_some() {
             changed = true;
-            self.close_proposals(|p| p.agent == Agent::Gemini, cx);
+            self.close_proposals(|p| p.agent == Asker::Ide(Agent::Gemini), cx);
             self.ide.gemini = None;
             self.ide._gemini_incoming = None;
             if gemini {
@@ -234,7 +255,7 @@ impl Workspace {
                 let path = self.ide_path(&text("new_file_path"));
                 let old = std::fs::read_to_string(self.ide_path(&text("old_file_path"))).ok();
                 let proposal = Proposal::new(
-                    Agent::Claude,
+                    Asker::Ide(Agent::Claude),
                     client,
                     text("tab_name"),
                     path,
@@ -378,7 +399,7 @@ impl Workspace {
                 let old = std::fs::read_to_string(&path).ok();
                 let new_text = args["newContent"].as_str().unwrap_or_default().to_string();
                 let proposal = Proposal::new(
-                    Agent::Gemini,
+                    Asker::Ide(Agent::Gemini),
                     client,
                     file_path,
                     path,
@@ -410,11 +431,20 @@ impl Workspace {
 
     /// Shows `proposal`; one the agent asked for before under the same name
     /// is replaced.
-    fn show_proposal(&mut self, proposal: Proposal, cx: &mut Context<Self>) {
+    pub(super) fn show_proposal(&mut self, proposal: Proposal, cx: &mut Context<Self>) {
         self.ide
             .proposals
             .retain(|p| !(p.client == proposal.client && p.tab_name == proposal.tab_name));
         self.ide.proposals.push(proposal);
+        cx.notify();
+    }
+
+    /// Shows `proposal` before any waiting: one asked for to look at.
+    pub(super) fn show_proposal_first(&mut self, proposal: Proposal, cx: &mut Context<Self>) {
+        self.ide
+            .proposals
+            .retain(|p| !(p.client == proposal.client && p.tab_name == proposal.tab_name));
+        self.ide.proposals.insert(0, proposal);
         cx.notify();
     }
 
@@ -666,7 +696,11 @@ impl Workspace {
 
     /// Ends the proposals `which` picks unanswered: their agent has gone, or
     /// the window stopped listening for it.
-    fn close_proposals(&mut self, which: impl Fn(&Proposal) -> bool, cx: &mut Context<Self>) {
+    pub(super) fn close_proposals(
+        &mut self,
+        which: impl Fn(&Proposal) -> bool,
+        cx: &mut Context<Self>,
+    ) {
         let before = self.ide.proposals.len();
         self.ide.proposals.retain(|p| !which(p));
         if self.ide.proposals.len() != before {
@@ -681,8 +715,10 @@ impl Workspace {
             return;
         }
         let mut proposal = self.ide.proposals.remove(0);
-        match proposal.agent {
-            Agent::Claude => {
+        match proposal.agent.clone() {
+            Asker::Acp { key, .. } => self.answer_agent_change(key, accept, cx),
+            Asker::View { .. } => {}
+            Asker::Ide(Agent::Claude) => {
                 if let Some(reply) = proposal.reply.take() {
                     if accept {
                         reply.texts(&["FILE_SAVED", &proposal.new_text]);
@@ -691,7 +727,7 @@ impl Workspace {
                     }
                 }
             }
-            Agent::Gemini => {
+            Asker::Ide(Agent::Gemini) => {
                 if let Some(server) = &self.ide.gemini {
                     let (method, params) = if accept {
                         (
@@ -719,11 +755,19 @@ impl Workspace {
             .unwrap_or(&proposal.path)
             .display()
             .to_string();
-        let name = proposal.agent.name();
-        let what = if proposal.created {
-            format!("{name} wants to create")
-        } else {
-            format!("{name} wants to change")
+        let name = proposal.agent.name().to_string();
+        let viewing = matches!(proposal.agent, Asker::View { .. });
+        let what = match (viewing, proposal.created) {
+            // Shown whether or not the change was made: it is the agent's
+            // tool call, which the Agent window marks done or failed.
+            (true, true) => format!("{name}'s new file"),
+            (true, false) => format!("{name}'s change to"),
+            (false, true) => format!("{name} wants to create"),
+            (false, false) => format!("{name} wants to change"),
+        };
+        let elsewhere = match proposal.agent {
+            Asker::Ide(_) => "its terminal",
+            _ => "the Agent window",
         };
         let mode_button = |id: &'static str, label: &'static str, target: DiffMode| {
             proposal.state.clone().map(|state| {
@@ -807,24 +851,35 @@ impl Workspace {
                 true,
             ))
             .child(div().w(px(8.)))
-            .child(
-                Button::new("ide-diff-reject")
-                    .label("Reject")
-                    .small()
-                    .outline()
-                    .tooltip(format!(
-                        "Tell {name} no; you can also answer in its terminal"
-                    ))
-                    .on_click(cx.listener(|this, _, _, cx| this.answer_proposal(false, cx))),
-            )
-            .child(
-                Button::new("ide-diff-accept")
-                    .label("Accept")
-                    .small()
-                    .primary()
-                    .tooltip(format!("Let {name} write these changes"))
-                    .on_click(cx.listener(|this, _, _, cx| this.answer_proposal(true, cx))),
-            );
+            .when(viewing, |this| {
+                this.child(
+                    Button::new("ide-diff-close")
+                        .label("Close")
+                        .small()
+                        .outline()
+                        .on_click(cx.listener(|this, _, _, cx| this.answer_proposal(false, cx))),
+                )
+            })
+            .when(!viewing, |this| {
+                this.child(
+                    Button::new("ide-diff-reject")
+                        .label("Reject")
+                        .small()
+                        .outline()
+                        .tooltip(format!(
+                            "Tell {name} no; you can also answer in {elsewhere}"
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| this.answer_proposal(false, cx))),
+                )
+                .child(
+                    Button::new("ide-diff-accept")
+                        .label("Accept")
+                        .small()
+                        .primary()
+                        .tooltip(format!("Let {name} write these changes"))
+                        .on_click(cx.listener(|this, _, _, cx| this.answer_proposal(true, cx))),
+                )
+            });
         let body = match &proposal.state {
             Some(state) => div()
                 .flex_1()

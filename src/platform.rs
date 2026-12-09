@@ -50,6 +50,35 @@ pub fn command_line(program: &str, args: &[&str]) -> String {
     line
 }
 
+/// Splits a command line on spaces, keeping quoted parts together.
+pub fn split_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut has_word = false;
+    for ch in line.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => word.push(c),
+            (None, '"' | '\'') => {
+                quote = Some(ch);
+                has_word = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if has_word || !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                    has_word = false;
+                }
+            }
+            (None, c) => word.push(c),
+        }
+    }
+    if has_word || !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
 /// The user's shell: `$SHELL`, else the one their account names, else zsh
 /// on macOS and bash elsewhere; PowerShell on Windows.
 pub fn default_shell() -> String {

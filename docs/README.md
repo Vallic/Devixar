@@ -13,7 +13,7 @@
 | [Debugging](debugging.md) | Go with Delve, PHP with Xdebug, DDEV and Docker |
 | [Git and local history](git.md) | Branches, the Git tool window, diffs, local history |
 | [Databases and containers](databases.md) | The Databases tool window, running SQL, Docker and Podman containers |
-| [Working with AI coding tools](ai-agents.md) | Using Devixar alongside AI coding tools in the terminal |
+| [Working with AI coding tools](ai-agents.md) | Using Devixar alongside AI coding tools, in the terminal and the Agent tool window |
 | [Updates](updates.md) | How Devixar checks for new versions |
 
 ## Configuring
