@@ -279,6 +279,7 @@ const SHORTCUTS: &[(&str, &str, &str, &str)] = &[
         "Alt+6",
     ),
     ("Tool Windows", "Notifications", "toggle-notifications", "—"),
+    ("Tool Windows", "Agent", "toggle-agent", "—"),
     (
         "Tool Windows",
         "Agent Sessions",

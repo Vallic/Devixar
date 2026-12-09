@@ -12,6 +12,7 @@ terminal tabs at the bottom.
 | Search (text in files) | left (the magnifier) | Alt+3 |
 | Structure | right | Alt+7 |
 | Documentation | right (the book icon) | Alt+8 |
+| [Agent](ai-agents.md#the-agent-tool-window) | right (the speech bubble) | Find Action |
 | Agent Sessions | right (the robot) | Find Action |
 | [Databases](databases.md) | right (the cylinder) | Find Action |
 | [Containers](databases.md#containers) | right (the box) | Find Action |

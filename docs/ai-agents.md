@@ -3,7 +3,8 @@
 Devixar is built to sit next to a coding agent. The agent runs in a terminal
 tab inside the project folder and edits files there; open files reload as
 they change, and unsaved edits in the editor are never overwritten without
-asking.
+asking. Agents that speak the Agent Client Protocol can also run in
+[the Agent tool window](#the-agent-tool-window), without a terminal.
 
 ## Starting an agent
 
@@ -106,6 +107,62 @@ the protocol of Gemini CLI's own VS Code companion.
 To turn it off: Settings → Coding Agents → Gemini CLI, or
 `gemini_cli_ide = false` in `settings.toml`. It is only started where
 Gemini CLI has been set up (`~/.gemini` exists).
+
+## The Agent tool window
+
+The Agent tool window (the speech bubble on the right, or Find Action →
+Agent Tool Window) talks to a coding agent directly, over the
+[Agent Client Protocol](https://agentclientprotocol.com) (ACP), the one
+Zed's agent panel speaks. Devixar starts the agent in the project folder the
+first time the window opens. Its replies, its thinking, the tools it runs
+and its plan show as a conversation. Type below and press Enter to send;
+Shift+Enter starts a new line, Escape goes back to the editor.
+
+The list at the top has each of these agents found on this computer, and
+your own. Picking one starts it, and the window starts it again next time.
+**+** starts a new conversation.
+
+| Agent | Started with |
+| --- | --- |
+| Antigravity | `agy acp` |
+| Gemini CLI | `gemini --acp` |
+| Claude Code | `claude-agent-acp` or `claude-code-acp`, Zed's adapter for it |
+| Codex | `codex-acp`, Zed's adapter for it |
+| OpenCode | `opencode acp` |
+| Kimi Code | `kimi acp` |
+
+- **It asks before it acts.** When the agent wants to run a tool or change a
+  file, the tool in the conversation shows its choices, in its own words:
+  Allow, Always Allow, Reject. A change to a file also shows as a diff over
+  the editor, as Claude Code's do: **Accept** allows it once, **Reject**
+  turns it down. **Stop** ends the agent's turn and cancels what it asked.
+- **Files go through the editor.** The agent reads an open file as it is in
+  its tab, unsaved edits included. A file it writes that is open is changed
+  in its tab and saved, as one edit Undo takes back; other files are read
+  and written on disk. In a tool, a change (the file with its **+**/**−**
+  counts) shows that change over the editor again on a click, and a
+  `file:line` opens the file there.
+- **The agent's own choices** are under the input box: the model, the mode
+  (ask first, accept edits, plan) and how much it thinks, as far as the
+  agent offers them. Next to **Send**, the share of the model's context in
+  use.
+- **Signing in:** an agent that needs it says so, with its ways to sign in
+  as buttons. Signing in by running the agent once in a terminal works too;
+  then start a new conversation.
+
+Each agent keeps its own settings, sign-in and quota, as in a terminal.
+Text starting with `/` goes to the agent as typed, for its own commands.
+Not there yet: earlier conversations (Agent Sessions resumes them in a
+terminal), attaching files or images, and the editor running commands for
+the agent, which runs them itself.
+
+Your own agents go in `settings.toml`; one with the name of a found agent
+takes its place:
+
+```toml
+[acp_agents]
+"Gemini (Flash)" = "gemini --acp -m gemini-2.5-flash"
+```
 
 ## Agent sessions
 

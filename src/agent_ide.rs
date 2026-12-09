@@ -36,6 +36,13 @@ pub const IDE_NAME: &str = "Devixar";
 /// The header Claude Code sends the lock file's token in.
 const AUTH_HEADER: &str = "x-claude-code-ide-authorization";
 
+/// The WebSocket subprotocol Claude Code asks for. It drops a handshake
+/// that does not name it back ("Missing client protocol"), and a client
+/// that asks for none must not be given one, so it is answered only when
+/// asked for.
+const SUBPROTOCOL: &str = "mcp";
+const SUBPROTOCOL_HEADER: &str = "sec-websocket-protocol";
+
 /// The MCP version answered when Claude Code asks for none.
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -471,6 +478,18 @@ fn accept(
     }
 }
 
+/// Whether the handshake offers the `mcp` subprotocol, among the
+/// comma-separated values of any `Sec-WebSocket-Protocol` header.
+fn asks_for_mcp(request: &Request) -> bool {
+    request
+        .headers()
+        .get_all(SUBPROTOCOL_HEADER)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|offered| offered.trim() == SUBPROTOCOL)
+}
+
 /// One Claude Code's connection: its messages in, answers and notifications
 /// out, until either side closes it.
 fn serve(
@@ -489,12 +508,18 @@ fn serve(
     {
         return;
     }
-    let check = |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
+    let check = |request: &Request, mut response: Response| -> Result<Response, ErrorResponse> {
         let given = request
             .headers()
             .get(AUTH_HEADER)
             .and_then(|value| value.to_str().ok());
         if given == Some(token) {
+            if asks_for_mcp(request) {
+                response.headers_mut().insert(
+                    SUBPROTOCOL_HEADER,
+                    tungstenite::http::HeaderValue::from_static(SUBPROTOCOL),
+                );
+            }
             Ok(response)
         } else {
             let mut refused = ErrorResponse::new(Some("Unauthorized".into()));
@@ -699,7 +724,26 @@ mod tests {
         // A wrong token is turned away.
         assert!(tungstenite::connect(request(&url, "nope")).is_err());
 
-        let (mut socket, _) = tungstenite::connect(request(&url, &token)).unwrap();
+        // A client asking for no subprotocol is given none (tungstenite's
+        // client refuses one it did not ask for).
+        let (mut plain, response) = tungstenite::connect(request(&url, &token)).unwrap();
+        assert!(response.headers().get(SUBPROTOCOL_HEADER).is_none());
+        plain.close(None).unwrap();
+        while plain.read().is_ok() {}
+        assert!(matches!(incoming.recv_blocking(), Ok(Incoming::Connected)));
+        assert!(matches!(
+            incoming.recv_blocking(),
+            Ok(Incoming::Disconnected(_))
+        ));
+
+        // Claude Code asks for `mcp`, among others here, and must get it
+        // back (tungstenite's client checks that too).
+        let mut asking = request(&url, &token);
+        asking
+            .headers_mut()
+            .insert(SUBPROTOCOL_HEADER, "other, mcp".parse().unwrap());
+        let (mut socket, response) = tungstenite::connect(asking).unwrap();
+        assert_eq!(response.headers()[SUBPROTOCOL_HEADER], SUBPROTOCOL);
         type Socket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
         let call = |message: Value, socket: &mut Socket| {
             socket.send(Message::text(message.to_string())).unwrap();

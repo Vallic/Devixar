@@ -56,6 +56,10 @@ the editor reloads them as they change.
   without asking. The terminal speaks the kitty keyboard protocol, so
   Shift+Enter is a new line in Claude Code. Links in it open with a click:
   web addresses in the browser, `file:line` in the editor at that line.
+- **Agent tool window**: Antigravity, Gemini CLI and other agents that speak
+  the Agent Client Protocol, as a conversation beside the editor. They read
+  and write files through the editor, and each change they want to make
+  shows as a diff with Accept and Reject.
 - **Memory in use** in the status bar: Devixar and what it started, with
   each language server and terminal tab on a click.
 - **Notifications** for missing language servers, failed tasks and updates.
@@ -111,7 +115,7 @@ More in [Getting started](docs/getting-started.md).
 - [Code style](docs/code-style.md): indentation, formatters, presets, `.editorconfig`.
 - [Importing projects and settings](docs/import.md): from JetBrains IDEs and VS Code.
 - [Extensions](docs/extensions.md): languages, servers, docsets and tasks from TOML files.
-- [Working with AI coding tools](docs/ai-agents.md): Devixar alongside AI tools in the terminal.
+- [Working with AI coding tools](docs/ai-agents.md): Devixar alongside AI tools, in the terminal and the Agent tool window.
 - [Updates](docs/updates.md): how Devixar checks for new versions.
 - [Architecture](docs/architecture.md): the layout of the code, for contributors.
 - [Releasing](docs/releasing.md): how releases are built and published.

@@ -44,6 +44,7 @@ actions!(
         ToggleSearch,
         ToggleNotifications,
         ToggleAgentSessions,
+        ToggleAgent,
         ToggleDatabases,
         RunSql,
         ToggleContainers,
@@ -171,6 +172,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("escape", FocusEditor, Some("DocsPanel")),
         KeyBinding::new("escape", FocusEditor, Some("DocsPanel > Input")),
         KeyBinding::new("escape", FocusEditor, Some("Debugger")),
+        KeyBinding::new("escape", FocusEditor, Some(crate::agent_panel::CONTEXT)),
         KeyBinding::new("ctrl-alt-s", OpenSettings, ws),
         KeyBinding::new("ctrl-alt-k", MentionInClaude, ws),
         KeyBinding::new("ctrl-alt-shift-insert", NewScratchFile, ws),
@@ -178,6 +180,7 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
+mod agent;
 mod ide;
 
 type MenuAction = Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
@@ -200,6 +203,7 @@ enum RightTool {
     Docs,
     Notifications,
     Sessions,
+    Agent,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -224,6 +228,7 @@ pub struct Workspace {
     docs: Entity<DocsPanel>,
     notifications: Entity<crate::notifications::NotificationsPanel>,
     agent_sessions: Entity<crate::agent_sessions::AgentSessionsPanel>,
+    agent_panel: Entity<crate::agent_panel::AgentPanel>,
     databases: Entity<crate::databases::DatabasesPanel>,
     containers: Entity<crate::containers::ContainersPanel>,
     /// The frameworks the project is built on.
@@ -425,6 +430,10 @@ impl Workspace {
         let notifications = cx.new(crate::notifications::NotificationsPanel::new);
         let agent_sessions =
             cx.new(|cx| crate::agent_sessions::AgentSessionsPanel::new(root.clone(), cx));
+        let this_workspace = cx.entity().downgrade();
+        let agent_panel = cx.new(|cx| {
+            crate::agent_panel::AgentPanel::new(root.clone(), this_workspace, window, cx)
+        });
         let containers = cx.new(|cx| crate::containers::ContainersPanel::new(root.clone(), cx));
         let databases = cx.new(|cx| crate::databases::DatabasesPanel::new(root.clone(), cx));
         let lsp = cx.new(|cx| LspStore::new(root.clone(), cx));
@@ -710,6 +719,7 @@ impl Workspace {
             docs,
             notifications,
             agent_sessions,
+            agent_panel,
             databases,
             containers,
             frameworks: Vec::new(),
@@ -2961,6 +2971,10 @@ impl Workspace {
         self.toggle_right(RightTool::Sessions, window, cx);
     }
 
+    fn on_toggle_agent(&mut self, _: &ToggleAgent, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_right(RightTool::Agent, window, cx);
+    }
+
     /// Finds the version of `language` the project uses, once.
     fn load_runtime(&mut self, language: &str, cx: &mut Context<Self>) {
         if self.runtimes.contains_key(language) {
@@ -4626,6 +4640,7 @@ impl Workspace {
             "toggle-agent-sessions" => {
                 self.on_toggle_agent_sessions(&ToggleAgentSessions, window, cx)
             }
+            "toggle-agent" => self.on_toggle_agent(&ToggleAgent, window, cx),
             "toggle-databases" => self.on_toggle_databases(&ToggleDatabases, window, cx),
             "run-sql" => self.on_run_sql(&RunSql, window, cx),
             "toggle-containers" => self.on_toggle_containers(&ToggleContainers, window, cx),
@@ -5091,6 +5106,10 @@ impl Workspace {
                 .agent_sessions
                 .focus_handle(cx)
                 .contains_focused(window, cx),
+            RightTool::Agent => self
+                .agent_panel
+                .focus_handle(cx)
+                .contains_focused(window, cx),
             RightTool::Databases => self.databases.focus_handle(cx).contains_focused(window, cx),
             RightTool::Containers => self
                 .containers
@@ -5130,6 +5149,12 @@ impl Workspace {
                     handle.focus(window, cx);
                     self.agent_sessions
                         .update(cx, |panel, cx| panel.refresh(cx));
+                }
+                RightTool::Agent => {
+                    let handle = self.agent_panel.focus_handle(cx);
+                    handle.focus(window, cx);
+                    self.agent_panel
+                        .update(cx, |panel, cx| panel.shown(window, cx));
                 }
             }
         }
@@ -6343,6 +6368,15 @@ impl Render for Workspace {
                 |this, window, cx| this.on_toggle_docs(&ToggleDocs, window, cx),
             ))
             .child(Self::stripe_button(
+                "stripe-agent",
+                IconName::MessageSquareText,
+                "Agent",
+                &ToggleAgent,
+                right == Some(RightTool::Agent),
+                cx,
+                |this, window, cx| this.on_toggle_agent(&ToggleAgent, window, cx),
+            ))
+            .child(Self::stripe_button(
                 "stripe-agent-sessions",
                 IconName::Bot,
                 "Agent Sessions",
@@ -6456,6 +6490,7 @@ impl Render for Workspace {
                 RightTool::Docs => ("Documentation", self.docs.clone().into()),
                 RightTool::Notifications => ("Notifications", self.notifications.clone().into()),
                 RightTool::Sessions => ("Agent Sessions", self.agent_sessions.clone().into()),
+                RightTool::Agent => ("Agent", self.agent_panel.clone().into()),
                 RightTool::Databases => ("Databases", self.databases.clone().into()),
                 RightTool::Containers => ("Containers", self.containers.clone().into()),
             };
@@ -6608,6 +6643,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_new_terminal_or_agent))
             .on_action(cx.listener(Self::on_toggle_notifications))
             .on_action(cx.listener(Self::on_toggle_agent_sessions))
+            .on_action(cx.listener(Self::on_toggle_agent))
             .on_action(cx.listener(Self::on_run_sql))
             .on_action(cx.listener(Self::on_toggle_databases))
             .on_action(cx.listener(Self::on_toggle_containers))
@@ -6997,6 +7033,7 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("new-terminal", "New Terminal Tab", ""),
     ("toggle-search", "Search Tool Window", "Alt+3"),
     ("toggle-notifications", "Notifications Tool Window", ""),
+    ("toggle-agent", "Agent Tool Window", ""),
     ("toggle-agent-sessions", "Agent Sessions Tool Window", ""),
     ("toggle-databases", "Databases Tool Window", ""),
     ("run-sql", "Run SQL Statement", "Ctrl+Enter"),

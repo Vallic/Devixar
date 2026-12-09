@@ -4,6 +4,13 @@ Releases are built by [`.github/workflows/release.yml`](../.github/workflows/rel
 and published on the [Releases page](https://github.com/Vallic/Devixar/releases).
 Work goes into `develop`; `develop` goes into `main` when it's time to release.
 
+`develop` is the default branch, so a new pull request goes there unless
+another base is picked. `main` is protected (Settings → Rules → Rulesets →
+"Protect main"): it changes only through a pull request, merged with
+**Create a merge commit**, the only method it allows, and it can't be
+force-pushed or deleted. No approval is required, so a maintainer can merge
+their own pull request.
+
 | Branch | Each push builds | Version |
 | --- | --- | --- |
 | `main` | a **draft** release `vX.Y.Z`, with the `## [X.Y.Z]` section of `CHANGELOG.md` as its notes | the one in `Cargo.toml` |

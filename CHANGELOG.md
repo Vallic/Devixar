@@ -7,6 +7,27 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
+## [0.1.6] - 2026-12-09
+
+### Added
+
+- The Agent tool window (the speech bubble on the right): a conversation
+  with a coding agent that speaks the Agent Client Protocol, such as
+  Antigravity (`agy acp`), Gemini CLI, OpenCode, Kimi Code, or Claude Code
+  and Codex through Zed's adapters. It shows the agent's replies, thinking,
+  tool calls and plan. Each change the agent wants to make shows as a diff
+  over the editor, with Accept and Reject. The agent reads and writes files
+  through the editor, unsaved edits included. Its model, mode and thinking
+  level can be picked under the input box. Your own agents go in
+  `settings.toml` under `[acp_agents]`.
+
+### Fixed
+
+- Claude Code could not connect to the editor: `/ide` answered "Couldn't
+  connect to Devixar". Current Claude Code asks for the `mcp` WebSocket
+  protocol when it connects and drops a connection that does not agree to
+  it; the editor now agrees.
+
 ## [0.1.5] - 2026-12-09
 
 ### Added
@@ -477,7 +498,8 @@ The first release.
   app or the terminal, before tasks and git operations, and on closing a
   tab; it never overwrites a file changed on disk.
 
-[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/Vallic/Devixar/releases/tag/v0.1.6
 [0.1.5]: https://github.com/Vallic/Devixar/releases/tag/v0.1.5
 [0.1.4]: https://github.com/Vallic/Devixar/releases/tag/v0.1.4
 [0.1.3]: https://github.com/Vallic/Devixar/releases/tag/v0.1.3

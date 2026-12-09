@@ -133,6 +133,14 @@ pub struct Settings {
     /// `"Qwen (Ollama)" = "ollama run qwen3.5:4b"`. Agent CLIs found on this
     /// computer (claude, codex, gemini, …) are listed without this.
     pub agents: std::collections::BTreeMap<String, String>,
+    /// Your own agents for the Agent tool window, name = the command that
+    /// starts them speaking the Agent Client Protocol: `"Goose" = "goose acp"`.
+    /// Antigravity, Gemini CLI, OpenCode, Kimi Code, and Claude Code and
+    /// Codex through their ACP adapters, are listed without this; one here
+    /// with the same name replaces it.
+    pub acp_agents: std::collections::BTreeMap<String, String>,
+    /// The agent the Agent tool window starts: the one picked there last.
+    pub acp_agent: String,
     /// List the local Ollama models in the + menu.
     pub ollama_models_in_menu: bool,
     /// Claude Code started in this window's terminals (or connected with
@@ -206,6 +214,8 @@ impl Default for Settings {
             xdebug_port: 9003,
             dlv_path: String::new(),
             agents: Default::default(),
+            acp_agents: Default::default(),
+            acp_agent: String::new(),
             ollama_models_in_menu: true,
             claude_code_ide: true,
             gemini_cli_ide: true,
