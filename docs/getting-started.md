@@ -56,7 +56,8 @@ cargo install --path .        # puts devixar in ~/.cargo/bin
 devixar --install-desktop     # launcher entry and icon in ~/.local/share
 ```
 
-`devixar --uninstall-desktop` removes the launcher entry again.
+The entry also makes Devixar the handler of [`devixar://` links](#links).
+`devixar --uninstall-desktop` removes it again.
 `devixar --version` prints the version.
 
 ## Opening projects
@@ -71,6 +72,43 @@ column when given as compilers, tests and coding agents print them
 Devixar shows the start screen with your projects
 (`reopen_last_project = true` in [settings](settings.md) opens the projects
 that were open when Devixar closed instead, each in its own window).
+
+A project you haven't trusted yet opens in restricted mode first
+([Trusted projects](trusted-projects.md)).
+
+## Links
+
+`devixar://` links open a file at a line, from an error page, a stack trace
+or a web page, in the running Devixar (or a new one):
+
+```text
+devixar://open?file=/home/me/shop/src/Kernel.php&line=12&column=5
+devixar://file/home/me/shop/src/Kernel.php:12:5
+```
+
+The first is the form JetBrains IDEs take, the second VS Code's; the line
+and column count from 1 and can be left out. A link only opens a file or a
+folder: a local, absolute path, never one on the network. Its project opens
+in restricted mode until you trust it.
+
+For PHP's error pages:
+
+```ini
+; php.ini, Xdebug's stack traces
+xdebug.file_link_format = "devixar://open?file=%f&line=%l"
+```
+
+```yaml
+# Symfony, config/packages/framework.yaml. Under DDEV or Docker the paths
+# are the container's: map them to the project on this computer.
+framework:
+    ide: 'devixar://open?file=%%f&line=%%l&/var/www/html/>/home/me/shop/'
+```
+
+The packages register the link handler: the `.deb` and `.rpm` on Linux,
+the app on macOS, and the installer (`.msi`) on Windows. An AppImage, or
+Devixar built from source, does it with `devixar --install-desktop`; the
+Windows zip doesn't.
 
 ## Windows
 

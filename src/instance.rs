@@ -233,12 +233,16 @@ impl Server {
 }
 
 /// The path in a `file://` URL, as macOS hands over files opened with
-/// Devixar from Finder.
+/// Devixar from Finder, and Linux desktops may with `Exec=devixar %U`.
 pub fn file_url_path(url: &str) -> Option<PathBuf> {
     let rest = url.strip_prefix("file://")?;
     // An empty host or "localhost"; the path starts at the next slash.
-    let path = &rest[rest.find('/')?..];
-    let bytes = path.as_bytes();
+    decoded_path(&rest[rest.find('/')?..])
+}
+
+/// `%XX` escapes decoded; a `+` stays a plus, as in a path (`c++`).
+fn decoded_path(text: &str) -> Option<PathBuf> {
+    let bytes = text.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -263,13 +267,105 @@ pub fn file_url_path(url: &str) -> Option<PathBuf> {
     }
     #[cfg(not(unix))]
     {
-        Some(PathBuf::from(String::from_utf8(decoded).ok()?))
+        let text = String::from_utf8(decoded).ok()?;
+        // `/C:/Users/…` from a URL's path: the drive comes first.
+        let text = match text.as_bytes() {
+            [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => text[1..].to_string(),
+            _ => text,
+        };
+        Some(PathBuf::from(text))
+    }
+}
+
+/// The scheme of Devixar's links.
+pub const LINK_SCHEME: &str = "devixar://";
+
+/// What a `devixar://` link opens, from a web page, an error page or a
+/// stack trace:
+///
+/// - `devixar://open?file=PATH&line=12&column=5`, as JetBrains IDEs take
+///   (Xdebug's `file_link_format`, Symfony's `framework.ide`);
+/// - `devixar://file/PATH:12:5`, as VS Code takes.
+///
+/// Lines and columns count from 1, and both may be left out. The path is a
+/// local, absolute one: a link opens a file or a folder, and nothing else.
+pub fn link_target(url: &str) -> Result<Target, String> {
+    let rest = url
+        .strip_prefix(LINK_SCHEME)
+        .ok_or_else(|| format!("not a {LINK_SCHEME} link"))?;
+    let (path, line, column) = if let Some(query) = rest
+        .strip_prefix("open?")
+        .or_else(|| rest.strip_prefix("open/?"))
+    {
+        let (mut file, mut line, mut column) = (None, None, None);
+        for pair in query.split('&') {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            match key {
+                "file" | "path" => file = decoded_path(value),
+                "line" => line = value.parse::<u32>().ok(),
+                "column" | "col" => column = value.parse::<u32>().ok(),
+                _ => {}
+            }
+        }
+        (file.ok_or("the link names no file")?, line, column)
+    } else if let Some(rest) = rest.strip_prefix("file") {
+        // The path after the host keeps its slash: `file/home/me/a.rs:12`.
+        let (path, line, column) = split_numbers(rest);
+        let path = decoded_path(path).ok_or("the link's path is not valid")?;
+        (path, line, column)
+    } else {
+        return Err(format!(
+            "{url}: expected {LINK_SCHEME}open?file=… or {LINK_SCHEME}file/…"
+        ));
+    };
+    let text = path.to_string_lossy();
+    // `\\server\share` or `//server/share`: Windows would sign in to the
+    // server to open it, handing it the user's credentials.
+    if text.starts_with("\\\\") || text.starts_with("//") {
+        return Err(format!(
+            "{}: a network path, not opened from a link",
+            path.display()
+        ));
+    }
+    if !path.is_absolute() {
+        return Err(format!("{}: not an absolute path", path.display()));
+    }
+    Ok(Target {
+        path,
+        at: line.map(|line| {
+            (
+                line.saturating_sub(1),
+                column.unwrap_or(1).saturating_sub(1),
+            )
+        }),
+    })
+}
+
+/// `/a.rs:12:5` → `/a.rs`, 12, 5: up to two numbers at the end.
+fn split_numbers(text: &str) -> (&str, Option<u32>, Option<u32>) {
+    let number = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse().ok())
+            .flatten()
+    };
+    match text
+        .rsplit_once(':')
+        .and_then(|(head, last)| Some((head, number(last)?)))
+    {
+        Some((head, last)) => match head
+            .rsplit_once(':')
+            .and_then(|(path, line)| Some((path, number(line)?)))
+        {
+            Some((path, line)) => (path, Some(line), Some(last)),
+            None => (head, Some(last), None),
+        },
+        None => (text, None, None),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Claim, Target, claim_in, file_url_path};
+    use super::{Claim, Target, claim_in, file_url_path, link_target};
     use std::path::PathBuf;
 
     fn dir(name: &str) -> PathBuf {
@@ -334,5 +430,52 @@ mod tests {
             Some(PathBuf::from("/tmp/50%"))
         );
         assert_eq!(file_url_path("https://devixar.com/"), None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn reads_devixar_links() {
+        let target = |path: &str, at| Target {
+            path: PathBuf::from(path),
+            at,
+        };
+        // JetBrains style, as Xdebug and Symfony fill it in.
+        assert_eq!(
+            link_target("devixar://open?file=/srv/shop/src/Kernel.php&line=12").unwrap(),
+            target("/srv/shop/src/Kernel.php", Some((11, 0)))
+        );
+        assert_eq!(
+            link_target("devixar://open?file=%2Fhome%2Fana%2FMy%20Shop%2Fa.c++&line=3&column=7")
+                .unwrap(),
+            target("/home/ana/My Shop/a.c++", Some((2, 6)))
+        );
+        assert_eq!(
+            link_target("devixar://open?file=/srv/shop").unwrap(),
+            target("/srv/shop", None)
+        );
+        // VS Code style.
+        assert_eq!(
+            link_target("devixar://file/home/ana/a.rs:40:2").unwrap(),
+            target("/home/ana/a.rs", Some((39, 1)))
+        );
+        assert_eq!(
+            link_target("devixar://file/home/ana/a.rs:40").unwrap(),
+            target("/home/ana/a.rs", Some((39, 0)))
+        );
+        assert_eq!(
+            link_target("devixar://file/home/ana/notes").unwrap(),
+            target("/home/ana/notes", None)
+        );
+        // Only local, absolute paths.
+        for bad in [
+            "devixar://open?file=src/a.rs",
+            "devixar://open?line=3",
+            "devixar://open?file=//server/share/a.rs",
+            "devixar://file//server/share/a.rs",
+            "devixar://run?cmd=ls",
+            "https://devixar.com/",
+        ] {
+            assert!(link_target(bad).is_err(), "{bad}");
+        }
     }
 }

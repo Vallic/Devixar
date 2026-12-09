@@ -50,14 +50,25 @@ pub struct LogLine {
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
-    run(root, args, false)
+    run(Some(root), args, false)
 }
 
-/// `diff_exit`: `git diff --no-index` exits with 1 when the files differ.
-fn run(root: &Path, args: &[&str], diff_exit: bool) -> Result<String, String> {
+/// In the repository at `root`, or with `None` outside any (in the temp
+/// folder, where no repository's configuration applies). A repository's
+/// configuration can run commands (`core.fsmonitor`, a diff driver), so Git
+/// runs only in trusted projects. `diff_exit`: `git diff --no-index` exits
+/// with 1 when the files differ.
+fn run(root: Option<&Path>, args: &[&str], diff_exit: bool) -> Result<String, String> {
+    let dir = match root {
+        Some(root) if !crate::trust::allows_git(root) => {
+            return Err("Git is off in restricted mode: trust the project to use it.".into());
+        }
+        Some(root) => root.to_path_buf(),
+        None => std::env::temp_dir(),
+    };
     let output = Command::new("git")
         .arg("-C")
-        .arg(root)
+        .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -321,7 +332,7 @@ pub fn commit_patch(root: &Path, hash: &str, path: Option<&str>) -> Result<Strin
 pub fn worktree_patch(root: &Path, path: &str, untracked: bool) -> Result<String, String> {
     if untracked {
         return run(
-            root,
+            Some(root),
             &[
                 "diff",
                 "--no-index",
@@ -371,7 +382,7 @@ pub fn is_untracked(root: &Path, path: &str) -> bool {
 pub fn files_patch(old: &Path, new: &Path) -> Result<String, String> {
     let (old, new) = (old.to_string_lossy(), new.to_string_lossy());
     run(
-        Path::new("."),
+        None,
         &[
             "diff",
             "--no-index",
@@ -819,10 +830,21 @@ mod tests {
     }
 
     #[test]
+    fn git_runs_only_in_trusted_projects() {
+        let dir = std::env::temp_dir().join(format!("devixar-untrusted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = git(&dir, &["init", "--quiet"]).unwrap_err();
+        assert!(err.contains("restricted mode"), "{err}");
+        assert!(!dir.join(".git").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn stages_commits_and_unstages_in_a_repository() {
         let dir = std::env::temp_dir().join(format!("devixar-commit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        crate::trust::trust_here(&dir);
         let run = |args: &[&str]| git(&dir, args);
         run(&["init", "--quiet"]).unwrap();
         run(&["config", "user.name", "Test"]).unwrap();
@@ -975,6 +997,7 @@ mod tests {
         if !is_repo(root) {
             return;
         }
+        crate::trust::trust_here(root);
         let branches = branches(root).unwrap();
         // No branch is current with a commit checked out by itself, as CI
         // does for a pull request.

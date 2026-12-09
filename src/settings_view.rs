@@ -42,6 +42,7 @@ pub enum Page {
     LanguageServers,
     Documentation,
     Extensions,
+    TrustedProjects,
     Keymap,
     Import,
     Tasks,
@@ -709,6 +710,7 @@ fn general_pages(workspace: &WeakEntity<Workspace>, inputs: &Inputs, cx: &App) -
         servers_page(workspace, &probed),
         docs_page(workspace, &inputs.docs_language, cx),
         extensions_page(inputs, cx),
+        trusted_page(workspace, cx),
         keymap_page(workspace, &inputs.probed),
         import_page(&probed),
     ]
@@ -2275,6 +2277,92 @@ fn docs_page(
                     ),
                 ),
             )
+}
+
+fn trusted_page(workspace: &WeakEntity<Workspace>, cx: &App) -> SettingPage {
+    let folders = crate::trust::folders();
+    let mut list = section("Trusted folders");
+    if folders.is_empty() {
+        list = list.item(
+            SettingItem::new("None yet", SettingField::render(|_, _, _| div()))
+                .description("Trusting a project when it opens adds it here."),
+        );
+    }
+    for (ix, folder) in folders.into_iter().enumerate() {
+        let shown = crate::projects::tilde(&folder);
+        let missing = !folder.is_dir();
+        let item = SettingItem::new(
+            shown,
+            SettingField::render(move |_, _, _| {
+                let folder = folder.clone();
+                Button::new(("trusted-remove", ix))
+                    .icon(IconName::Trash)
+                    .ghost()
+                    .small()
+                    .tooltip("Stop trusting it: its projects open in restricted mode")
+                    .on_click(move |_, window, cx| {
+                        if let Err(err) = crate::trust::untrust(&folder) {
+                            window.push_notification(
+                                format!("Could not save the trusted projects: {err}"),
+                                cx,
+                            );
+                            return;
+                        }
+                        crate::app_root::update_workspaces(window, cx, |ws, window, cx| {
+                            ws.trust_changed(window, cx)
+                        });
+                        window.refresh();
+                    })
+            }),
+        );
+        list = list.item(if missing {
+            item.description("This folder no longer exists.")
+        } else {
+            item
+        });
+    }
+    let here = workspace
+        .upgrade()
+        .map(|ws| (ws.read(cx).is_trusted(), ws.read(cx).project_name().clone()));
+    let mut page = SettingPage::new("Trusted Projects")
+        .icon(IconName::ShieldCheck)
+        .description(
+            "A project in one of these folders may run its own code: language servers (which can run \
+             build scripts), Git, tasks, formatters and the debugger. Any other project opens in \
+             restricted mode, where you can read and edit its files and none of that runs.",
+        );
+    if let Some((trusted, name)) = here {
+        let workspace = workspace.clone();
+        page = page.group(
+            SettingGroup::new().item(
+                SettingItem::new(
+                    format!("This project: {name}"),
+                    SettingField::render(move |_, _, _| {
+                        let workspace = workspace.clone();
+                        h_flex().when(!trusted, |row| {
+                            row.child(
+                                Button::new("trust-this-project")
+                                    .label("Trust…")
+                                    .outline()
+                                    .small()
+                                    .on_click(move |_, window, cx| {
+                                        _ = workspace.update(cx, |ws, cx| {
+                                            ws.run_action("trust-project", window, cx)
+                                        });
+                                    }),
+                            )
+                        })
+                    }),
+                )
+                .description(if trusted {
+                    "Trusted."
+                } else {
+                    "Restricted mode."
+                }),
+            ),
+        );
+    }
+    page.group(list)
 }
 
 fn extensions_page(inputs: &Inputs, cx: &App) -> SettingPage {

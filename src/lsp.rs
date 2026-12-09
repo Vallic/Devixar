@@ -1094,6 +1094,9 @@ pub struct LspStore {
     /// Stopped because the window was left in the background: no server
     /// starts until [`Self::wake`].
     asleep: bool,
+    /// The project is not trusted: no server starts, as servers can run the
+    /// project's code (build scripts, its own TypeScript or Python).
+    restricted: bool,
     docs: HashMap<PathBuf, OpenDoc>,
     /// The Parameter Info being asked for.
     signature_task: Task<()>,
@@ -1126,6 +1129,7 @@ impl Drop for LspStore {
 impl LspStore {
     pub fn new(root: PathBuf, _: &mut Context<Self>) -> Self {
         Self {
+            restricted: !crate::trust::is_trusted(&root),
             root,
             servers: HashMap::new(),
             by_language: HashMap::new(),
@@ -1160,6 +1164,9 @@ impl LspStore {
 
     /// Short text for the status bar.
     pub fn server_label(&self, language: &str) -> Option<String> {
+        if self.restricted {
+            return Some("No language servers in restricted mode".into());
+        }
         if self.asleep {
             return Some("Language servers stopped (window idle)".into());
         }
@@ -1370,6 +1377,19 @@ impl LspStore {
         self.asleep
     }
 
+    /// The project was trusted, or taken off the trusted list: servers
+    /// start as files open on them (the workspace does that next), or stop.
+    pub fn set_restricted(&mut self, restricted: bool, cx: &mut Context<Self>) {
+        if restricted == self.restricted {
+            return;
+        }
+        if restricted {
+            self.restart_all(cx);
+        }
+        self.restricted = restricted;
+        cx.notify();
+    }
+
     /// Back in the window: servers start again as its files are opened on
     /// them (the workspace does that next).
     pub fn wake(&mut self, cx: &mut Context<Self>) {
@@ -1382,6 +1402,9 @@ impl LspStore {
         language: &LanguageDef,
         cx: &mut Context<Self>,
     ) -> Option<Arc<Server>> {
+        if self.restricted {
+            return None;
+        }
         if let Some(choice) = self.by_language.get(&language.id) {
             let command = choice.as_ref().ok()?;
             return match self.servers.get(command)? {
@@ -1970,7 +1993,7 @@ impl LspStore {
     ) {
         self.editor = Some(editor.downgrade());
         self.window = Some(window.window_handle());
-        if self.asleep {
+        if self.asleep || self.restricted {
             return;
         }
         let Some(tab) = editor.read(cx).tab(tab_id) else {

@@ -10,12 +10,13 @@ use crate::{APP_NAME, APP_TITLE};
 
 const ICON: &str = include_str!("../assets/devixar.svg");
 
-/// Source file types offered in "Open With". Folders are left out on
-/// purpose: the file manager should stay the default for them.
+/// Source file types offered in "Open With", and `devixar://` links. Folders
+/// are left out on purpose: the file manager should stay the default for
+/// them.
 const MIME_TYPES: &str = "text/plain;text/x-rust;text/x-go;text/x-python;text/x-csrc;text/x-chdr;text/x-c++src;\
 text/x-c++hdr;text/x-shellscript;application/x-shellscript;application/x-php;text/javascript;application/javascript;\
 application/x-typescript;application/json;text/css;text/html;application/sql;text/x-sql;text/markdown;\
-application/toml;application/x-yaml;text/x-makefile;";
+application/toml;application/x-yaml;text/x-makefile;x-scheme-handler/devixar;";
 
 fn paths() -> Result<(PathBuf, PathBuf)> {
     let data = dirs::data_dir().context("no data folder (XDG_DATA_HOME or ~/.local/share)")?;
@@ -56,7 +57,7 @@ fn entry(exe: &Path, icon: &Path) -> String {
          Name={APP_TITLE}\n\
          GenericName=Code Editor\n\
          Comment=Fast native code editor\n\
-         Exec={exec} %F\n\
+         Exec={exec} %U\n\
          Icon={icon}\n\
          Terminal=false\n\
          StartupNotify=true\n\
@@ -70,7 +71,12 @@ fn entry(exe: &Path, icon: &Path) -> String {
 }
 
 pub fn install() -> Result<()> {
-    let exe = dunce::canonicalize(&std::env::current_exe()?)?;
+    // Run from an AppImage, the program is inside its mount, which goes when
+    // it closes: the entry starts the AppImage file instead.
+    let exe = match std::env::var_os("APPIMAGE") {
+        Some(appimage) => dunce::canonicalize(PathBuf::from(appimage))?,
+        None => dunce::canonicalize(&std::env::current_exe()?)?,
+    };
     let (desktop, icon) = paths()?;
     for path in [&desktop, &icon] {
         if let Some(dir) = path.parent() {
@@ -141,7 +147,8 @@ mod tests {
         for key in [
             "Type=Application\n",
             "Name=Devixar\n",
-            "Exec=/opt/devixar %F\n",
+            "Exec=/opt/devixar %U\n",
+            "x-scheme-handler/devixar;",
             "Icon=/i/devixar.svg\n",
         ] {
             assert!(text.contains(key), "{key}");

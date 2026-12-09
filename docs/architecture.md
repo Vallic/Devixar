@@ -47,6 +47,7 @@ Highlighting uses tree-sitter; the terminal uses alacritty's terminal engine.
 | `src/git.rs`, `src/git_panel.rs` | Branches, status and log through `git`; the Git tool window |
 | `src/languages.rs`, `assets/languages.toml` | Language definitions |
 | `src/extensions.rs` | Extension loading |
+| `src/trust.rs`, `src/workspace/trust.rs` | Trusted projects: the list, the trust prompt, restricted mode in a window |
 | `src/hooks.rs` | Extension hooks and status bar items: their definitions, placeholders, throttling, running a command with a timeout |
 | `src/run_context.rs` | Test at the cursor, per language and test runner |
 | `src/themes.rs`, `assets/themes/` | UI theme, syntax color schemes, fonts |

@@ -48,6 +48,8 @@ gpui_kit::assets::icon_assets!(
         Scan,
         ScrollText,
         Server,
+        ShieldAlert,
+        ShieldCheck,
         Shrink,
         Square,
         SquareFunction,

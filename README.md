@@ -54,10 +54,9 @@ the editor reloads them as they change.
   and a local history of every save.
 - **Containers**: Docker and Podman containers by Compose project, started,
   stopped and restarted, with logs and shells in terminal tabs.
-- **Memory in use** in the status bar: Devixar and what it started, with
-  each language server and terminal tab on a click.
-- **Notifications** for failed tasks and updates, and for missing language
-  servers, which install with one click.
+- **Status bar and notifications**: memory in use by Devixar and each
+  server it started; notices for failed tasks, updates, and missing
+  language servers, installed with one click.
 - **Terminal tabs** with the kitty keyboard protocol, so Shift+Enter is a
   new line in Claude Code. Links open with a click: web addresses in
   the browser, `file:line` in the editor.
@@ -77,6 +76,9 @@ the editor reloads them as they change.
   on F1, and everything reachable without a mouse.
 - **Import** from JetBrains IDEs and VS Code: their projects, settings, code
   style and shortcuts, each part and each project yours to pick.
+- **Extensions**, installed from a git URL in Settings: languages,
+  servers, docsets, tasks, commands run on open or save, and status bar
+  items, such as [WakaTime](https://github.com/valicm/devixar-wakatime).
 - **Vallic Cloud**: a project with `vallic.yaml` gets deploy, logs, SSH and
   database tasks for the `vallic` command line.
 
@@ -115,11 +117,26 @@ More in [Getting started](docs/getting-started.md).
 - [Themes](docs/themes.md): light and dark, syntax color schemes, your own themes.
 - [Code style](docs/code-style.md): indentation, formatters, presets, `.editorconfig`.
 - [Importing projects and settings](docs/import.md): from JetBrains IDEs and VS Code.
-- [Extensions](docs/extensions.md): languages, servers, docsets and tasks from TOML files.
+- [Extensions](docs/extensions.md): languages, servers, docsets, tasks, hooks and status bar items, installed from Settings.
 - [Working with AI coding tools](docs/ai-agents.md): Devixar alongside AI tools, in the terminal and the Agent tool window.
 - [Updates](docs/updates.md): how Devixar checks for new versions.
 - [Architecture](docs/architecture.md): the layout of the code, for contributors.
 - [Releasing](docs/releasing.md): how releases are built and published.
+- [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md): pull requests, bug reports, and reporting a vulnerability.
+
+## Support
+
+Devixar is free. Its development is paid for by Vallic, so the way to
+support it is to use one of Vallic's products:
+
+- [Vallic Cloud](https://vallic.com): a cloud platform for web applications.
+- [MorphGate](https://morphgate.com): an SSH client for desktop, Android and
+  iOS, with an end-to-end encrypted vault.
+- [Photos.sh](https://photos.sh): image tools for product photos in
+  e-commerce.
+
+Reporting bugs and sending pull requests helps too: see
+[Contributing](CONTRIBUTING.md).
 
 ## License
 
