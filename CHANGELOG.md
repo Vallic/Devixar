@@ -7,6 +7,15 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
+## [Unreleased]
+
+### Fixed
+
+- The Agent tool window did not list Claude Code (or Codex) unless Zed's
+  ACP adapter for it was installed. Where Claude Code or Codex is installed
+  and its adapter is not, npx now runs the adapter
+  (`@agentclientprotocol/claude-agent-acp`, `@agentclientprotocol/codex-acp`).
+
 ## [0.1.6] - 2026-12-09
 
 ### Added

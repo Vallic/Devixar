@@ -295,7 +295,8 @@ a.eyebrow:hover { color: var(--fg); text-decoration: none; border-color: var(--p
 .section-head h2 { margin: 0; font-size: clamp(30px, 3.6vw, 40px); letter-spacing: -0.025em; line-height: 1.15; }
 .section-head p { margin: 12px 0 0; color: var(--muted); font-size: 17px; }
 
-.features { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+/* 24 cards fill every row at 4, 3, 2 and 1 columns; rows are all as tall as the tallest card. */
+.features { display: grid; grid-template-columns: repeat(4, 1fr); grid-auto-rows: 1fr; gap: 16px; }
 .feature {
   padding: 22px 22px 20px;
   border: 1px solid var(--border);
@@ -526,6 +527,7 @@ a.eyebrow:hover { color: var(--fg); text-decoration: none; border-color: var(--p
 @media (max-width: 640px) {
   .container { padding: 0 18px; }
   .features, .platforms, .logos { grid-template-columns: 1fr; }
+  .features { grid-auto-rows: auto; }
   .footer-inner { grid-template-columns: 1fr 1fr; }
   .hero { padding-top: 56px; }
   .search kbd { display: none; }

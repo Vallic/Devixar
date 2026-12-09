@@ -21,57 +21,58 @@ the editor reloads them as they change.
 - **Syntax highlighting** with tree-sitter for around 40 languages and file
   types, from PHP, TypeScript, Python, Go and Rust to Dockerfile and nginx.
 - **Language servers**, started on demand: completion, hover docs, go to
-  definition and implementation, find usages, rename, quick fixes and
-  refactorings (Alt+Enter), diagnostics and formatting. A missing server is
-  one click to install from Notifications.
+  definition, find usages, rename, quick fixes and refactorings
+  (Alt+Enter), diagnostics and formatting.
 - **Schemas** for YAML and JSON from SchemaStore: Drupal services and
   routing, Symfony config, composer.json, GitHub workflows, DDEV and more.
 - **Fast search**: Go to File, Recent Files, a Search tool window and Find
   in Files for text, File Structure and Find Action.
-- **Previews**: Markdown beside its source, images with zoom, SVG drawings
-  as you edit them, CSV files as a sortable, filterable table, and HTML
-  pages in your browser, reloading as files change.
+- **Previews**: Markdown beside its source, images with zoom, SVG as you
+  edit it, CSV as a sortable, filterable table, and HTML pages in your
+  browser, reloading as files change.
 - **Autosave** after you stop typing and when you switch to the terminal or
   another app, without ever overwriting a file an agent changed.
-- **Tasks** found in the project: package scripts, Cargo, Go, Composer,
-  Makefile, Docker Compose, DDEV, linters. Build, Run and the test at the
-  cursor follow the open file.
-- **Frameworks**: Drupal, Laravel, Symfony, WordPress and Next.js bring their
-  tasks, docs and formatter.
-- **Debugging** Go with Delve and PHP with Xdebug, DDEV included.
-- **Databases**: DDEV, Laravel, Symfony, Compose and SQLite databases found
-  in the project, their tables and columns, query consoles and Ctrl+Enter in
-  `.sql` files, with nothing to install for databases in containers.
-- **Containers**: Docker and Podman containers by Compose project, started,
-  stopped and restarted, with logs and shells in terminal tabs.
-- **Git**: branch switcher, changed files colored in the project tree and
-  the editor tabs, the
-  commit log as a branch graph, side-by-side or unified diffs, blame,
-  rollback and get from branch; local history of every save.
-- **Terminal tabs and coding agents**: Claude Code, Codex, Gemini CLI and
-  others found on your computer, your own commands and Ollama models, local
-  or on another machine, start in a tab from Ctrl+Shift+T or the terminal's
-  menu. Agent Sessions lists their earlier sessions in the project to
-  resume. Files they change reload, and unsaved edits are never overwritten
-  without asking. The terminal speaks the kitty keyboard protocol, so
-  Shift+Enter is a new line in Claude Code. Links in it open with a click:
-  web addresses in the browser, `file:line` in the editor at that line.
-- **Agent tool window**: Antigravity, Gemini CLI and other agents that speak
-  the Agent Client Protocol, as a conversation beside the editor. They read
-  and write files through the editor, and each change they want to make
-  shows as a diff with Accept and Reject.
-- **Memory in use** in the status bar: Devixar and what it started, with
-  each language server and terminal tab on a click.
-- **Notifications** for missing language servers, failed tasks and updates.
+- **Code style** per language and project, `.editorconfig`, and formatter
+  presets such as Prettier, gofmt, Black, Ruff, PSR-12 and Drupal.
 - **Offline documentation** from [DevDocs](https://devdocs.io), with
   docsets per language and project, and web searches of the official
   references (PHP Manual, MDN, Drupal API, …).
-- **Code style** per language and project, `.editorconfig`, and formatter
-  presets such as Prettier, gofmt, Black, Ruff, PSR-12 and Drupal.
-- **Themes and zoom**: light and dark, following the desktop, with syntax
-  color schemes such as One, GitHub, Gruvbox, Catppuccin and Tokyo Night;
-  your own interface themes from a template with every color; the whole
-  window zooms with Ctrl+= and Ctrl+-.
+- **Tasks** found in the project: package scripts, Cargo, Go, Composer,
+  Makefile, Docker Compose, DDEV, linters. Build, Run and the test at the
+  cursor follow the open file.
+- **Frameworks**: Drupal, Laravel, Symfony, WordPress and Next.js are
+  recognized in the project and bring their tasks, documentation and
+  formatter.
+- **Debugging** Go with Delve and PHP with Xdebug, DDEV included:
+  breakpoints with conditions, hit counts and log messages, stepping,
+  variables and watches.
+- **Databases** found in the project (DDEV, Laravel, Symfony, Compose,
+  SQLite): their tables and columns, query consoles and Ctrl+Enter in
+  `.sql` files.
+- **Git**: branch switcher, changes colored in the project tree and tabs,
+  the log as a branch graph, side-by-side or unified diffs, blame, rollback
+  and a local history of every save.
+- **Containers**: Docker and Podman containers by Compose project, started,
+  stopped and restarted, with logs and shells in terminal tabs.
+- **Memory in use** in the status bar: Devixar and what it started, with
+  each language server and terminal tab on a click.
+- **Notifications** for failed tasks and updates, and for missing language
+  servers, which install with one click.
+- **Terminal tabs** with the kitty keyboard protocol, so Shift+Enter is a
+  new line in Claude Code. Links open with a click: web addresses in
+  the browser, `file:line` in the editor.
+- **Coding agents**: Claude Code, Codex, Gemini CLI and others found on
+  your computer, and Ollama models, start in a terminal tab from
+  Ctrl+Shift+T. Agent Sessions resumes earlier ones.
+- **Agents in the editor**: Claude Code and Gemini CLI started in its
+  terminal see the open files and the selection, and each edit they want
+  shows as a diff with Accept and Reject.
+- **Agent tool window**: Claude Code, Codex, Gemini CLI, Antigravity and
+  other agents that speak the Agent Client Protocol, as a conversation
+  beside the editor, reading and writing files through it.
+- **Themes and zoom**: light and dark, following the desktop, color schemes
+  such as One, GitHub, Gruvbox and Tokyo Night, your own themes, and the
+  whole window zooms with Ctrl+= and Ctrl+-.
 - **Familiar shortcuts**: the JetBrains IDE keymap by default, all of them
   on F1, and everything reachable without a mouse.
 - **Import** from JetBrains IDEs and VS Code: their projects, settings, code
