@@ -16,11 +16,14 @@ const CONTEXT: &str = "Structure";
 
 pub fn init(cx: &mut App) {
     let inner = Some("Structure > Input");
-    cx.bind_keys([
-        KeyBinding::new("up", SelectPreviousSymbol, inner),
-        KeyBinding::new("down", SelectNextSymbol, inner),
-        KeyBinding::new("escape", crate::workspace::FocusEditor, inner),
-    ]);
+    crate::keymap::bind_built_in(
+        cx,
+        [
+            KeyBinding::new("up", SelectPreviousSymbol, inner),
+            KeyBinding::new("down", SelectNextSymbol, inner),
+            KeyBinding::new("escape", crate::workspace::FocusEditor, inner),
+        ],
+    );
 }
 
 struct Target {

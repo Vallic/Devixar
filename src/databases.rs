@@ -1,10 +1,13 @@
 //! The Databases tool window: the project's connections (found and from
-//! databases.toml), their tables and columns. A table's rows open as a table
-//! tab; a query console is a .sql file whose statements run with Ctrl+Enter.
-//! The connection last chosen here runs the statements of other .sql files.
+//! databases.toml), their tables and columns. A query console is a .sql file
+//! whose statements run with Ctrl+Enter, their rows shown under its text; a
+//! table opens in a console of its own, with the query that reads it. The
+//! connection last chosen here runs the statements of other .sql files.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -14,7 +17,8 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, WindowExt as _, 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::db::{self, ColumnInfo, Connection, Outcome, Table};
+use crate::db::{self, ColumnInfo, Connection, Outcome, Schema, Table};
+use crate::query_results::Results;
 
 actions!(
     databases,
@@ -24,14 +28,17 @@ actions!(
 const CONTEXT: &str = "Databases";
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("down", SelectNext, Some(CONTEXT)),
-        KeyBinding::new("up", SelectPrevious, Some(CONTEXT)),
-        KeyBinding::new("right", Expand, Some(CONTEXT)),
-        KeyBinding::new("left", Collapse, Some(CONTEXT)),
-        KeyBinding::new("enter", OpenSelected, Some(CONTEXT)),
-        KeyBinding::new("f4", OpenSelected, Some(CONTEXT)),
-    ]);
+    crate::keymap::bind_built_in(
+        cx,
+        [
+            KeyBinding::new("down", SelectNext, Some(CONTEXT)),
+            KeyBinding::new("up", SelectPrevious, Some(CONTEXT)),
+            KeyBinding::new("right", Expand, Some(CONTEXT)),
+            KeyBinding::new("left", Collapse, Some(CONTEXT)),
+            KeyBinding::new("enter", OpenSelected, Some(CONTEXT)),
+            KeyBinding::new("f4", OpenSelected, Some(CONTEXT)),
+        ],
+    );
 }
 
 /// The connection .sql files run on, for the editor's Run button.
@@ -40,6 +47,19 @@ pub struct SqlTarget {
     pub name: Option<SharedString>,
     /// Query consoles run on their own connection.
     pub consoles: HashMap<PathBuf, SharedString>,
+    /// So do the consoles of its tables, in a folder of its own.
+    pub table_consoles: HashMap<PathBuf, SharedString>,
+}
+
+impl SqlTarget {
+    /// The name of the connection `path` runs on.
+    pub fn connection_for(&self, path: &Path) -> Option<SharedString> {
+        self.consoles
+            .get(path)
+            .or_else(|| self.table_consoles.get(path.parent()?))
+            .or(self.name.as_ref())
+            .cloned()
+    }
 }
 
 impl Global for SqlTarget {}
@@ -60,8 +80,13 @@ enum Row {
 }
 
 pub enum DatabasesEvent {
-    /// Open a file: results, a console, databases.toml.
+    /// Open a file: a console, databases.toml.
     Open(PathBuf),
+    /// Rows to show under the text of the .sql file that asked for them.
+    Results {
+        console: PathBuf,
+        results: Rc<Results>,
+    },
 }
 
 pub struct DatabasesPanel {
@@ -73,6 +98,8 @@ pub struct DatabasesPanel {
     expanded: HashSet<String>,
     tables: HashMap<String, Load<Vec<Table>>>,
     columns: HashMap<(String, String), Load<Vec<ColumnInfo>>>,
+    /// Every table's columns, for completing names in SQL, by connection id.
+    schemas: HashMap<String, Load<Arc<Schema>>>,
     selected: usize,
     /// The connection .sql files run on, by id.
     active: Option<String>,
@@ -105,6 +132,7 @@ impl DatabasesPanel {
             expanded: HashSet::new(),
             tables: HashMap::new(),
             columns: HashMap::new(),
+            schemas: HashMap::new(),
             selected: 0,
             active: None,
             running: HashSet::new(),
@@ -138,6 +166,7 @@ impl DatabasesPanel {
                 this.loading = false;
                 this.tables.clear();
                 this.columns.clear();
+                this.schemas.clear();
                 // A lone connection opens by itself.
                 if this.connections.len() == 1 && this.expanded.is_empty() {
                     this.expanded.insert(this.connections[0].id.clone());
@@ -174,6 +203,40 @@ impl DatabasesPanel {
             .and_then(|id| self.connections.iter().find(|c| &c.id == id))
     }
 
+    /// The connection the statements of `path` run on: its console's, or
+    /// the one chosen here.
+    pub fn connection_for(&self, path: &Path) -> Option<&Connection> {
+        db::console_connection(&self.root, path, &self.connections).or_else(|| self.active())
+    }
+
+    /// The tables and columns of a connection, for completion: read the
+    /// first time they are asked for, `None` until then.
+    pub fn schema(&mut self, id: &str, cx: &mut Context<Self>) -> Option<Arc<Schema>> {
+        match self.schemas.get(id) {
+            Some(Load::Ready(schema)) => return Some(schema.clone()),
+            Some(Load::Loading | Load::Failed(_)) => return None,
+            None => {}
+        }
+        let conn = self.connections.iter().find(|c| c.id == id)?.clone();
+        self.schemas.insert(conn.id.clone(), Load::Loading);
+        cx.spawn(async move |this, cx| {
+            let id = conn.id.clone();
+            let result = cx.background_spawn(async move { db::schema(&conn) }).await;
+            _ = this.update(cx, |this, _| {
+                let load = match result {
+                    Ok(schema) => Load::Ready(Arc::new(schema)),
+                    Err(err) => {
+                        log::warn!("reading the schema of {id}: {err:#}");
+                        Load::Failed(format!("{err:#}"))
+                    }
+                };
+                this.schemas.insert(id, load);
+            });
+        })
+        .detach();
+        None
+    }
+
     fn set_active(&mut self, ix: usize, cx: &mut Context<Self>) {
         if let Some(conn) = self.connections.get(ix) {
             self.active = Some(conn.id.clone());
@@ -187,9 +250,15 @@ impl DatabasesPanel {
             .iter()
             .map(|c| (db::console_path(&self.root, c), c.name.clone().into()))
             .collect();
+        let table_consoles = self
+            .connections
+            .iter()
+            .map(|c| (db::table_consoles_dir(&self.root, c), c.name.clone().into()))
+            .collect();
         cx.set_global(SqlTarget {
             name: self.active().map(|c| c.name.clone().into()),
             consoles,
+            table_consoles,
         });
         cx.refresh_windows();
     }
@@ -329,25 +398,44 @@ impl DatabasesPanel {
         cx.notify();
     }
 
-    /// The first rows of a table, in a table tab.
+    /// A table's console: the query reading its first rows, run, the rows
+    /// under it. A console changed to do more than read is opened, not run.
     fn open_table(&mut self, c: usize, t: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some((conn, table)) = self.table(c, t) else {
             return;
         };
-        let sql = db::table_data_sql(conn.kind, table);
-        let title = format!("{} ({})", table.display(), conn.name);
+        let path = db::table_console_path(&self.root, conn, table);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(_) => {
+                let text = format!("{};\n", db::table_data_sql(conn.kind, table));
+                if let Some(dir) = path.parent() {
+                    _ = std::fs::create_dir_all(dir);
+                }
+                _ = std::fs::write(&path, &text);
+                text
+            }
+        };
         let conn = conn.clone();
         self.set_active(c, cx);
-        self.run_statements(conn, vec![sql], title, window, cx);
+        cx.emit(DatabasesEvent::Open(path.clone()));
+        let statements: Vec<String> = db::statements(&text)
+            .into_iter()
+            .map(|r| text[r].to_string())
+            .collect();
+        if !statements.is_empty() && statements.iter().all(|s| db::returns_rows(s)) {
+            self.run_statements(conn, statements, path, window, cx);
+        }
     }
 
-    /// Runs statements one after the other on `conn`: the last one giving
-    /// rows opens in a table tab; what the others did shows as a notice.
+    /// Runs statements one after the other on `conn`: the rows of the last
+    /// one giving rows show under the text of `console`; what the others
+    /// did shows as a notice.
     pub fn run_statements(
         &mut self,
         conn: Connection,
         statements: Vec<String>,
-        title: String,
+        console: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -355,51 +443,52 @@ impl DatabasesPanel {
             window.push_notification("No statement at the caret.", cx);
             return;
         }
+        // Tables made, changed or dropped: completion reads them again.
+        if statements.iter().any(|s| changes_schema(s)) {
+            self.schemas.remove(&conn.id);
+        }
         self.running.insert(conn.id.clone());
         cx.notify();
-        let root = self.root.clone();
         cx.spawn_in(window, async move |this, cx| {
             let id = conn.id.clone();
             let name = conn.name.clone();
+            let kind = conn.kind;
             let result = cx
                 .background_spawn(async move {
+                    let started = std::time::Instant::now();
                     let mut done = Vec::new();
                     let mut last_rows = None;
                     for sql in &statements {
                         match db::run(&conn, sql) {
                             Ok(Outcome::Rows { columns, rows, cut }) => {
-                                last_rows = Some((columns, rows, cut))
+                                last_rows = Some((sql.clone(), columns, rows, cut))
                             }
                             Ok(Outcome::Done(message)) => done.push(message),
                             Err(err) => return Err((err, done.len(), statements.len())),
                         }
                     }
-                    let path = match last_rows {
-                        Some((columns, rows, cut)) => {
-                            let path = db::write_results(&root, &title, &columns, &rows)
-                                .map_err(|err| (err, done.len(), statements.len()))?;
-                            Some((path, rows.len(), cut))
-                        }
-                        None => None,
-                    };
-                    Ok((path, done))
+                    Ok((last_rows, done, started.elapsed()))
                 })
                 .await;
             _ = this.update_in(cx, |this, window, cx| {
                 this.running.remove(&id);
                 cx.notify();
                 match result {
-                    Ok((path, done)) => {
-                        if let Some((path, count, cut)) = path {
-                            cx.emit(DatabasesEvent::Open(path));
-                            let more = if cut { " (cut: too much output)" } else { "" };
-                            window.push_notification(
-                                format!(
-                                    "{name}: {count} {}{more}",
-                                    if count == 1 { "row" } else { "rows" }
-                                ),
-                                cx,
-                            );
+                    Ok((rows, done, elapsed)) => {
+                        if let Some((sql, columns, rows, cut)) = rows {
+                            let results = Results {
+                                columns,
+                                rows,
+                                cut,
+                                kind,
+                                sql,
+                                connection: name.clone(),
+                                elapsed,
+                            };
+                            cx.emit(DatabasesEvent::Results {
+                                console,
+                                results: Rc::new(results),
+                            });
                         }
                         if !done.is_empty() {
                             window.push_notification(format!("{name}: {}", done.join("; ")), cx);
@@ -435,9 +524,10 @@ impl DatabasesPanel {
                 _ = std::fs::create_dir_all(dir);
             }
             let header = format!(
-                "-- Query console: {} ({}).\n-- Ctrl+Enter runs the statement at the caret, or the selected ones.\n\n",
+                "-- Query console: {} ({}).\n-- {} runs the statement at the caret, or the selected ones.\n\n",
                 conn.name,
-                conn.describe()
+                conn.describe(),
+                crate::shortcuts::native_text("Ctrl+Enter")
             );
             _ = std::fs::write(&path, header);
         }
@@ -804,9 +894,9 @@ impl Render for DatabasesPanel {
                     )
                     .child(
                         Button::new("db-console")
-                            .icon(IconName::FilePlus)
+                            .icon(IconName::SquarePen)
                             .ghost()
-                            .xsmall()
+                            .small()
                             .tooltip("New query console")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(c) = selected_connection {
@@ -818,7 +908,7 @@ impl Render for DatabasesPanel {
                         Button::new("db-config")
                             .icon(IconName::Plus)
                             .ghost()
-                            .xsmall()
+                            .small()
                             .tooltip("Add a connection (.devixar/databases.toml)")
                             .on_click(cx.listener(|this, _, _, cx| this.open_config(cx))),
                     )
@@ -826,7 +916,7 @@ impl Render for DatabasesPanel {
                         Button::new("db-refresh")
                             .icon(IconName::RefreshCw)
                             .ghost()
-                            .xsmall()
+                            .small()
                             .tooltip("Look for databases again")
                             .loading(self.loading)
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
@@ -879,10 +969,16 @@ pub fn statements_to_run(text: &str, selection: std::ops::Range<usize>) -> Vec<S
         .unwrap_or_default()
 }
 
-/// The results tab of a connection's statements: one per connection, so
-/// running again replaces it.
-pub fn query_title(conn: &Connection) -> String {
-    format!("Result ({})", conn.name)
+/// Whether a statement makes, changes or drops tables.
+fn changes_schema(sql: &str) -> bool {
+    let word: String = sql
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    ["create", "alter", "drop", "rename"]
+        .iter()
+        .any(|w| word.eq_ignore_ascii_case(w))
 }
 
 pub fn console_connection(

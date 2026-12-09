@@ -7,6 +7,81 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
+## [0.2.1] - 2026-12-09
+
+### Added
+
+- The Agent tool window takes messages while the agent works. Claude
+  reads one before it finishes its turn; other agents get them, together,
+  when the turn ends, listed above the input until then, each with a button
+  to take it back. Stop puts the waiting messages back in the input.
+- The start screen can list projects latest opened first: Most Recent First
+  in its menu, or `project_grouping = "recent"`.
+- On Windows, Ctrl+V pastes in the terminal, as in Windows Terminal
+  (Ctrl+Shift+V still does).
+- The Containers tool window links each running container's pages, on a
+  line under it: its site through DDEV's router (`shop.ddev.site`, Mailpit
+  on `shop.ddev.site:8026`, phpMyAdmin), a Traefik `Host(…)` rule or
+  nginx-proxy's `VIRTUAL_HOST`, else the ports it publishes here
+  (`localhost:8080`). Database and other non-web ports are listed, not
+  linked.
+- Query results can be exported: saved or copied as CSV or as `INSERT`
+  statements into the table the query reads. With a filter, only the rows
+  it leaves.
+- Completion in `.sql` files offers the database's tables after `FROM`,
+  `JOIN`, `INTO` and `UPDATE`, the columns of the tables a statement reads
+  elsewhere (an alias's after `u.`), and SQL's keywords. Names that must be
+  quoted go in quoted. A SQL language server (`sqls`) no longer replaces it.
+- AppImages carry update information, with a `.zsync` file next to each
+  download, so AppImage managers can find and install new versions too.
+
+### Changed
+
+- A query's rows show under its `.sql` file's text, which keeps the top
+  third (drag the border to change it), instead of in a tab of their own.
+  Over them are their count and how long the query took.
+- The project menu's New Window is now Projects…: it opens the start screen,
+  with your projects, in a new window.
+- A table opens from the Databases tool window as its query
+  (`SELECT * FROM users LIMIT 500`) with the rows below. Change the query and
+  run it again; the table opens with it next time.
+- On macOS the shortcuts are JetBrains' macOS keymap: Cmd where Windows and
+  Linux have Ctrl, and that keymap's own keys where it has them: Settings
+  Cmd+, Go to File Cmd+Shift+O, Go to Line Cmd+L, the tool windows Cmd+1 to
+  Cmd+9, Quick Documentation F1, Keyboard Shortcuts Cmd+? (F1 is a media key
+  on a Mac keyboard). Control stays where JetBrains keeps it (Ctrl+Space,
+  Ctrl+Tab). The list is in docs/keymap.md.
+- Menus, tooltips, hints and Find Action show a command's keys as the keymap
+  has them, keymap.toml's and the VS Code preset's included, instead of the
+  default Windows and Linux keys.
+- The Containers tool window lists this project's containers; the globe
+  button shows every project's.
+- The Databases and Containers tool windows' buttons are the size of the
+  Terminal's and Git's. New query console has a pen icon, which stays sharp
+  at that size.
+- The terminal's tabs look like the editor's: each in its own box, with an
+  icon, the inactive ones muted, room between the name and its close
+  button. The header is a size up, its buttons the size of the others.
+- The Agent tool window's settings say what they are: the model, effort and
+  mode with an icon beside their value, on/off settings (Fast mode,
+  Ultracode) as switches named for themselves, any other setting with its
+  name ("Agent: Default").
+- An available update's release notes show under it in Settings → About, the
+  width of the page, as headings and lists.
+- Settings → Keymap no longer lists every shortcut: it opens Keyboard
+  Shortcuts, which now shows each command's id for keymap.toml, and lists
+  the commands without a shortcut too.
+
+### Fixed
+
+- On macOS, the terminal of a task failed once the task ended ("zsh: can't
+  set tty pgrp", "error on TTY read: Input/output error"): zsh had kept the
+  terminal for the task. The shell after a task now gets it back.
+- On macOS, Cmd+C and Cmd+V copy and paste in the terminal, as in Terminal
+  and iTerm2 (its menu said Ctrl+Shift+C and Ctrl+Shift+V).
+- A Markdown, SVG or table preview kept the old text when its file changed
+  on disk: the editor reloaded, the preview did not.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added
@@ -557,7 +632,8 @@ The first release.
   app or the terminal, before tasks and git operations, and on closing a
   tab; it never overwrites a file changed on disk.
 
-[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/Vallic/Devixar/releases/tag/v0.2.1
 [0.2.0]: https://github.com/Vallic/Devixar/releases/tag/v0.2.0
 [0.1.6]: https://github.com/Vallic/Devixar/releases/tag/v0.1.6
 [0.1.5]: https://github.com/Vallic/Devixar/releases/tag/v0.1.5

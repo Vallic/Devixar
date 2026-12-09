@@ -108,76 +108,63 @@ pub const CONTEXT: &str = "Workspace";
 pub fn init(cx: &mut App) {
     let ws = Some(CONTEXT);
     let not_term = Some("Workspace && !Terminal");
-    cx.bind_keys([
-        KeyBinding::new("ctrl-shift-n", GoToFile, ws),
-        KeyBinding::new(
-            if cfg!(target_os = "macos") {
-                "cmd-enter"
-            } else {
-                "ctrl-enter"
-            },
-            RunSql,
-            Some("SqlFile > Input"),
-        ),
-        KeyBinding::new("ctrl-e", RecentFiles, not_term),
-        KeyBinding::new("ctrl-tab", SwitchFile, not_term),
-        KeyBinding::new("ctrl-shift-f12", HideToolWindows, ws),
-        KeyBinding::new("ctrl-shift-f", FindInFiles, not_term),
-        KeyBinding::new("ctrl-shift-r", ReplaceInFiles, not_term),
-        KeyBinding::new("ctrl-shift-v", PasteFromHistory, Some(crate::editor::TEXT)),
-        KeyBinding::new(
-            if cfg!(target_os = "macos") {
-                "cmd-j"
-            } else {
-                "ctrl-j"
-            },
-            InsertSnippet,
-            Some(crate::editor::TEXT),
-        ),
-        KeyBinding::new("ctrl-f12", FileStructure, ws),
-        KeyBinding::new("ctrl-alt-shift-n", GoToSymbol, ws),
-        // Go to Class of the JetBrains keymap: the same list.
-        KeyBinding::new("ctrl-n", GoToSymbol, not_term),
-        KeyBinding::new("ctrl-shift-a", FindAction, ws),
-        KeyBinding::new("alt-shift-f10", RunTask, ws),
-        KeyBinding::new("shift-f10", RerunTask, ws),
-        KeyBinding::new("ctrl-f5", RerunLast, ws),
-        KeyBinding::new("ctrl-shift-f10", RunContext, ws),
-        KeyBinding::new("ctrl-f9", Build, ws),
-        KeyBinding::new("alt-1", ToggleProject, ws),
-        KeyBinding::new("alt-3", ToggleSearch, ws),
-        KeyBinding::new("alt-7", ToggleStructure, ws),
-        KeyBinding::new("alt-8", ToggleDocs, ws),
-        KeyBinding::new("alt-f12", ToggleTerminal, ws),
-        KeyBinding::new("alt-9", ToggleGit, ws),
-        KeyBinding::new("ctrl-k", GitCommit, not_term),
-        KeyBinding::new("ctrl-shift-k", GitPush, not_term),
-        KeyBinding::new("ctrl-t", GitPull, not_term),
-        KeyBinding::new("escape", FocusEditor, Some("GitPanel > Input")),
-        // A picker: Terminal first (Enter), then the coding agents.
-        KeyBinding::new("ctrl-shift-t", NewTerminalOrAgent, ws),
-        KeyBinding::new("ctrl-=", ZoomIn, ws),
-        KeyBinding::new("ctrl-+", ZoomIn, ws),
-        KeyBinding::new("ctrl-shift-=", ZoomIn, ws),
-        KeyBinding::new("ctrl--", ZoomOut, ws),
-        KeyBinding::new("ctrl-0", ResetZoom, ws),
-        KeyBinding::new("alt-f2", PreviewInBrowser, ws),
-        KeyBinding::new("alt-f1", SelectInProject, ws),
-        // Escape leaves a tool window for the editor; never in the terminal,
-        // where it belongs to the shell or the agent running there.
-        KeyBinding::new("escape", FocusEditor, Some("ProjectPanel")),
-        KeyBinding::new("escape", FocusEditor, Some("GitPanel")),
-        KeyBinding::new("escape", FocusEditor, Some("Locations")),
-        KeyBinding::new("alt-6", ToggleProblems, ws),
-        KeyBinding::new("escape", FocusEditor, Some("DocsPanel")),
-        KeyBinding::new("escape", FocusEditor, Some("DocsPanel > Input")),
-        KeyBinding::new("escape", FocusEditor, Some("Debugger")),
-        KeyBinding::new("escape", FocusEditor, Some(crate::agent_panel::CONTEXT)),
-        KeyBinding::new("ctrl-alt-s", OpenSettings, ws),
-        KeyBinding::new("ctrl-alt-k", MentionInClaude, ws),
-        KeyBinding::new("ctrl-alt-shift-insert", NewScratchFile, ws),
-        KeyBinding::new("f1", ShowShortcuts, ws),
-    ]);
+    crate::keymap::bind_built_in(
+        cx,
+        [
+            KeyBinding::new("ctrl-shift-n", GoToFile, ws),
+            KeyBinding::new("ctrl-enter", RunSql, Some("SqlFile > Input")),
+            KeyBinding::new("ctrl-e", RecentFiles, not_term),
+            KeyBinding::new("ctrl-tab", SwitchFile, not_term),
+            KeyBinding::new("ctrl-shift-f12", HideToolWindows, ws),
+            KeyBinding::new("ctrl-shift-f", FindInFiles, not_term),
+            KeyBinding::new("ctrl-shift-r", ReplaceInFiles, not_term),
+            KeyBinding::new("ctrl-shift-v", PasteFromHistory, Some(crate::editor::TEXT)),
+            KeyBinding::new("ctrl-j", InsertSnippet, Some(crate::editor::TEXT)),
+            KeyBinding::new("ctrl-f12", FileStructure, ws),
+            KeyBinding::new("ctrl-alt-shift-n", GoToSymbol, ws),
+            // Go to Class of the JetBrains keymap: the same list.
+            KeyBinding::new("ctrl-n", GoToSymbol, not_term),
+            KeyBinding::new("ctrl-shift-a", FindAction, ws),
+            KeyBinding::new("alt-shift-f10", RunTask, ws),
+            KeyBinding::new("shift-f10", RerunTask, ws),
+            KeyBinding::new("ctrl-f5", RerunLast, ws),
+            KeyBinding::new("ctrl-shift-f10", RunContext, ws),
+            KeyBinding::new("ctrl-f9", Build, ws),
+            KeyBinding::new("alt-1", ToggleProject, ws),
+            KeyBinding::new("alt-3", ToggleSearch, ws),
+            KeyBinding::new("alt-7", ToggleStructure, ws),
+            KeyBinding::new("alt-8", ToggleDocs, ws),
+            KeyBinding::new("alt-f12", ToggleTerminal, ws),
+            KeyBinding::new("alt-9", ToggleGit, ws),
+            KeyBinding::new("ctrl-k", GitCommit, not_term),
+            KeyBinding::new("ctrl-shift-k", GitPush, not_term),
+            KeyBinding::new("ctrl-t", GitPull, not_term),
+            KeyBinding::new("escape", FocusEditor, Some("GitPanel > Input")),
+            // A picker: Terminal first (Enter), then the coding agents.
+            KeyBinding::new("ctrl-shift-t", NewTerminalOrAgent, ws),
+            KeyBinding::new("ctrl-=", ZoomIn, ws),
+            KeyBinding::new("ctrl-+", ZoomIn, ws),
+            KeyBinding::new("ctrl-shift-=", ZoomIn, ws),
+            KeyBinding::new("ctrl--", ZoomOut, ws),
+            KeyBinding::new("ctrl-0", ResetZoom, ws),
+            KeyBinding::new("alt-f2", PreviewInBrowser, ws),
+            KeyBinding::new("alt-f1", SelectInProject, ws),
+            // Escape leaves a tool window for the editor; never in the terminal,
+            // where it belongs to the shell or the agent running there.
+            KeyBinding::new("escape", FocusEditor, Some("ProjectPanel")),
+            KeyBinding::new("escape", FocusEditor, Some("GitPanel")),
+            KeyBinding::new("escape", FocusEditor, Some("Locations")),
+            KeyBinding::new("alt-6", ToggleProblems, ws),
+            KeyBinding::new("escape", FocusEditor, Some("DocsPanel")),
+            KeyBinding::new("escape", FocusEditor, Some("DocsPanel > Input")),
+            KeyBinding::new("escape", FocusEditor, Some("Debugger")),
+            KeyBinding::new("escape", FocusEditor, Some(crate::agent_panel::CONTEXT)),
+            KeyBinding::new("ctrl-alt-s", OpenSettings, ws),
+            KeyBinding::new("ctrl-alt-k", MentionInClaude, ws),
+            KeyBinding::new("ctrl-alt-shift-insert", NewScratchFile, ws),
+            KeyBinding::new("f1", ShowShortcuts, ws),
+        ],
+    );
 }
 
 mod agent;
@@ -456,9 +443,10 @@ impl Workspace {
             )
         });
         let usages_panel = cx.new(|cx| {
+            let find_usages = crate::shortcuts::hint("Find Usages", "find-usages", cx);
             LocationsPanel::new(
                 "Usages",
-                "Find Usages (Alt+F7) lists here where the name at the caret is used.",
+                format!("{find_usages} lists here where the name at the caret is used."),
                 root.clone(),
                 cx,
             )
@@ -570,9 +558,25 @@ impl Workspace {
             cx.subscribe_in(
                 &databases,
                 window,
-                |this, _, event: &crate::databases::DatabasesEvent, window, cx| {
-                    let crate::databases::DatabasesEvent::Open(path) = event;
-                    this.open_file(path, window, cx);
+                |this, _, event: &crate::databases::DatabasesEvent, window, cx| match event {
+                    crate::databases::DatabasesEvent::Open(path) => {
+                        this.open_file(path, window, cx)
+                    }
+                    crate::databases::DatabasesEvent::Results { console, results } => {
+                        // Under the console's text, opened again if it was
+                        // closed meanwhile.
+                        let dir = this.root.clone();
+                        let show =
+                            |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                                this.editor.update(cx, |editor, cx| {
+                                    editor.show_results(console, results, dir.clone(), window, cx)
+                                })
+                            };
+                        if !show(this, window, cx) {
+                            this.open_file(console, window, cx);
+                            show(this, window, cx);
+                        }
+                    }
                 },
             ),
             cx.subscribe_in(
@@ -1183,7 +1187,8 @@ impl Workspace {
                 .width(px(560.))
                 .title(title)
                 .description(format!(
-                    "Open files change in their tab, where Ctrl+Z undoes it. The others change on disk; their current content is kept in Local History.{skipped_note}"
+                    "Open files change in their tab, where {} undoes it. The others change on disk; their current content is kept in Local History.{skipped_note}",
+                    crate::shortcuts::native_text("Ctrl+Z"),
                 ))
                 .child(file_choices("replace", rows.clone(), chosen.clone(), &scroll, cx))
                 .confirm()
@@ -1937,21 +1942,29 @@ impl Workspace {
                         .item(menu_item(&this, "Search Branches…", |ws, w, cx| {
                             ws.on_pick_branch(w, cx)
                         }))
-                        .item(menu_item(&this, "Commit…  (Ctrl+K)", |ws, w, cx| {
-                            ws.on_git_commit(&GitCommit, w, cx)
-                        }))
-                        .item(menu_item(&this, "Pull  (Ctrl+T)", |ws, w, cx| {
-                            ws.on_git_pull(&GitPull, w, cx)
-                        }))
-                        .item(menu_item(&this, "Push  (Ctrl+Shift+K)", |ws, w, cx| {
-                            ws.git_push(w, cx)
-                        }))
+                        .item(menu_item(
+                            &this,
+                            crate::shortcuts::hint("Commit…", "git-commit", cx),
+                            |ws, w, cx| ws.on_git_commit(&GitCommit, w, cx),
+                        ))
+                        .item(menu_item(
+                            &this,
+                            crate::shortcuts::hint("Pull", "git-pull", cx),
+                            |ws, w, cx| ws.on_git_pull(&GitPull, w, cx),
+                        ))
+                        .item(menu_item(
+                            &this,
+                            crate::shortcuts::hint("Push", "git-push", cx),
+                            |ws, w, cx| ws.git_push(w, cx),
+                        ))
                         .item(menu_item(&this, "Fetch", |ws, w, cx| {
                             ws.run_git("Fetching", git::fetch, w, cx)
                         }))
-                        .item(menu_item(&this, "Git Log  (Alt+9)", |ws, w, cx| {
-                            ws.on_toggle_git(&ToggleGit, w, cx)
-                        }))
+                        .item(menu_item(
+                            &this,
+                            crate::shortcuts::hint("Git Log", "toggle-git", cx),
+                            |ws, w, cx| ws.on_toggle_git(&ToggleGit, w, cx),
+                        ))
                         .separator()
                         .item(PopupMenuItem::label("Local Branches"));
                     for branch in branches.iter().filter(|b| !b.remote).take(40) {
@@ -2049,6 +2062,27 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    /// A .sql tab completes the names of its connection's tables and
+    /// columns. Not a large one (it has no completion), and a language
+    /// server, when one starts, takes over.
+    fn complete_sql(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some((state, path)) = self.editor.read(cx).tab(id).and_then(|tab| {
+            tab.language
+                .as_ref()
+                .is_some_and(|l| l.id == "sql")
+                .then(|| (tab.state.clone(), tab.path.clone()))
+        }) else {
+            return;
+        };
+        if state.read(cx).lsp().completion_provider.is_none() {
+            return;
+        }
+        let provider = crate::sql_complete::provider(&self.databases, path, cx);
+        state.update(cx, |state, _| {
+            state.lsp_mut().completion_provider = Some(provider)
+        });
     }
 
     fn tab_path(&self, id: u64, cx: &App) -> Option<PathBuf> {
@@ -2569,6 +2603,7 @@ impl Workspace {
             EditorPaneEvent::Opened(id) => {
                 let id = *id;
                 self.fire_hooks(crate::hooks::Event::Open, Some(id), cx);
+                self.complete_sql(id, cx);
                 let editor = self.editor.clone();
                 self.lsp
                     .update(cx, |lsp, cx| lsp.did_open(&editor, id, window, cx));
@@ -2991,9 +3026,8 @@ impl Workspace {
             cx.notify();
             return;
         };
-        let title = crate::databases::query_title(&conn);
         self.databases.update(cx, |panel, cx| {
-            panel.run_statements(conn, statements, title, window, cx)
+            panel.run_statements(conn, statements, path, window, cx)
         });
     }
 
@@ -4566,7 +4600,7 @@ impl Workspace {
             .iter()
             .map(|(id, label, keys)| PickerItem {
                 label: (*label).into(),
-                detail: (*keys).into(),
+                detail: crate::shortcuts::keys_for(id, keys, cx).into(),
                 highlights: Vec::new(),
                 pick: Pick::Action(id),
             })
@@ -5856,8 +5890,9 @@ impl Workspace {
                             "Open Folder…",
                             Rc::new(|ws, w, cx| ws.on_open_folder(&OpenFolder, w, cx)),
                         ))
+                        // The start screen, in a window of its own.
                         .item(item(
-                            "New Window",
+                            "Projects…",
                             Rc::new(|ws, w, cx| ws.open_in_new_window(None, w, cx)),
                         ));
                     if !recent.is_empty() {
@@ -5922,12 +5957,15 @@ impl Workspace {
                     let search = this.clone();
                     menu = menu
                         .item(
-                            PopupMenuItem::new("Search Tasks…  (Alt+Shift+F10)").on_click(
-                                move |_, window, cx| {
-                                    _ = search
-                                        .update(cx, |ws, cx| ws.on_run_task(&RunTask, window, cx));
-                                },
-                            ),
+                            PopupMenuItem::new(crate::shortcuts::hint(
+                                "Search Tasks…",
+                                "run-task",
+                                cx,
+                            ))
+                            .on_click(move |_, window, cx| {
+                                _ = search
+                                    .update(cx, |ws, cx| ws.on_run_task(&RunTask, window, cx));
+                            }),
                         )
                         .separator();
                     let mut groups: Vec<(String, Vec<TaskDef>)> = Vec::new();
@@ -6093,9 +6131,11 @@ impl Workspace {
                             theme.warning
                         })
                         .tooltip(|window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(
-                                "Problems in this file: F2 goes to the next one, a click lists the project's (Alt+6)",
-                            )
+                            gpui_kit::component::tooltip::Tooltip::new(format!(
+                                "Problems in this file: {} goes to the next one, a click lists the project's ({})",
+                                crate::shortcuts::key("next-problem", cx),
+                                crate::shortcuts::key("toggle-problems", cx)
+                            ))
                             .build(window, cx)
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -6264,9 +6304,11 @@ impl Workspace {
                         .cursor_pointer()
                         .hover(|s| s.text_color(theme.foreground))
                         .tooltip(|window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(
-                                "Zoom: click for 100% (Ctrl+0)",
-                            )
+                            gpui_kit::component::tooltip::Tooltip::new(crate::shortcuts::hint(
+                                "Zoom: click for 100%",
+                                "reset-zoom",
+                                cx,
+                            ))
                             .build(window, cx)
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -6885,7 +6927,8 @@ const DEBUG_TEMPLATE: &str = "# Debugging settings for this project.\n\
 # without this.\n\
 # path_mappings = { \"/var/www/html\" = \".\" }\n";
 
-/// (id, label, shortcut) for Find Action.
+/// (id, label, shortcut) for Find Action. The shortcut is shown when the
+/// keymap has none for the id; otherwise the keymap's are.
 pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("go-to-file", "Go to File…", "Ctrl+Shift+N"),
     ("recent-files", "Recent Files", "Ctrl+E"),
@@ -6914,7 +6957,7 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("rename-project", "Rename Project…", ""),
     ("reindex-project", "Reindex Project", ""),
     ("close-project", "Close Project", ""),
-    ("new-window", "New Window", ""),
+    ("new-window", "Projects… (New Window)", ""),
     ("format", "Reformat Code", "Ctrl+Alt+L"),
     ("parameter-info", "Parameter Info", "Ctrl+P"),
     ("optimize-imports", "Optimize Imports", "Ctrl+Alt+O"),

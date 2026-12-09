@@ -7,7 +7,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::*;
 
@@ -22,11 +22,14 @@ actions!(
 
 pub fn init(cx: &mut App) {
     super::view::init(cx);
-    cx.bind_keys([
-        KeyBinding::new("ctrl-pagedown", NextTerminalTab, Some("TerminalPanel")),
-        KeyBinding::new("ctrl-pageup", PreviousTerminalTab, Some("TerminalPanel")),
-        KeyBinding::new("ctrl-f4", CloseTerminalTab, Some("TerminalPanel")),
-    ]);
+    crate::keymap::bind_built_in(
+        cx,
+        [
+            KeyBinding::new("ctrl-pagedown", NextTerminalTab, Some("TerminalPanel")),
+            KeyBinding::new("ctrl-pageup", PreviousTerminalTab, Some("TerminalPanel")),
+            KeyBinding::new("ctrl-f4", CloseTerminalTab, Some("TerminalPanel")),
+        ],
+    );
 }
 
 struct TerminalTab {
@@ -476,28 +479,34 @@ impl Render for TerminalPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
         let ids: Rc<Vec<u64>> = Rc::new(self.tabs.iter().map(|tab| tab.id).collect());
+        // The editor's tabs, a size up: told apart at a glance, the names
+        // readable, the close button not next to the name.
         let mut bar = TabBar::new("terminal-tabs")
-            .small()
-            .underline()
             .selected_index(self.active)
             .context_menu({
                 let this = this.clone();
-                move |ix, menu, _, _| {
+                move |ix, menu, _, cx| {
                     let Some(&id) = ids.get(ix) else {
                         return menu;
                     };
-                    let item = |label: &'static str, f: fn(&mut Self, u64, &mut Window, &mut Context<Self>)| {
-                        let this = this.clone();
-                        PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                            _ = this.update(cx, |panel, cx| f(panel, id, window, cx));
-                        })
-                    };
+                    let close = crate::shortcuts::menu_label("Close Tab", &CloseTerminalTab, cx);
+                    let item =
+                        |label: &str, f: fn(&mut Self, u64, &mut Window, &mut Context<Self>)| {
+                            let this = this.clone();
+                            PopupMenuItem::new(label.to_string()).on_click(move |_, window, cx| {
+                                _ = this.update(cx, |panel, cx| f(panel, id, window, cx));
+                            })
+                        };
                     menu.item(item("Rename…", Self::rename_tab))
                         .separator()
-                        .item(item("Close Tab   Ctrl+F4", Self::request_close))
+                        .item(item(&close, Self::request_close))
                 }
             });
 
+        let close_tip = match crate::shortcuts::action_key(&CloseTerminalTab, cx) {
+            keys if keys.is_empty() => "Close tab".to_string(),
+            keys => format!("Close tab ({keys})"),
+        };
         for tab in &self.tabs {
             let label = self.tab_label(tab, cx);
             let (this, id) = (this.clone(), tab.id);
@@ -516,15 +525,29 @@ impl Render for TerminalPanel {
                 }
             };
             bar = bar.child(
-                Tab::new().label(label).on_click(on_click).suffix(
-                    Button::new(("close-terminal", tab.id))
-                        .icon(IconName::Close)
-                        .ghost()
-                        .xsmall()
-                        .on_click(move |_, window, cx| {
-                            _ = this.update(cx, |panel, cx| panel.request_close(id, window, cx));
-                        }),
-                ),
+                Tab::new()
+                    .prefix(
+                        Icon::new(IconName::SquareTerminal)
+                            .size_4()
+                            .text_color(cx.theme().muted_foreground)
+                            .ml_2(),
+                    )
+                    .child(label)
+                    .on_click(on_click)
+                    .suffix(
+                        div().pl_2().child(
+                            Button::new(("close-terminal", tab.id))
+                                .icon(IconName::Close)
+                                .ghost()
+                                .small()
+                                .tooltip(close_tip.clone())
+                                .on_click(move |_, window, cx| {
+                                    _ = this.update(cx, |panel, cx| {
+                                        panel.request_close(id, window, cx)
+                                    });
+                                }),
+                        ),
+                    ),
             );
         }
 
@@ -537,8 +560,8 @@ impl Render for TerminalPanel {
             .border_color(cx.theme().border)
             .child(
                 div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
                     .pr_2()
                     .child("Terminal"),
             )
@@ -547,8 +570,12 @@ impl Render for TerminalPanel {
                 Button::new("new-terminal")
                     .icon(IconName::Plus)
                     .ghost()
-                    .xsmall()
-                    .tooltip("New terminal tab (Ctrl+Shift+T)")
+                    .small()
+                    .tooltip(crate::shortcuts::hint(
+                        "New terminal tab",
+                        "new-terminal-or-agent",
+                        cx,
+                    ))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.new_terminal(None, None, None, window, cx);
                     })),
@@ -558,7 +585,7 @@ impl Render for TerminalPanel {
                 Button::new("clear-terminal")
                     .icon(IconName::Delete)
                     .ghost()
-                    .xsmall()
+                    .small()
                     .tooltip("Clear the output and its scrollback")
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(tab) = this.tabs.get(this.active) {
@@ -579,7 +606,10 @@ impl Render for TerminalPanel {
                 .items_center()
                 .justify_center()
                 .text_color(cx.theme().muted_foreground)
-                .child("No terminal open. Press Alt+F12 or + to start one.")
+                .child(format!(
+                    "No terminal open. Press {} or + to start one.",
+                    crate::shortcuts::key("toggle-terminal", cx)
+                ))
                 .into_any_element(),
         };
 
@@ -603,7 +633,7 @@ impl TerminalPanel {
         Button::new("terminal-agents")
             .icon(IconName::ChevronDown)
             .ghost()
-            .xsmall()
+            .small()
             .tooltip("New tab: shell or coding agent")
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                 let item = |label: SharedString, agent: Option<Agent>| {
@@ -621,7 +651,10 @@ impl TerminalPanel {
                     .scrollable(true)
                     .min_w(px(240.))
                     .max_h(px(520.))
-                    .item(item("Terminal  (Ctrl+Shift+T)".into(), None))
+                    .item(item(
+                        crate::shortcuts::hint("Terminal", "new-terminal-or-agent", cx).into(),
+                        None,
+                    ))
                     .separator();
                 let (local, ollama): (Vec<&Agent>, Vec<&Agent>) =
                     agents.iter().partition(|a| a.source != Source::Ollama);

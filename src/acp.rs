@@ -474,14 +474,16 @@ pub fn unknown_method(request: Request) {
 // ------------------------------------------------------------- messages
 
 /// What Devixar tells the agent it can do, in `initialize`: read and write
-/// files (through the editor, so open files' unsaved text counts). It runs
-/// commands itself.
+/// files (through the editor, so open files' unsaved text counts), and show
+/// on/off settings as switches (without it, agents send them as On/Off
+/// selects). It runs commands itself.
 pub fn initialize_params() -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
         "clientCapabilities": {
             "fs": { "readTextFile": true, "writeTextFile": true },
             "terminal": false,
+            "session": { "configOptions": { "boolean": {} } },
         },
         "clientInfo": {
             "name": crate::APP_NAME,
@@ -498,6 +500,21 @@ pub struct Initialized {
     pub agent_capabilities: AgentCapabilities,
     pub agent_info: Option<AgentInfo>,
     pub auth_methods: Vec<AuthMethod>,
+    #[serde(rename = "_meta")]
+    pub meta: Value,
+}
+
+/// The method that adds a message to the turn the agent is working on, so
+/// it reads it before the turn ends. Not in the protocol yet: the agents
+/// that take it say so in `initialize`, under `_meta.steering.supported`
+/// (Claude's adapter does).
+pub const STEER_METHOD: &str = "_session/steering";
+
+impl Initialized {
+    /// The agent takes messages during its turn ([`STEER_METHOD`]).
+    pub fn steering(&self) -> bool {
+        self.meta["steering"]["supported"].as_bool() == Some(true)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1119,6 +1136,11 @@ mod tests {
             asked["params"]["clientCapabilities"]["fs"]["writeTextFile"],
             true
         );
+        // `{}`, not `true`: the protocol's form for "switches are shown".
+        assert_eq!(
+            asked["params"]["clientCapabilities"]["session"]["configOptions"]["boolean"],
+            json!({})
+        );
         writeln!(
             agent_writes,
             "{}",
@@ -1128,6 +1150,13 @@ mod tests {
         let answer = smol::block_on(answer).unwrap();
         let init: Initialized = serde_json::from_value(answer).unwrap();
         assert_eq!(init.protocol_version, 1);
+        assert!(!init.steering());
+        let steers: Initialized = serde_json::from_value(json!({
+            "protocolVersion": 1,
+            "_meta": { "steering": { "supported": true } },
+        }))
+        .unwrap();
+        assert!(steers.steering());
 
         // An error answer keeps its code.
         let failed = connection.request("session/new", json!({}));

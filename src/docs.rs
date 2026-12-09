@@ -1163,7 +1163,10 @@ impl DocsPanel {
         if self.hits.is_empty() {
             let query = self.query.read(cx).value();
             let text = if query.is_empty() {
-                "Type to search, or press Alt+8 in the editor on a word.".to_string()
+                format!(
+                    "Type to search, or press {} in the editor on a word.",
+                    crate::shortcuts::key("toggle-docs", cx)
+                )
             } else if self.web_searches().is_empty() {
                 format!("Nothing found for “{query}”.")
             } else {

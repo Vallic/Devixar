@@ -701,12 +701,12 @@ fn general_pages(workspace: &WeakEntity<Workspace>, inputs: &Inputs, cx: &App) -
     let probed = inputs.probed.borrow();
     vec![
         crate::about::page(cx),
-        appearance_page(workspace, &inputs.fonts, &probed),
-        editor_page(&inputs.association),
+        appearance_page(workspace, &inputs.fonts, &probed, cx),
+        editor_page(&inputs.association, cx),
         code_style_page(workspace, cx),
         version_control_page(),
         debugger_page(&probed),
-        agents_page(&inputs.agent, &inputs.ollama, &probed),
+        agents_page(&inputs.agent, &inputs.ollama, &probed, cx),
         servers_page(workspace, &probed),
         docs_page(workspace, &inputs.docs_language, cx),
         extensions_page(inputs, cx),
@@ -783,6 +783,7 @@ fn agents_page(
     input: &Entity<InputState>,
     ollama: &Entity<InputState>,
     probed: &Probed,
+    cx: &App,
 ) -> SettingPage {
     let found = probed.agents.iter().map(|status| {
         let installed = status.path.is_some();
@@ -862,11 +863,12 @@ fn agents_page(
                     "Show its edits in the editor",
                     SettingField::switch(|cx| Settings::global(cx).claude_code_ide, |value, cx| save("claude_code_ide", value, cx)),
                 )
-                .description(
+                .description(format!(
                     "Claude Code started in a terminal here shows each change as a diff over the editor, to Accept or Reject \
                      (or answer in Claude Code). It also sees the selection and the errors the language servers report; \
-                     Ctrl+Alt+K mentions the open file and the selected lines. In a terminal started elsewhere, run /ide.",
-                ),
+                     {} mentions the open file and the selected lines. In a terminal started elsewhere, run /ide.",
+                    crate::shortcuts::key("mention-in-claude", cx)
+                )),
             ),
         )
         .group(
@@ -958,7 +960,19 @@ fn appearance_page(
     workspace: &WeakEntity<Workspace>,
     fonts: &FontSelects,
     probed: &Probed,
+    cx: &App,
 ) -> SettingPage {
+    use crate::shortcuts::key;
+    let zoom = format!(
+        "The whole window: interface, editor and terminal. {} and {} zoom in and out, {} goes back to 100%.",
+        key("zoom-in", cx),
+        key("zoom-out", cx),
+        key("reset-zoom", cx)
+    );
+    let follow = format!(
+        "Switching tabs selects that file in the project tree, opening the folders above it. Off: {} or the crosshair in the tree's header does it once.",
+        key("select-in-project", cx)
+    );
     let ui_themes = probed.ui_themes.clone();
     let workspace = workspace.clone();
     let syntax = probed.syntax_themes.clone();
@@ -1088,7 +1102,7 @@ fn appearance_page(
                     )
                     .default_value(100.),
                 )
-                .description("The whole window: interface, editor and terminal. Ctrl+= and Ctrl+- zoom in and out, Ctrl+0 goes back to 100%."),
+                .description(zoom),
                 SettingItem::new(
                     "Interface size",
                     SettingField::number_input(
@@ -1133,7 +1147,7 @@ fn appearance_page(
                     )
                     .default_value(false),
                 )
-                .description("Switching tabs selects that file in the project tree, opening the folders above it. Off: Alt+F1 or the crosshair in the tree's header does it once."),
+                .description(follow),
                 SettingItem::new(
                     "Compact folders",
                     SettingField::switch(
@@ -1164,7 +1178,11 @@ fn appearance_page(
                 SettingItem::new(
                     "Group projects by",
                     SettingField::dropdown(
-                        vec![("language".into(), "Language".into()), ("location".into(), "Location (folder)".into())],
+                        vec![
+                            ("language".into(), "Language".into()),
+                            ("location".into(), "Location (folder)".into()),
+                            ("recent".into(), "Most recent first".into()),
+                        ],
                         |cx| Settings::global(cx).project_grouping.clone().into(),
                         |value, cx| save("project_grouping", value.to_string(), cx),
                     )
@@ -1266,7 +1284,7 @@ fn file_types_group(association: &Entity<InputState>) -> SettingGroup {
     )])
 }
 
-fn editor_page(association: &Entity<InputState>) -> SettingPage {
+fn editor_page(association: &Entity<InputState>, cx: &App) -> SettingPage {
     SettingPage::new("Editor").icon(IconName::SquarePen).group(
         SettingGroup::new().items([
             SettingItem::new(
@@ -1318,7 +1336,7 @@ fn editor_page(association: &Entity<InputState>) -> SettingPage {
                 )
                 .default_value(true),
             )
-            .description("Where no language server completes: the words already in the file that begin with what is typed, from the third letter on. In Markdown and plain text only when asked for with Ctrl+Space."),
+            .description(format!("Where no language server completes: the words already in the file that begin with what is typed, from the third letter on. In Markdown and plain text only when asked for with {}.", crate::shortcuts::key("completion", cx))),
             SettingItem::new(
                 "Show breadcrumbs",
                 SettingField::switch(
@@ -1434,7 +1452,7 @@ fn code_style_page(workspace: &WeakEntity<Workspace>, cx: &App) -> SettingPage {
             )
             .default_value(false),
         )
-        .description("Save (Ctrl+S) reformats the file first, with the formatter or the language server. Autosave never does. Per language: format_on_save in [code_style.<language>]."),
+        .description(format!("Save ({}) reformats the file first, with the formatter or the language server. Autosave never does. Per language: format_on_save in [code_style.<language>].", crate::shortcuts::key("save", cx))),
         SettingItem::new(
             "Project code style",
             SettingField::render({
@@ -1520,7 +1538,7 @@ fn code_style_page(workspace: &WeakEntity<Workspace>, cx: &App) -> SettingPage {
     }
     SettingPage::new("Code Style")
         .icon(IconName::Wrench)
-        .description("Indentation and the formatter Reformat (Ctrl+Alt+L) runs. A preset’s formatter is used from the project’s vendor/bin or node_modules/.bin when it has one, or inside DDEV.")
+        .description(format!("Indentation and the formatter Reformat ({}) runs. A preset’s formatter is used from the project’s vendor/bin or node_modules/.bin when it has one, or inside DDEV.", crate::shortcuts::key("format", cx)))
         .group(defaults)
         .group(section("Languages").items(items))
 }
@@ -2010,6 +2028,7 @@ fn servers_page(workspace: &WeakEntity<Workspace>, probed: &Probed) -> SettingPa
     let items = statuses.into_iter().map(|status| {
         let health = status.health;
         let install = status.install.clone();
+        let copy = status.copy.clone();
         let workspace = workspace.clone();
         let id = format!("lsp-install-{}", status.language);
         SettingItem::new(
@@ -2021,37 +2040,39 @@ fn servers_page(workspace: &WeakEntity<Workspace>, probed: &Probed) -> SettingPa
                     .child(health_tag(health));
                 if let Some((server, command)) = install.clone() {
                     let workspace = workspace.clone();
-                    let copied = command.clone();
-                    row = row
-                        .child(
-                            Button::new(SharedString::from(id.clone()))
-                                .label("Install")
-                                .outline()
-                                .small()
-                                .tooltip(format!("Runs {command} in a terminal tab"))
-                                .on_click(move |_, window, cx| {
-                                    let action = crate::notifications::NoticeAction::Run {
-                                        name: format!("Install {server}"),
-                                        command: command.clone(),
-                                    };
-                                    _ = workspace.update(cx, |ws, cx| {
-                                        ws.run_notice_action(action, window, cx)
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("{id}-copy")))
-                                .icon(IconName::Copy)
-                                .ghost()
-                                .small()
-                                .tooltip("Copy the install command, to run it yourself")
-                                .on_click(move |_, window, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copied.clone(),
-                                    ));
-                                    window.push_notification(format!("Copied: {copied}"), cx);
-                                }),
-                        );
+                    row = row.child(
+                        Button::new(SharedString::from(id.clone()))
+                            .label("Install")
+                            .outline()
+                            .small()
+                            .tooltip(format!("Runs {command} in a terminal tab"))
+                            .on_click(move |_, window, cx| {
+                                let action = crate::notifications::NoticeAction::Run {
+                                    name: format!("Install {server}"),
+                                    command: command.clone(),
+                                };
+                                _ = workspace
+                                    .update(cx, |ws, cx| ws.run_notice_action(action, window, cx));
+                            }),
+                    );
+                }
+                if let Some(copied) = copy.clone() {
+                    let tooltip = if install.is_some() {
+                        "Copy the install command, to run it yourself"
+                    } else {
+                        "Copy the install command, to run it once its package manager is installed"
+                    };
+                    row = row.child(
+                        Button::new(SharedString::from(format!("{id}-copy")))
+                            .icon(IconName::Copy)
+                            .ghost()
+                            .small()
+                            .tooltip(tooltip)
+                            .on_click(move |_, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                                window.push_notification(format!("Copied: {copied}"), cx);
+                            }),
+                    );
                 }
                 row
             }),
@@ -2201,7 +2222,11 @@ fn docs_page(
     let update = workspace.clone();
     let page = SettingPage::new("Documentation")
         .icon(IconName::BookOpen)
-        .description("Offline documentation from DevDocs, shown in the Documentation tool window (Alt+8) and on Ctrl+Q.")
+        .description(format!(
+            "Offline documentation from DevDocs, shown in the Documentation tool window ({}) and on {}.",
+            crate::shortcuts::key("toggle-docs", cx),
+            crate::shortcuts::key("quick-docs", cx)
+        ))
         .group(
             section("Docsets").items([
                 SettingItem::new(
@@ -2646,28 +2671,6 @@ fn remove_extension(ext: &crate::extensions::ExtensionInfo, window: &mut Window,
 
 fn keymap_page(workspace: &WeakEntity<Workspace>, probed: &Rc<RefCell<Probed>>) -> SettingPage {
     let (preset, chosen) = (probed.clone(), probed.clone());
-    let items = crate::workspace::ACTIONS
-        .iter()
-        .filter(|(_, _, keys)| !keys.is_empty())
-        .map(|(_, label, keys)| {
-            let keys: SharedString = (*keys).into();
-            SettingItem::new(
-                *label,
-                SettingField::render(move |_, _, cx| {
-                    let theme = cx.theme();
-                    div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(theme.radius)
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.secondary)
-                        .text_xs()
-                        .font_family(theme.mono_font_family.clone())
-                        .child(keys.clone())
-                }),
-            )
-        });
     let own = section("Your shortcuts").items([
         SettingItem::new(
             "Keymap",
@@ -2686,7 +2689,11 @@ fn keymap_page(workspace: &WeakEntity<Workspace>, probed: &Rc<RefCell<Probed>>) 
             )
             .default_value("default"),
         )
-        .description("Default + VS Code adds VS Code’s shortcuts (Ctrl+P, Ctrl+Shift+P, …) where they don’t clash."),
+        .description(format!(
+            "Default + VS Code adds VS Code’s shortcuts ({}, {}, …) where they don’t clash.",
+            crate::shortcuts::native_text("Ctrl+P"),
+            crate::shortcuts::native_text("Ctrl+Shift+P")
+        )),
         SettingItem::new(
             "keymap.toml",
             SettingField::render({
@@ -2695,16 +2702,23 @@ fn keymap_page(workspace: &WeakEntity<Workspace>, probed: &Rc<RefCell<Probed>>) 
             }),
         )
         .description(format!(
-            "{}: command = \"keys\", for example go-to-file = \"ctrl-p\". Command ids: {}.",
+            "{}: a command's id and its keys, for example go-to-file = \"ctrl-p\". Keyboard Shortcuts shows each command's id.",
             crate::keymap::keymap_path().display(),
-            crate::keymap::COMMANDS.join(", ")
         )),
+        SettingItem::new(
+            "All shortcuts",
+            SettingField::render({
+                let workspace = workspace.clone();
+                move |_, _, _| action_button("show-shortcuts", "Keyboard Shortcuts", "shortcuts", &workspace)
+            }),
+        )
+        .keywords(["shortcuts", "keys", "keybindings", "hotkeys"])
+        .description("Every shortcut as it is now, with your keymap.toml and the keymap above, grouped and with a filter (Help → Keyboard Shortcuts)."),
     ]);
     SettingPage::new("Keymap")
         .icon(IconName::Keyboard)
-        .description("The built-in shortcuts, plus your own from keymap.toml. Find Action (Ctrl+Shift+A) lists every command.")
+        .description("Choose a keymap and add your own shortcuts. Find Action runs any command.")
         .group(own)
-        .group(section("Built-in").items(items))
 }
 
 fn tasks_page(workspace: &WeakEntity<Workspace>, cx: &App) -> SettingPage {

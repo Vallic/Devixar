@@ -30,14 +30,17 @@ const STEPS: &[f32] = &[
 
 pub fn init(cx: &mut App) {
     let context = Some(CONTEXT);
-    cx.bind_keys([
-        KeyBinding::new("ctrl-=", ZoomIn, context),
-        KeyBinding::new("ctrl-+", ZoomIn, context),
-        KeyBinding::new("ctrl-shift-=", ZoomIn, context),
-        KeyBinding::new("ctrl--", ZoomOut, context),
-        KeyBinding::new("ctrl-0", FitToWindow, context),
-        KeyBinding::new("ctrl-1", ActualSize, context),
-    ]);
+    crate::keymap::bind_built_in(
+        cx,
+        [
+            KeyBinding::new("ctrl-=", ZoomIn, context),
+            KeyBinding::new("ctrl-+", ZoomIn, context),
+            KeyBinding::new("ctrl-shift-=", ZoomIn, context),
+            KeyBinding::new("ctrl--", ZoomOut, context),
+            KeyBinding::new("ctrl-0", FitToWindow, context),
+            KeyBinding::new("ctrl-1", ActualSize, context),
+        ],
+    );
 }
 
 /// The format of an image file Devixar shows as a picture, from its name.
@@ -256,6 +259,12 @@ impl ImageView {
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::shortcuts::{action_key, native_text};
+        let wheel = native_text("Ctrl+wheel");
+        let tip_out = format!("Zoom out ({}, {wheel})", action_key(&ZoomOut, cx));
+        let tip_in = format!("Zoom in ({}, {wheel})", action_key(&ZoomIn, cx));
+        let tip_fit = format!("Fit to the tab ({})", action_key(&FitToWindow, cx));
+        let tip_actual = format!("Actual size ({})", action_key(&ActualSize, cx));
         let theme = cx.theme();
         let format = match self.format {
             ImageFormat::Svg => "SVG".to_string(),
@@ -279,7 +288,7 @@ impl ImageView {
             info.push(file_size(self.bytes));
         }
         let percent = format!("{}%", (self.scale() * 100.).round());
-        let button = |id: &'static str, icon: IconName, tip: &'static str| {
+        let button = |id: &'static str, icon: IconName, tip: String| {
             Button::new(id).icon(icon).xsmall().ghost().tooltip(tip)
         };
         h_flex()
@@ -311,12 +320,7 @@ impl ImageView {
             )
             .child(div().flex_1())
             .child(
-                button(
-                    "image-zoom-out",
-                    IconName::ZoomOut,
-                    "Zoom out (Ctrl+-, Ctrl+wheel)",
-                )
-                .on_click(
+                button("image-zoom-out", IconName::ZoomOut, tip_out).on_click(
                     cx.listener(|this, _, window, cx| this.on_zoom_out(&ZoomOut, window, cx)),
                 ),
             )
@@ -329,22 +333,19 @@ impl ImageView {
                     .child(percent),
             )
             .child(
-                button(
-                    "image-zoom-in",
-                    IconName::ZoomIn,
-                    "Zoom in (Ctrl+=, Ctrl+wheel)",
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.on_zoom_in(&ZoomIn, window, cx))),
+                button("image-zoom-in", IconName::ZoomIn, tip_in).on_click(
+                    cx.listener(|this, _, window, cx| this.on_zoom_in(&ZoomIn, window, cx)),
+                ),
             )
             .child(
-                button("image-fit", IconName::Shrink, "Fit to the tab (Ctrl+0)")
+                button("image-fit", IconName::Shrink, tip_fit)
                     .selected(self.zoom.is_none())
                     .on_click(
                         cx.listener(|this, _, window, cx| this.on_fit(&FitToWindow, window, cx)),
                     ),
             )
             .child(
-                button("image-actual", IconName::Scan, "Actual size (Ctrl+1)")
+                button("image-actual", IconName::Scan, tip_actual)
                     .selected(self.zoom == Some(1.))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.on_actual_size(&ActualSize, window, cx)
@@ -358,7 +359,8 @@ impl ImageView {
                         Backdrop::Checkers => "Background: checkerboard (click for light)",
                         Backdrop::Light => "Background: light (click for dark)",
                         Backdrop::Dark => "Background: dark (click for checkerboard)",
-                    },
+                    }
+                    .to_string(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.backdrop = match this.backdrop {

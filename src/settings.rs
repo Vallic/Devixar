@@ -90,7 +90,8 @@ pub struct Settings {
     pub emmet: bool,
     /// Days to keep local history (versions of files); 0 turns it off.
     pub local_history_days: u64,
-    /// The start screen's project list: "language" or "location" (folder).
+    /// The start screen's project list: "language", "location" (folder) or
+    /// "recent" (one list, last opened first).
     pub project_grouping: String,
     /// At startup, open the projects that were open when Devixar closed,
     /// each in its window, instead of the project list.

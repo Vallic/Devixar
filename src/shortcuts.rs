@@ -1,9 +1,10 @@
-//! Help → Keyboard Shortcuts (F1): every shortcut, grouped, with a filter.
-//! The keys are read from the live keymap, so your keymap.toml and the
-//! VS Code preset show up.
+//! Help → Keyboard Shortcuts (F1): every shortcut, grouped, with a filter,
+//! and each command's id for keymap.toml. The keys are read from the live
+//! keymap, so your keymap.toml and the VS Code preset show up.
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 /// Category, label, keymap command id (see keymap.rs) or "", keys shown when
@@ -411,31 +412,135 @@ fn key_name(key: &str) -> String {
     }
 }
 
-/// The keys for a row: the live bindings of its command (newest first, at
-/// most two), else the documented default.
-fn keys_for(command: &str, fallback: &str, cx: &App) -> String {
-    let Some((action, _)) = crate::keymap::command(command) else {
-        return fallback.to_string();
-    };
+/// The keys of `action` as shown, the one to name first first: yours, the
+/// latest first, then Devixar's own in their order, then the text fields'.
+fn keys_of(action: &dyn Action, cx: &App) -> Vec<String> {
     let keymap = cx.key_bindings();
     let keymap = keymap.borrow();
+    let mut bindings: Vec<(usize, &KeyBinding)> =
+        keymap.bindings_for_action(action).enumerate().collect();
+    bindings.sort_by_key(|(ix, binding)| match binding.meta() {
+        Some(meta) if meta == crate::keymap::YOURS => (0, usize::MAX - ix),
+        Some(meta) if meta == crate::keymap::BUILT_IN => (1, *ix),
+        _ => (2, *ix),
+    });
     let mut found: Vec<String> = Vec::new();
-    for binding in keymap.bindings_for_action(action.as_ref()).rev() {
+    for (_, binding) in bindings {
         let text = describe(binding);
         if !found.contains(&text) {
             found.push(text);
         }
     }
+    found
+}
+
+/// A command's keys for a hint, as this platform has them ("Ctrl+Shift+A",
+/// "Cmd+Shift+A"); "" when it has none.
+pub fn key(command: &str, cx: &App) -> String {
+    crate::keymap::command(command)
+        .map(|(action, _)| action_key(action.as_ref(), cx))
+        .unwrap_or_default()
+}
+
+/// An action's keys for a hint; "" when it has none.
+pub fn action_key(action: &dyn Action, cx: &App) -> String {
+    keys_of(action, cx).into_iter().next().unwrap_or_default()
+}
+
+/// A menu item's text: "Label   keys", or the label alone.
+pub fn menu_label(label: &str, action: &dyn Action, cx: &App) -> String {
+    match action_key(action, cx) {
+        keys if keys.is_empty() => label.to_string(),
+        keys => format!("{label}   {keys}"),
+    }
+}
+
+/// "Label  (keys)", or the label alone when the command has no keys.
+pub fn hint(label: &str, command: &str, cx: &App) -> String {
+    match key(command, cx) {
+        keys if keys.is_empty() => label.to_string(),
+        keys => format!("{label}  ({keys})"),
+    }
+}
+
+/// Keys written as on Windows and Linux ("Ctrl+F4"), as this platform has
+/// them: on macOS JetBrains' macOS keymap.
+pub fn native_text(text: &str) -> String {
+    if !cfg!(target_os = "macos") {
+        return text.to_string();
+    }
+    const MACOS: &[(&str, &str)] = &[
+        ("Ctrl+F4", "Cmd+W"),
+        ("Ctrl+Shift+F", "Cmd+F"),
+        ("Ctrl+PageDown / Ctrl+PageUp", "Cmd+Shift+] / Cmd+Shift+["),
+        ("Enter / F4", "Enter / F4 / Cmd+Down"),
+        ("Delete", "Delete / Cmd+Backspace"),
+    ];
+    match MACOS.iter().find(|(there, _)| *there == text) {
+        Some((_, mac)) => mac.to_string(),
+        None => text.replace("Ctrl+", "Cmd+").replace("Alt+", "Option+"),
+    }
+}
+
+/// The keys for a row: the live bindings of its command (at most two), else
+/// the documented default.
+pub fn keys_for(command: &str, fallback: &str, cx: &App) -> String {
+    let Some((action, _)) = crate::keymap::command(command) else {
+        return native_text(fallback);
+    };
+    let mut found = keys_of(action.as_ref(), cx);
     if found.is_empty() {
-        return fallback.to_string();
+        return native_text(fallback);
     }
     found.truncate(2);
     found.join(" / ")
 }
 
+/// The category of commands keymap.toml takes that the table above leaves
+/// out; their names come from Find Action's list.
+const MORE: &str = "More Commands";
+
+struct Row {
+    category: &'static str,
+    label: &'static str,
+    /// The keymap.toml command id, or "".
+    command: &'static str,
+    /// "" when the command has no shortcut.
+    keys: String,
+}
+
+/// Every row: the table above, then each other command of keymap.toml.
+fn rows(cx: &App) -> Vec<Row> {
+    let mut rows: Vec<Row> = SHORTCUTS
+        .iter()
+        .map(|(category, label, command, fallback)| Row {
+            category,
+            label,
+            command,
+            keys: keys_for(command, fallback, cx),
+        })
+        .collect();
+    for command in crate::keymap::COMMANDS {
+        if SHORTCUTS.iter().any(|(_, _, listed, _)| listed == command) {
+            continue;
+        }
+        let label = crate::workspace::ACTIONS
+            .iter()
+            .find(|(id, _, _)| id == command)
+            .map_or(*command, |(_, label, _)| *label);
+        rows.push(Row {
+            category: MORE,
+            label,
+            command,
+            keys: keys_for(command, "", cx),
+        });
+    }
+    rows
+}
+
 struct ShortcutsView {
     filter: Entity<InputState>,
-    rows: Vec<(&'static str, &'static str, String)>,
+    rows: Vec<Row>,
     _subscription: Subscription,
 }
 
@@ -447,17 +552,18 @@ impl Render for ShortcutsView {
         let mut list = v_flex().gap_0p5();
         let mut category = "";
         let mut shown = 0;
-        for (cat, label, keys) in &self.rows {
+        for row in &self.rows {
             let hit = query.is_empty()
-                || label.to_lowercase().contains(&query)
-                || keys.to_lowercase().contains(&query)
-                || cat.to_lowercase().contains(&query);
+                || row.label.to_lowercase().contains(&query)
+                || row.keys.to_lowercase().contains(&query)
+                || row.command.contains(&query)
+                || row.category.to_lowercase().contains(&query);
             if !hit {
                 continue;
             }
             shown += 1;
-            if *cat != category {
-                category = cat;
+            if row.category != category {
+                category = row.category;
                 list = list.child(
                     div()
                         .pt_3()
@@ -465,10 +571,10 @@ impl Render for ShortcutsView {
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.muted_foreground)
-                        .child(*cat),
+                        .child(row.category),
                 );
             }
-            let chips = keys.split(" / ").map(|k| {
+            let chips = row.keys.split(" / ").filter(|k| !k.is_empty()).map(|k| {
                 div()
                     .px_1p5()
                     .py_0p5()
@@ -488,8 +594,19 @@ impl Render for ShortcutsView {
                     .hover(|row| row.bg(theme.list_hover))
                     .justify_between()
                     .text_sm()
-                    .child(*label)
-                    .child(h_flex().gap_1().children(chips)),
+                    .child(h_flex().gap_2().min_w_0().child(row.label).when(
+                        !row.command.is_empty(),
+                        |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_color(theme.muted_foreground)
+                                    .child(row.command),
+                            )
+                        },
+                    ))
+                    .child(h_flex().flex_none().gap_1().children(chips)),
             );
         }
         if shown == 0 {
@@ -509,16 +626,13 @@ impl Render for ShortcutsView {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("Every command, with or without a shortcut: Find Action (Ctrl+Shift+A). Change shortcuts in Settings → Keymap or keymap.toml."),
+                    .child("To change a shortcut, add its command to keymap.toml (Settings → Keymap): go-to-file = \"ctrl-p\". Find Action runs any command, shortcut or not."),
             )
     }
 }
 
 pub fn open(window: &mut Window, cx: &mut App) {
-    let rows: Vec<(&str, &str, String)> = SHORTCUTS
-        .iter()
-        .map(|(cat, label, command, fallback)| (*cat, *label, keys_for(command, fallback, cx)))
-        .collect();
+    let rows = rows(cx);
     let view = cx.new(|cx| {
         let filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter by action or key"));
@@ -550,6 +664,18 @@ pub fn open(window: &mut Window, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::{SHORTCUTS, key_name};
+
+    /// Every command keymap.toml takes is in the window, under a name.
+    #[test]
+    fn every_command_has_a_row() {
+        for command in crate::keymap::COMMANDS {
+            let listed = SHORTCUTS.iter().any(|(_, _, id, _)| id == command)
+                || crate::workspace::ACTIONS
+                    .iter()
+                    .any(|(id, _, _)| id == command);
+            assert!(listed, "{command}");
+        }
+    }
 
     #[test]
     fn every_command_id_exists() {

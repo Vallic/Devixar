@@ -6,12 +6,16 @@ and "Containers Tool Window".
 
 ## Databases
 
-The Databases tool window lists the project's databases. Click one to see
-its tables and views, and a table to see its columns, with the primary key
-marked and the type beside each. Double-click a table (or select it and
-press F4 or Enter) to open its first 500 rows in a table tab. Right-click a
-table to copy its name or a `SELECT`. The arrow keys move through the tree
-and open and close its items.
+The Databases tool window lists the project's databases: MySQL, MariaDB,
+PostgreSQL and SQLite. Click one to see its tables and views, and a table to
+see its columns, with the primary key marked and the type beside each.
+Double-click a table (or select it and press F4 or Enter) to open it: its
+query, `SELECT * FROM users LIMIT 500`, at the top of a tab, and the rows it
+gives below. Change the query (remove the `LIMIT`, add a `WHERE`) and press
+Ctrl+Enter to run it again; the table opens with it the next time. A query
+changed to do more than read is opened and left for you to run. Right-click
+a table to copy its name or a `SELECT`. The arrow keys move through the
+tree and open and close its items.
 
 ### Where connections come from
 
@@ -71,9 +75,11 @@ environment, never its command line.
 In a `.sql` file, **Ctrl+Enter** runs the statement at the caret, or every
 selected statement one after the other. The button at the top right of the
 file shows the database it runs on, and runs it too. The rows of a query
-open in a table tab named after the database; running again replaces them.
-For other statements a notice says what they did ("3 rows affected",
-"CREATE TABLE"); an error shows in a notice with the database's message.
+show under the file's text, which keeps the top third; drag the border
+between them to change that, and click × on the rows to close them. Running
+again replaces the rows. For other statements a notice says what they did
+("3 rows affected", "CREATE TABLE"); an error shows in a notice with the
+database's message.
 
 A `.sql` file runs on the database last clicked in the Databases tool window
 (right-click → "Run .sql Files Here" to choose without opening it). A
@@ -81,19 +87,60 @@ A `.sql` file runs on the database last clicked in the Databases tool window
 Query Console", or select it and click the console button. Consoles are kept
 outside the project, in `~/.local/share/devixar/consoles/`.
 
-Results are kept in `~/.cache/devixar/query-results/`. They are CSV files,
-so the [table view](editor.md#csv-and-tsv-files) filters, sorts and copies
-them; NULL is dimmed.
+Rows are filtered with the field above them (a row stays when any of its
+cells contains the text) and sorted by clicking a column's name; numbers
+sort as numbers and NULL is dimmed. Ctrl+C copies the selected cell,
+Ctrl+Shift+C its row. Running the same query again keeps the filter and the
+sort. Over the rows are their count and how long the query took.
+
+**Export** saves the rows shown, or copies them:
+
+- as CSV, with the column names first and NULL as an empty field;
+- as `INSERT` statements into the table the query reads (`result` when it
+  reads more than one), with NULL as `NULL` and numbers unquoted.
+
+With a filter, only the rows it leaves are exported. A table opens with its
+first 500 rows: remove the `LIMIT` to export all of them.
+
+### Completion
+
+In a `.sql` file, typing offers the tables of the database it runs on after
+`FROM`, `JOIN`, `INTO` and `UPDATE`, and elsewhere the columns of the tables
+the statement reads, each with its type and table. After a table's name or
+alias and a dot (`u.` in `FROM users u`) it offers that table's columns;
+in PostgreSQL, after a schema's name, that schema's tables. SQL's keywords
+are offered as typed, in the same case, and the file's own words from three
+letters on. Names that must be quoted (`order`, `User` in PostgreSQL) go in
+quoted. Ctrl+Space offers everything that fits where the caret is.
+
+The tables and columns are read from the database the first time a `.sql`
+file asks for them, and again after a `CREATE`, `ALTER`, `DROP` or `RENAME`
+runs, or after the refresh button. With a SQL language server such as
+`sqls`, completion stays this one; hover, formatting and diagnostics come
+from the server.
 
 ## Containers
 
-The Containers tool window lists Docker and Podman containers, grouped by
-their Compose project; DDEV projects are Compose projects too. This
-project's group comes first. Each container shows its state (green:
-running), image, status and ports, and has buttons to stop or start it,
-restart it, follow its logs and open a shell in it; logs and shells open in
-terminal tabs. A group's buttons start or stop all of its containers. Click
-a group to fold it.
+The Containers tool window lists this project's Docker and Podman
+containers, grouped by their Compose project; DDEV projects are Compose
+projects too. The globe button shows every project's, this project's group
+first. Each container shows its state (green: running), status and the
+pages it serves, and has buttons to stop or start it, restart it, follow its
+logs and open a shell in it; logs and shells open in terminal tabs. A
+group's buttons start or stop all of its containers. Click a group to fold
+it.
+
+A running container's pages are links, on a line under it, that open in
+the browser:
+
+- its site name through a router: DDEV's (`https://shop.ddev.site`, and
+  the other ports DDEV routes, such as Mailpit's `shop.ddev.site:8026` or
+  phpMyAdmin's),
+  a Traefik `Host(…)` rule, or nginx-proxy's `VIRTUAL_HOST`;
+- else the ports it publishes on this machine (`localhost:8080`).
+
+Ports of databases, caches and queues (3306, 5432, 6379, 5672 …) are listed
+as `localhost:24325 → 3306` instead: there is no page to open.
 
 Stopped containers are hidden, as old ones pile up; the eye button shows
 them. Other projects' groups with nothing running are hidden with them. The

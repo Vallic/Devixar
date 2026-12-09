@@ -125,6 +125,9 @@ pub struct AgentPanel {
     input: Entity<TextareaState>,
     /// A prompt is being answered.
     running: bool,
+    /// Messages written during the agent's turn, for an agent that takes
+    /// none then: they go as one prompt when the turn ends.
+    queued: Vec<String>,
     permissions: Vec<Permission>,
     next_key: u64,
     /// Bumped when the agent or the session changes, so an answer that
@@ -184,6 +187,7 @@ impl AgentPanel {
             scroller,
             input,
             running: false,
+            queued: Vec::new(),
             permissions: Vec::new(),
             next_key: 1,
             generation: 0,
@@ -228,6 +232,7 @@ impl AgentPanel {
 
     /// Starts the selected agent, ending the one running.
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.put_back_queued(window, cx);
         self.stop(cx);
         let Some(agent) = self.agents.get(self.selected).cloned() else {
             self.state = State::NoAgents;
@@ -297,6 +302,7 @@ impl AgentPanel {
         self.session = None;
         self.early.clear();
         self.running = false;
+        self.queued.clear();
         self._listen = None;
         self._setup = None;
         self._turn = None;
@@ -322,6 +328,7 @@ impl AgentPanel {
         }
         self.generation += 1;
         self.end_permissions(cx);
+        self.put_back_queued(window, cx);
         self.running = false;
         self._turn = None;
         self.session = None;
@@ -392,12 +399,33 @@ impl AgentPanel {
         cx.notify();
     }
 
-    /// Sends what is typed as a prompt.
+    /// Sends what is typed. During the agent's turn, an agent that takes
+    /// messages then reads it before the turn ends; to another it goes when
+    /// the turn ends.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_string();
-        if text.is_empty() || self.running || !matches!(self.state, State::Ready) {
+        if text.is_empty() || !matches!(self.state, State::Ready) || self.session.is_none() {
             return;
         }
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        if !self.running {
+            self.prompt(text, window, cx);
+        } else if self.steering() {
+            self.steer(text, window, cx);
+        } else {
+            self.queued.push(text);
+            cx.notify();
+        }
+    }
+
+    /// The agent takes messages during its turn.
+    fn steering(&self) -> bool {
+        self.initialized.as_ref().is_some_and(Initialized::steering)
+    }
+
+    /// Starts a turn with `text`.
+    fn prompt(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(connection), Some(session)) = (self.connection.clone(), &self.session) else {
             return;
         };
@@ -408,8 +436,6 @@ impl AgentPanel {
                 "prompt": [{ "type": "text", "text": text }],
             }),
         );
-        self.input
-            .update(cx, |input, cx| input.set_value("", window, cx));
         self.turn_start = self.entries.len();
         self.plan_row = None;
         self.push(Entry::User(text), cx);
@@ -417,18 +443,98 @@ impl AgentPanel {
         let generation = self.generation;
         self._turn = Some(cx.spawn_in(window, async move |this, cx| {
             let answer = request.await;
-            _ = this.update_in(cx, |this, _, cx| {
+            _ = this.update_in(cx, |this, window, cx| {
                 if this.generation == generation {
-                    this.turn_ended(answer, cx);
+                    this.turn_ended(answer, window, cx);
                 }
             });
         }));
         cx.notify();
     }
 
-    fn turn_ended(&mut self, answer: anyhow::Result<Value>, cx: &mut Context<Self>) {
+    /// Adds `text` to the turn the agent is working on. The message shows
+    /// once the agent took it; if the turn ended meanwhile, it starts one.
+    fn steer(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(connection), Some(session)) = (self.connection.clone(), &self.session) else {
+            return;
+        };
+        let request = connection.request(
+            acp::STEER_METHOD,
+            json!({
+                "sessionId": session.id,
+                "prompt": [{ "type": "text", "text": text }],
+                // Without it, an agent whose turn just ended starts one
+                // whose end Devixar would never hear of.
+                "_meta": { "steering": { "idleBehavior": "promptRequired" } },
+            }),
+        );
+        let generation = self.generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = request.await;
+            _ = this.update_in(cx, |this, window, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                match answer {
+                    Ok(value) if value["outcome"] == "promptRequired" => {
+                        if this.running {
+                            this.queued.push(text);
+                            cx.notify();
+                        } else {
+                            this.prompt(text, window, cx);
+                        }
+                    }
+                    Ok(_) => this.push(Entry::User(text), cx),
+                    Err(err) => {
+                        this.push(
+                            Entry::Notice {
+                                text: format!("The message was not sent: {err:#}"),
+                                error: true,
+                            },
+                            cx,
+                        );
+                        this.put_back(vec![text], window, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Puts `texts` back in the input, before what is typed there.
+    fn put_back(&mut self, mut texts: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.input.read(cx).value().trim().to_string();
+        if !typed.is_empty() {
+            texts.push(typed);
+        }
+        let value = texts.join("\n\n");
+        self.input
+            .update(cx, |input, cx| input.set_value(value, window, cx));
+        cx.notify();
+    }
+
+    /// The waiting messages, back in the input: their turn was stopped or
+    /// the conversation ends, so they are not sent by themselves.
+    fn put_back_queued(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let queued = std::mem::take(&mut self.queued);
+        if !queued.is_empty() {
+            self.put_back(queued, window, cx);
+        }
+    }
+
+    fn turn_ended(
+        &mut self,
+        answer: anyhow::Result<Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.running = false;
         self.end_permissions(cx);
+        // Stopped or failed: what waits may no longer fit, so it goes back
+        // to the input. Otherwise it is the next prompt.
+        let carry_on = answer
+            .as_ref()
+            .is_ok_and(|value| value["stopReason"] != "cancelled");
         let notice = match answer {
             Ok(value) => match value["stopReason"].as_str().unwrap_or("end_turn") {
                 "cancelled" => Some(("Stopped.".to_string(), false)),
@@ -447,6 +553,12 @@ impl AgentPanel {
         };
         if let Some((text, error)) = notice {
             self.push(Entry::Notice { text, error }, cx);
+        }
+        if carry_on && !self.queued.is_empty() {
+            let text = std::mem::take(&mut self.queued).join("\n\n");
+            self.prompt(text, window, cx);
+        } else {
+            self.put_back_queued(window, cx);
         }
         cx.notify();
     }
@@ -769,10 +881,12 @@ impl AgentPanel {
         if let Some(option) = session.config.iter_mut().find(|o| o.id == id) {
             option.current_value = value.clone();
         }
-        let request = connection.request(
-            "session/set_config_option",
-            json!({ "sessionId": session.id, "configId": id, "value": value }),
-        );
+        let mut params = json!({ "sessionId": session.id, "configId": id, "value": value });
+        // A switch's value says its type; a select's is a choice's id.
+        if value.is_boolean() {
+            params["type"] = json!("boolean");
+        }
+        let request = connection.request("session/set_config_option", params);
         let generation = self.generation;
         cx.spawn_in(window, async move |this, cx| {
             let answer = request.await;
@@ -1282,20 +1396,71 @@ impl AgentPanel {
     }
 
     /// The session's settings the agent offers: mode, model, thinking, …
+    /// The messages that wait for the turn to end, each with a button that
+    /// takes it back.
+    fn render_queued(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.queued.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let mut list = v_flex().gap_0p5().child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!("Sent when {} finishes:", self.agent_name())),
+        );
+        for (ix, text) in self.queued.iter().enumerate() {
+            list = list.child(
+                h_flex()
+                    .gap_1()
+                    .pl_2()
+                    .rounded_md()
+                    .bg(theme.secondary)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .truncate()
+                            .child(text.clone()),
+                    )
+                    .child(
+                        Button::new(("agent-queued", ix))
+                            .icon(IconName::Close)
+                            .ghost()
+                            .xsmall()
+                            .tooltip("Take back to the input")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if ix < this.queued.len() {
+                                    let text = this.queued.remove(ix);
+                                    this.put_back(vec![text], window, cx);
+                                }
+                            })),
+                    ),
+            );
+        }
+        Some(list.into_any_element())
+    }
+
     fn render_choices(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(session) = &self.session else {
             return Vec::new();
         };
         let this = cx.entity().downgrade();
         let mut out = Vec::new();
-        let menu_button = |id: SharedString, label: String, tooltip: String| {
-            Button::new(id)
-                .label(label)
-                .ghost()
-                .xsmall()
-                .dropdown_caret(true)
-                .tooltip(tooltip)
-        };
+        // A setting the icon names shows its value alone; any other shows
+        // its name too, as "Off" or "Default" says nothing by itself. The
+        // name is the tooltip either way.
+        let menu_button =
+            |id: SharedString, icon: Option<IconName>, label: String, tooltip: String| {
+                Button::new(id)
+                    .when_some(icon, |b, icon| b.icon(icon))
+                    .label(label)
+                    .ghost()
+                    .xsmall()
+                    .dropdown_caret(true)
+                    .tooltip(tooltip)
+            };
         for option in &session.config {
             match option.kind.as_str() {
                 "select" if !option.options.is_empty() => {
@@ -1304,16 +1469,22 @@ impl AgentPanel {
                         .as_str()
                         .unwrap_or_default()
                         .to_string();
-                    let label = option
+                    let value = option
                         .options
                         .iter()
                         .find(|c| c.value == current)
                         .map_or(current.clone(), |c| c.name.clone());
+                    let icon = setting_icon(option.category.as_deref());
+                    let label = match icon {
+                        Some(_) => value,
+                        None => format!("{}: {value}", option.name),
+                    };
                     let (id, choices, this) =
                         (option.id.clone(), option.options.clone(), this.clone());
                     out.push(
                         menu_button(
                             format!("agent-config-{}", option.id).into(),
+                            icon,
                             label,
                             option.name.clone(),
                         )
@@ -1343,11 +1514,16 @@ impl AgentPanel {
                 "boolean" => {
                     let on = option.current_value.as_bool().unwrap_or(false);
                     let id = option.id.clone();
+                    let tooltip = option
+                        .description
+                        .clone()
+                        .unwrap_or_else(|| option.name.clone());
                     out.push(
                         Button::new(SharedString::from(format!("agent-config-{}", option.id)))
                             .label(option.name.clone())
                             .xsmall()
                             .when_else(on, |b| b.primary().outline(), |b| b.ghost())
+                            .tooltip(tooltip)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.set_config(id.clone(), Value::Bool(!on), window, cx)
                             }))
@@ -1377,28 +1553,33 @@ impl AgentPanel {
                 .map_or(current.clone(), |m| m.name.clone());
             let (modes, this) = (modes.available_modes.clone(), this.clone());
             out.push(
-                menu_button("agent-mode".into(), label, "Mode".into())
-                    .dropdown_menu(move |menu, _, _| {
-                        modes.iter().fold(menu, |menu, mode| {
-                            let (this, id) = (this.clone(), mode.id.clone());
-                            menu.item(
-                                PopupMenuItem::new(mode.name.clone())
-                                    .checked(mode.id == current)
-                                    .on_click(move |_, window, cx| {
-                                        _ = this.update(cx, |this, cx| {
-                                            this.set_choice(
-                                                "session/set_mode",
-                                                "modeId",
-                                                id.clone(),
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    }),
-                            )
-                        })
+                menu_button(
+                    "agent-mode".into(),
+                    setting_icon(Some("mode")),
+                    label,
+                    "Mode".into(),
+                )
+                .dropdown_menu(move |menu, _, _| {
+                    modes.iter().fold(menu, |menu, mode| {
+                        let (this, id) = (this.clone(), mode.id.clone());
+                        menu.item(
+                            PopupMenuItem::new(mode.name.clone())
+                                .checked(mode.id == current)
+                                .on_click(move |_, window, cx| {
+                                    _ = this.update(cx, |this, cx| {
+                                        this.set_choice(
+                                            "session/set_mode",
+                                            "modeId",
+                                            id.clone(),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        )
                     })
-                    .into_any_element(),
+                })
+                .into_any_element(),
             );
         }
         if !offers("model")
@@ -1415,28 +1596,33 @@ impl AgentPanel {
                 .map_or(current.clone(), |m| m.name.clone());
             let models = models.available_models.clone();
             out.push(
-                menu_button("agent-model".into(), label, "Model".into())
-                    .dropdown_menu(move |menu, _, _| {
-                        models.iter().fold(menu, |menu, model| {
-                            let (this, id) = (this.clone(), model.model_id.clone());
-                            menu.item(
-                                PopupMenuItem::new(model.name.clone())
-                                    .checked(model.model_id == current)
-                                    .on_click(move |_, window, cx| {
-                                        _ = this.update(cx, |this, cx| {
-                                            this.set_choice(
-                                                "session/set_model",
-                                                "modelId",
-                                                id.clone(),
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    }),
-                            )
-                        })
+                menu_button(
+                    "agent-model".into(),
+                    setting_icon(Some("model")),
+                    label,
+                    "Model".into(),
+                )
+                .dropdown_menu(move |menu, _, _| {
+                    models.iter().fold(menu, |menu, model| {
+                        let (this, id) = (this.clone(), model.model_id.clone());
+                        menu.item(
+                            PopupMenuItem::new(model.name.clone())
+                                .checked(model.model_id == current)
+                                .on_click(move |_, window, cx| {
+                                    _ = this.update(cx, |this, cx| {
+                                        this.set_choice(
+                                            "session/set_model",
+                                            "modelId",
+                                            id.clone(),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        )
                     })
-                    .into_any_element(),
+                })
+                .into_any_element(),
             );
         }
         out
@@ -1518,6 +1704,17 @@ impl AgentPanel {
     }
 }
 
+/// The icon a setting of the session shows in place of its name, for the
+/// kinds whose value is clear next to it.
+fn setting_icon(category: Option<&str>) -> Option<IconName> {
+    match category? {
+        "model" => Some(IconName::Sparkles),
+        "thought_level" => Some(IconName::Brain),
+        "mode" => Some(IconName::Shield),
+        _ => None,
+    }
+}
+
 /// `text`, cut to what a tool's output shows.
 fn clip(text: &str) -> String {
     let mut out: String = text
@@ -1579,22 +1776,28 @@ impl Render for AgentPanel {
             .and_then(|s| s.usage)
             .filter(|(used, size)| *used > 0 && *size > 0)
             .map(|(used, size)| format!("{}% of context", used * 100 / size));
-        let send = if self.running {
+        let stop = self.running.then(|| {
             Button::new("agent-stop")
                 .icon(IconName::Square)
                 .small()
                 .outline()
                 .tooltip("Stop")
                 .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
-        } else {
-            Button::new("agent-send")
-                .icon(IconName::ArrowUp)
-                .small()
-                .primary()
-                .tooltip("Send (Enter; Shift+Enter starts a new line)")
-                .disabled(!ready)
-                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-        };
+        });
+        let name = self.agent_name();
+        let send = Button::new("agent-send")
+            .icon(IconName::ArrowUp)
+            .small()
+            .when_else(self.running, |b| b.outline(), |b| b.primary())
+            .tooltip(if !self.running {
+                "Send (Enter; Shift+Enter starts a new line)".to_string()
+            } else if self.steering() {
+                format!("Send now: {name} reads it before it finishes (Enter)")
+            } else {
+                format!("Send when {name} finishes (Enter)")
+            })
+            .disabled(!ready)
+            .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)));
         v_flex()
             .key_context(CONTEXT)
             .size_full()
@@ -1613,6 +1816,7 @@ impl Render for AgentPanel {
                     .gap_1()
                     .border_t_1()
                     .border_color(theme.border)
+                    .children(self.render_queued(cx))
                     .child(Textarea::new(&self.input).small())
                     .child(
                         // The choices wrap in their own box, so Send keeps
@@ -1637,6 +1841,7 @@ impl Render for AgentPanel {
                                             .text_color(theme.muted_foreground)
                                             .child(usage)
                                     }))
+                                    .children(stop)
                                     .child(send),
                             ),
                     ),

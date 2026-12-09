@@ -84,7 +84,10 @@ impl Focusable for GitPanel {
 impl GitPanel {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let message = cx.new(|cx| {
-            TextareaState::new(window, cx).placeholder("Commit message (Ctrl+Enter commits)")
+            TextareaState::new(window, cx).placeholder(format!(
+                "Commit message ({} commits)",
+                crate::shortcuts::native_text("Ctrl+Enter")
+            ))
         });
         let subscription = cx.subscribe_in(
             &message,

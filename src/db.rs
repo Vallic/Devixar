@@ -593,6 +593,145 @@ pub fn table_data_sql(kind: Kind, table: &Table) -> String {
     format!("SELECT * FROM {} LIMIT 500", table.qualified(kind))
 }
 
+/// A database's tables and views with their columns, for completing names
+/// in SQL.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Schema {
+    pub tables: Vec<SchemaTable>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SchemaTable {
+    /// As written in SQL: "users", or "audit.log" outside PostgreSQL's
+    /// public schema.
+    pub name: String,
+    /// Name and type.
+    pub columns: Vec<(String, String)>,
+}
+
+impl Schema {
+    pub fn table(&self, name: &str) -> Option<&SchemaTable> {
+        let name = name.trim_matches(|c| c == '`' || c == '"');
+        self.tables.iter().find(|t| {
+            t.name.eq_ignore_ascii_case(name)
+                || t.name
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+    }
+}
+
+/// Every column of every table, in one query.
+pub fn schema(conn: &Connection) -> anyhow::Result<Schema> {
+    let sql = match conn.kind {
+        Kind::MySql | Kind::MariaDb => {
+            "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME, ORDINAL_POSITION"
+        }
+        Kind::Postgres => {
+            "SELECT CASE WHEN table_schema = 'public' THEN table_name ELSE table_schema || '.' || table_name END, \
+             column_name, data_type FROM information_schema.columns \
+             WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
+             ORDER BY table_schema <> 'public', table_schema, table_name, ordinal_position"
+        }
+        Kind::Sqlite => {
+            "SELECT m.name, p.name, p.type FROM sqlite_master m JOIN pragma_table_info(m.name) p \
+             WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite_%' ORDER BY m.name, p.cid"
+        }
+    };
+    let mut schema = Schema::default();
+    for row in rows_of(run(conn, sql)?) {
+        let (Some(table), Some(column)) = (row.first(), row.get(1)) else {
+            continue;
+        };
+        let type_name = row.get(2).cloned().unwrap_or_default();
+        match schema.tables.last_mut().filter(|t| t.name == *table) {
+            Some(last) => last.columns.push((column.clone(), type_name)),
+            None => schema.tables.push(SchemaTable {
+                name: table.clone(),
+                columns: vec![(column.clone(), type_name)],
+            }),
+        }
+    }
+    Ok(schema)
+}
+
+/// The table a query reads, when it reads one: `SELECT … FROM users WHERE …`
+/// gives "users"; a join, a subquery or no FROM gives nothing.
+pub fn source_table(sql: &str) -> Option<String> {
+    let lower = sql.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    if words.first() != Some(&"select") || words.contains(&"join") {
+        return None;
+    }
+    let from = lower.find(" from ").or_else(|| lower.find("\nfrom "))? + " from ".len();
+    let name: String = sql[from..]
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '`' | '"' | '$'))
+        .collect();
+    (!name.is_empty() && !name.starts_with('(')).then_some(name)
+}
+
+/// Rows as CSV, the first being the column names; NULL is an empty field.
+pub fn csv_text(columns: &[String], rows: &[Vec<String>]) -> String {
+    let field = |s: &str| {
+        if s == "NULL" {
+            String::new()
+        } else if s.contains([',', '"', '\n', '\r']) || s.starts_with(' ') || s.ends_with(' ') {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s.to_string()
+        }
+    };
+    let mut text = String::new();
+    for row in std::iter::once(columns).chain(rows.iter().map(Vec::as_slice)) {
+        text.push_str(&row.iter().map(|c| field(c)).collect::<Vec<_>>().join(","));
+        text.push('\n');
+    }
+    text
+}
+
+/// Rows as INSERT statements into `table` (written as SQL has it already,
+/// quoted or not). NULL stays NULL, numbers stay numbers, the rest is
+/// quoted.
+pub fn insert_statements(
+    kind: Kind,
+    table: &str,
+    columns: &[String],
+    rows: &[Vec<String>],
+) -> String {
+    let names = columns
+        .iter()
+        .map(|c| kind.quote(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let value = |v: &str| {
+        let number = !v.is_empty()
+            && v.parse::<f64>().is_ok_and(f64::is_finite)
+            && !(v.len() > 1 && v.starts_with('0') && !v.starts_with("0."))
+            && !v.starts_with('+');
+        if v == "NULL" {
+            "NULL".to_string()
+        } else if number {
+            v.to_string()
+        } else if kind.mysql_family() {
+            format!("'{}'", v.replace('\\', "\\\\").replace('\'', "''"))
+        } else {
+            format!("'{}'", v.replace('\'', "''"))
+        }
+    };
+    let mut text = String::new();
+    for row in rows {
+        let values = row.iter().map(|v| value(v)).collect::<Vec<_>>().join(", ");
+        text.push_str(&format!(
+            "INSERT INTO {table} ({names}) VALUES ({values});\n"
+        ));
+    }
+    text
+}
+
 // ---------------------------------------------------------- statements
 
 /// The statements of `text`: ranges between `;`s outside quotes, comments
@@ -1247,13 +1386,6 @@ fn project_dir(base: PathBuf, root: &Path) -> PathBuf {
     base.join(format!("{name}-{:08x}", hasher.finish() as u32))
 }
 
-pub fn results_root() -> PathBuf {
-    dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from(".cache"))
-        .join(crate::APP_NAME)
-        .join("query-results")
-}
-
 pub fn consoles_root() -> PathBuf {
     crate::settings::data_dir().join("consoles")
 }
@@ -1278,53 +1410,112 @@ pub fn console_path(root: &Path, conn: &Connection) -> PathBuf {
     project_dir(consoles_root(), root).join(format!("{}.sql", file_name(&conn.id)))
 }
 
-/// The connection a console file belongs to.
+/// The folder of a connection's table consoles.
+pub fn table_consoles_dir(root: &Path, conn: &Connection) -> PathBuf {
+    project_dir(consoles_root(), root).join(file_name(&conn.id))
+}
+
+/// A table's console: its query, opened from the Databases tool window.
+pub fn table_console_path(root: &Path, conn: &Connection, table: &Table) -> PathBuf {
+    table_consoles_dir(root, conn).join(format!("{}.sql", file_name(&table.display())))
+}
+
+/// The connection a console file belongs to: a connection's console, or
+/// one of its tables'.
 pub fn console_connection<'a>(
     root: &Path,
     path: &Path,
     connections: &'a [Connection],
 ) -> Option<&'a Connection> {
-    if path.parent()? != project_dir(consoles_root(), root) {
+    let consoles = project_dir(consoles_root(), root);
+    let parent = path.parent()?;
+    let name = if parent == consoles {
+        path.file_stem()?.to_str()?
+    } else if parent.parent()? == consoles {
+        parent.file_name()?.to_str()?
+    } else {
         return None;
-    }
-    let stem = path.file_stem()?.to_str()?;
-    connections.iter().find(|c| file_name(&c.id) == stem)
-}
-
-/// Writes rows as a CSV file for the table view; its path.
-pub fn write_results(
-    root: &Path,
-    title: &str,
-    columns: &[String],
-    rows: &[Vec<String>],
-) -> anyhow::Result<PathBuf> {
-    let dir = project_dir(results_root(), root);
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{}.csv", file_name(title)));
-    let field = |s: &str| {
-        if s.contains([',', '"', '\n', '\r']) || s.starts_with(' ') || s.ends_with(' ') {
-            format!("\"{}\"", s.replace('"', "\"\""))
-        } else {
-            s.to_string()
-        }
     };
-    let mut text = String::new();
-    for row in std::iter::once(columns).chain(rows.iter().map(Vec::as_slice)) {
-        text.push_str(&row.iter().map(|c| field(c)).collect::<Vec<_>>().join(","));
-        text.push('\n');
-    }
-    std::fs::write(&path, text)?;
-    Ok(path)
-}
-
-/// Whether `path` is a results file (its NULLs are dimmed).
-pub fn is_results(path: &Path) -> bool {
-    path.starts_with(results_root())
+    connections.iter().find(|c| file_name(&c.id) == name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_export_as_csv_and_insert_statements() {
+        let columns = vec!["id".to_string(), "note".to_string(), "code".to_string()];
+        let rows = vec![
+            vec![
+                "1".to_string(),
+                "it's, \"x\"".to_string(),
+                "007".to_string(),
+            ],
+            vec!["2".to_string(), "NULL".to_string(), "1e3".to_string()],
+        ];
+        assert_eq!(
+            csv_text(&columns, &rows),
+            "id,note,code\n1,\"it's, \"\"x\"\"\",007\n2,,1e3\n"
+        );
+        // Leading zeros keep a value text; NULL stays NULL.
+        assert_eq!(
+            insert_statements(Kind::Postgres, "users", &columns, &rows),
+            "INSERT INTO users (\"id\", \"note\", \"code\") VALUES (1, 'it''s, \"x\"', '007');\n\
+             INSERT INTO users (\"id\", \"note\", \"code\") VALUES (2, NULL, 1e3);\n"
+        );
+        let rows = vec![vec!["1".to_string(), "a\\b".to_string(), "x".to_string()]];
+        assert!(insert_statements(Kind::MySql, "`t`", &columns, &rows).contains("'a\\\\b'"));
+    }
+
+    #[test]
+    fn a_query_names_the_table_it_reads() {
+        assert_eq!(
+            source_table("SELECT * FROM `users` LIMIT 500").as_deref(),
+            Some("`users`")
+        );
+        assert_eq!(
+            source_table("select id\nfrom audit.log where id = 1").as_deref(),
+            Some("audit.log")
+        );
+        assert_eq!(source_table("SELECT * FROM a JOIN b ON a.id = b.id"), None);
+        assert_eq!(source_table("UPDATE t SET x = 1"), None);
+        assert_eq!(source_table("SELECT 1"), None);
+    }
+
+    #[test]
+    fn table_consoles_run_on_their_connection() {
+        let root = Path::new("/work/shop");
+        let conn = Connection {
+            id: "ddev:db".into(),
+            name: "db".into(),
+            source: "DDEV".into(),
+            kind: Kind::MariaDb,
+            via: Via::Host,
+            host: None,
+            port: None,
+            user: None,
+            password: None,
+            database: None,
+            path: None,
+        };
+        let table = Table {
+            schema: None,
+            name: "users".into(),
+            view: false,
+        };
+        let path = table_console_path(root, &conn, &table);
+        let connections = vec![conn.clone()];
+        assert_eq!(console_connection(root, &path, &connections), Some(&conn));
+        assert_eq!(
+            console_connection(root, &console_path(root, &conn), &connections),
+            Some(&conn)
+        );
+        assert_eq!(
+            console_connection(root, Path::new("/work/shop/q.sql"), &connections),
+            None
+        );
+    }
 
     #[test]
     fn statements_split_outside_quotes_comments_and_dollar_quotes() {
@@ -1414,6 +1605,7 @@ mod tests {
             project: Some("shop".into()),
             service: Some(service.into()),
             working_dir: Some(root.clone()),
+            links: Vec::new(),
         };
         let containers = vec![
             container("shop-mysql-1", "mysql:8", "mysql"),
@@ -1542,6 +1734,15 @@ mod tests {
                 ("note".into(), false, false),
                 ("extra".into(), false, true)
             ]
+        );
+        // Every table's columns, for completion.
+        assert_eq!(
+            schema(&conn).unwrap().table("T").map(|t| t.columns.clone()),
+            Some(vec![
+                ("id".to_string(), "INTEGER".to_string()),
+                ("note".into(), "TEXT".into()),
+                ("extra".into(), "TEXT".into())
+            ])
         );
         assert!(
             run(&conn, "SELECT * FROM missing")

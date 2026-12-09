@@ -36,17 +36,15 @@ actions!(terminal, [SendTab, SendShiftTab, Find, CloseFind]);
 /// Find takes Ctrl+Shift+F (Cmd+F on macOS): Ctrl+F stays with the shell
 /// (forward one character, fzf, a page down in less).
 pub fn init(cx: &mut App) {
-    let find = if cfg!(target_os = "macos") {
-        "cmd-f"
-    } else {
-        "ctrl-shift-f"
-    };
-    cx.bind_keys([
-        KeyBinding::new("tab", SendTab, Some("Terminal")),
-        KeyBinding::new("shift-tab", SendShiftTab, Some("Terminal")),
-        KeyBinding::new(find, Find, Some("Terminal")),
-        KeyBinding::new("escape", CloseFind, Some("TerminalFind > Input")),
-    ]);
+    crate::keymap::bind_built_in(
+        cx,
+        [
+            KeyBinding::new("tab", SendTab, Some("Terminal")),
+            KeyBinding::new("shift-tab", SendShiftTab, Some("Terminal")),
+            KeyBinding::new("ctrl-shift-f", Find, Some("Terminal")),
+            KeyBinding::new("escape", CloseFind, Some("TerminalFind > Input")),
+        ],
+    );
 }
 
 /// Lines a search looks through while the query is typed; Enter looks
@@ -344,39 +342,36 @@ impl TerminalView {
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
         type Run = fn(&mut TerminalView, &mut Window, &mut Context<TerminalView>);
-        let item = |label: &'static str, run: Run| {
+        let item = |label: &str, run: Run| {
             let view = view.clone();
-            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            PopupMenuItem::new(label.to_string()).on_click(move |_, window, cx| {
                 _ = view.update(cx, |view, cx| run(view, window, cx));
             })
         };
         let has_selection = view
             .upgrade()
             .is_some_and(|view| view.read(cx).has_selection());
-        let find = if cfg!(target_os = "macos") {
-            "Find…   Cmd+F"
+        let (copy, paste) = if cfg!(target_os = "macos") {
+            ("Copy   Cmd+C", "Paste   Cmd+V")
+        } else if cfg!(target_os = "windows") {
+            ("Copy   Ctrl+C", "Paste   Ctrl+V")
         } else {
-            "Find…   Ctrl+Shift+F"
+            ("Copy   Ctrl+Shift+C", "Paste   Ctrl+Shift+V")
         };
-        menu.item(
-            item("Copy   Ctrl+Shift+C", |view, _, cx| view.copy_selection(cx))
-                .disabled(!has_selection),
-        )
-        .item(item("Paste   Ctrl+Shift+V", |view, _, cx| {
-            view.paste_clipboard(cx)
-        }))
-        .item(item("Select All", |view, _, cx| view.select_all(cx)))
-        .separator()
-        .item(item(find, |view, window, cx| view.open_find(window, cx)))
-        .item(item("Clear Buffer", |view, _, cx| view.clear(cx)))
-        .separator()
-        .item(item("Rename Tab…", |_, _, cx| {
-            cx.emit(TerminalEvent::RenameTab)
-        }))
-        .item(item("New Tab", |_, _, cx| cx.emit(TerminalEvent::NewTab)))
-        .item(item("Close Tab   Ctrl+F4", |_, _, cx| {
-            cx.emit(TerminalEvent::CloseTab)
-        }))
+        let find = crate::shortcuts::menu_label("Find…", &Find, cx);
+        let close = crate::shortcuts::menu_label("Close Tab", &super::panel::CloseTerminalTab, cx);
+        menu.item(item(copy, |view, _, cx| view.copy_selection(cx)).disabled(!has_selection))
+            .item(item(paste, |view, _, cx| view.paste_clipboard(cx)))
+            .item(item("Select All", |view, _, cx| view.select_all(cx)))
+            .separator()
+            .item(item(&find, |view, window, cx| view.open_find(window, cx)))
+            .item(item("Clear Buffer", |view, _, cx| view.clear(cx)))
+            .separator()
+            .item(item("Rename Tab…", |_, _, cx| {
+                cx.emit(TerminalEvent::RenameTab)
+            }))
+            .item(item("New Tab", |_, _, cx| cx.emit(TerminalEvent::NewTab)))
+            .item(item(&close, |_, _, cx| cx.emit(TerminalEvent::CloseTab)))
     }
 
     fn handle_events(&mut self, events: Vec<TermEvent>, cx: &mut Context<Self>) {
@@ -485,6 +480,25 @@ impl TerminalView {
         let keystroke = &event.keystroke;
         let mods = &keystroke.modifiers;
 
+        // Copy and paste with Cmd on macOS, as in Terminal and iTerm2; Ctrl
+        // stays with the program in the terminal there.
+        if cfg!(target_os = "macos") && mods.platform && !mods.control && !mods.shift && !mods.alt {
+            match keystroke.key.as_str() {
+                "c" => {
+                    if self.has_selection() {
+                        self.copy_selection(cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "v" => {
+                    self.paste_clipboard(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
         // Copy and paste with Ctrl+Shift, as in Linux terminals.
         if mods.control && mods.shift && !mods.alt {
             match keystroke.key.as_str() {
@@ -520,6 +534,17 @@ impl TerminalView {
                 cx.notify();
                 return;
             }
+        }
+        // Ctrl+V pastes on Windows, as in Windows Terminal.
+        if cfg!(target_os = "windows")
+            && mods.control
+            && !mods.shift
+            && !mods.alt
+            && keystroke.key == "v"
+        {
+            self.paste_clipboard(cx);
+            cx.stop_propagation();
+            return;
         }
         // Ctrl+C copies when there is a selection, and interrupts otherwise.
         if mods.control && !mods.shift && !mods.alt && keystroke.key == "c" && self.has_selection()
