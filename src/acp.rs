@@ -249,7 +249,7 @@ impl Connection {
                 command.env("PATH", joined);
             }
         }
-        no_console_window(&mut command);
+        crate::platform::no_console_window(&mut command);
         let mut child = command
             .spawn()
             .with_context(|| format!("starting {}", agent.command))?;
@@ -413,16 +413,6 @@ impl Drop for Connection {
         self.stop();
     }
 }
-
-#[cfg(windows)]
-fn no_console_window(command: &mut Command) {
-    use std::os::windows::process::CommandExt as _;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    command.creation_flags(CREATE_NO_WINDOW);
-}
-
-#[cfg(not(windows))]
-fn no_console_window(_: &mut Command) {}
 
 fn dispatch(
     message: Value,

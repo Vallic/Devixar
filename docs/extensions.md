@@ -2,9 +2,12 @@
 
 An extension is a folder in `~/.config/devixar/extensions/` with an
 `extension.toml`. It can add or extend languages (same format as
-[`assets/languages.toml`](../assets/languages.toml)), and add tasks and
-docsets. Restart to load changes. The Settings window lists the loaded
-extensions.
+[`assets/languages.toml`](../assets/languages.toml)), add tasks and
+docsets, run commands when files are opened, edited or saved
+([hooks](#hooks)), and show a command's output in the status bar
+([status bar items](#status-bar-items)). Restart to load changes. Settings
+→ Extensions lists the loaded extensions. A folder can also be a link to
+one kept elsewhere, such as a git clone.
 
 ```toml
 name = "laravel"
@@ -52,3 +55,109 @@ the extension sets them. A `[[task]]` takes the same fields as in
 A new language needs a tree-sitter grammar the editor knows; without one it
 still gets tasks, a language server and docs, just no highlighting.
 Extensions that run code (WASM) are planned.
+
+## Hooks
+
+A `[[hook]]` runs a command when something happens to a file in the
+editor:
+
+| Event | When |
+| --- | --- |
+| `open` | The file is opened in a tab. |
+| `focus` | It becomes the file you are in: another tab, the other side of a split, or back to the window from another app. |
+| `edit` | You change its text (reloading it from disk is not an edit). |
+| `caret` | The caret moves in it. |
+| `save` | It is saved, by hand or by autosave. |
+
+```toml
+[[hook]]
+on = ["open", "focus", "edit", "caret"]
+throttle = "2m"
+command = "my-tracker --file {file} --line {line} --project {project}"
+```
+
+`throttle` (`"30s"`, `"2m"`, `"1h"` or seconds) keeps it from running again
+for the same file within that time; another file runs it at once. Without
+one it runs on every event, except while its last run has not ended yet.
+
+## Status bar items
+
+A `[[status]]` runs a command at start and then every so often, and shows
+the first line of its output on the right of the status bar. Empty output
+shows nothing.
+
+```toml
+[[status]]
+command = "my-tracker --today"
+every = "5m"                         # at least 10 seconds; 5 minutes by default
+url = "https://example.com/dashboard" # opened on a click (optional)
+tooltip = "Time today"                # the extension's name by default
+```
+
+## Commands
+
+Hook and status commands run in the background, in the project folder,
+without a shell: the command is split into words (quotes group them), and
+the placeholders are filled in each word after, so a path with spaces
+stays one argument.
+
+| Placeholder | Is |
+| --- | --- |
+| `{file}` | The file's path (hooks only). |
+| `{line}`, `{column}` | The caret's line and column, from 1 (hooks only). |
+| `{lines}` | The number of lines in the file (hooks only). |
+| `{language}` | The language's id, such as `php` or `rust` (hooks only). |
+| `{event}` | The event, such as `save` (hooks only). |
+| `{root}`, `{project}` | The project folder, and its name. |
+| `{version}` | Devixar's version. |
+
+The program is looked for on `PATH` and in the usual per-user folders, as
+language servers are. `~/bin/tool` is in your home folder, and
+`./tool` in the extension's own folder, so an extension can bring a script
+of its own. A command that does not finish in 30 seconds is ended.
+
+A command that fails (not found, or ending with an error) is written to
+the log, and the first failure of each hook or status item shows as a
+notification with the end of its error output and the extension's `help`:
+
+```toml
+help = "Install my-tracker first: https://example.com/install"
+```
+
+## Example: WakaTime
+
+[WakaTime](https://wakatime.com) tracks coding time from heartbeats its
+`wakatime-cli` sends, the way its editor plugins call it. The
+[devixar-wakatime](https://github.com/valicm/devixar-wakatime) extension
+does it with two hooks and a status bar item; clone it into the
+extensions folder as `wakatime`:
+
+```sh
+git clone https://github.com/valicm/devixar-wakatime ~/.config/devixar/extensions/wakatime
+```
+
+It needs `wakatime-cli` (WakaTime's plugins put it in `~/.wakatime/`, where
+Devixar looks too) and your API key in `~/.wakatime.cfg`. Its
+`extension.toml`, shortened:
+
+```toml
+name = "wakatime"
+description = "Coding time on WakaTime"
+help = "Install wakatime-cli and put your API key in ~/.wakatime.cfg."
+
+[[hook]]
+on = ["open", "focus", "edit", "caret"]
+throttle = "2m"
+command = "wakatime-cli --entity {file} --lineno {line} --cursorpos {column} --lines-in-file {lines} --alternate-project {project} --plugin 'devixar/{version} devixar-wakatime/0.1.0'"
+
+[[hook]]
+on = ["save"]
+throttle = "2m"
+command = "wakatime-cli --write --entity {file} --lineno {line} --cursorpos {column} --lines-in-file {lines} --alternate-project {project} --plugin 'devixar/{version} devixar-wakatime/0.1.0'"
+
+[[status]]
+command = "wakatime-cli --today --today-hide-categories true"
+every = "5m"
+url = "https://wakatime.com/dashboard"
+tooltip = "WakaTime: coding time today"
+```

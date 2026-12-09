@@ -24,7 +24,7 @@
 | [Themes](themes.md) | Light and dark, syntax color schemes, fonts, your own themes |
 | [Code style](code-style.md) | Indentation, formatters and presets, `.editorconfig`, Reformat |
 | [Importing projects and settings](import.md) | Bringing projects, settings, code style and shortcuts over from JetBrains IDEs and VS Code |
-| [Extensions](extensions.md) | Languages, language servers, docsets and tasks from TOML files |
+| [Extensions](extensions.md) | Languages, language servers, docsets, tasks, hooks and status bar items from TOML files |
 
 ## Contributing
 

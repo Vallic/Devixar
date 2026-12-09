@@ -447,6 +447,8 @@ pub fn which(command: &str) -> Option<std::path::PathBuf> {
             ".kimi-code/bin",
             ".opencode/bin",
             ".amp/bin",
+            // wakatime-cli, as WakaTime's editor plugins install it.
+            ".wakatime",
         ] {
             dirs.push(home.join(extra));
         }

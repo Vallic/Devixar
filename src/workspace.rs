@@ -181,6 +181,7 @@ pub fn init(cx: &mut App) {
 }
 
 mod agent;
+mod hooks;
 mod ide;
 
 type MenuAction = Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
@@ -236,6 +237,11 @@ pub struct Workspace {
     /// When saves after typing pauses last went to the local history, per
     /// file: those record at most every few minutes.
     idle_history: std::collections::HashMap<PathBuf, Instant>,
+    /// The extensions' hooks, and when each last ran.
+    hooks: crate::hooks::Hooks,
+    /// The extensions' status bar items, and the tasks that run them.
+    status_items: Vec<hooks::StatusItem>,
+    status_tasks: Vec<Task<()>>,
     lsp: Entity<LspStore>,
     /// Runs out when the window has been in the background for long enough
     /// to stop its language servers.
@@ -629,6 +635,7 @@ impl Workspace {
                 // Back from the terminal or another app: git may have moved on.
                 if window.is_window_active() {
                     this.refresh_git(cx);
+                    this.fire_hooks(crate::hooks::Event::Focus, None, cx);
                 } else {
                     // Nobody is looking: the moment to tidy up.
                     crate::memory::hand_back_soon(cx);
@@ -708,6 +715,9 @@ impl Workspace {
             },
         ));
         subscriptions.push(cx.observe_global_in::<Settings>(window, Self::apply_settings));
+        subscriptions.push(
+            cx.observe_global_in::<crate::extensions::Extensions>(window, Self::extensions_changed),
+        );
 
         let mut this = Self {
             root: root.clone(),
@@ -724,6 +734,9 @@ impl Workspace {
             containers,
             frameworks: Vec::new(),
             idle_history: Default::default(),
+            hooks: crate::hooks::Hooks::new(&crate::extensions::Extensions::global(cx).hooks),
+            status_items: Vec::new(),
+            status_tasks: Vec::new(),
             lsp,
             idle_servers: Task::ready(()),
             git_panel,
@@ -759,6 +772,8 @@ impl Workspace {
             ide: Default::default(),
             _subscriptions: subscriptions,
         };
+
+        this.start_status_items(cx);
 
         // A window that opens behind others is idle from the start.
         cx.defer_in(window, |this, window, cx| {
@@ -2520,6 +2535,7 @@ impl Workspace {
     ) {
         match event {
             EditorPaneEvent::ActiveChanged => {
+                self.fire_hooks(crate::hooks::Event::Focus, None, cx);
                 self.active_changed(window, cx);
                 self.selection_changed(window, cx);
                 if Settings::global(cx).select_opened_file
@@ -2537,6 +2553,7 @@ impl Workspace {
             EditorPaneEvent::SaveAs(id) => self.save_as(*id, window, cx),
             EditorPaneEvent::Opened(id) => {
                 let id = *id;
+                self.fire_hooks(crate::hooks::Event::Open, Some(id), cx);
                 let editor = self.editor.clone();
                 self.lsp
                     .update(cx, |lsp, cx| lsp.did_open(&editor, id, window, cx));
@@ -2548,12 +2565,14 @@ impl Workspace {
             }
             EditorPaneEvent::Changed(id, edits) => {
                 let id = *id;
+                self.fire_hooks(crate::hooks::Event::Edit, Some(id), cx);
                 let editor = self.editor.clone();
                 self.lsp
                     .update(cx, |lsp, cx| lsp.did_change(&editor, id, edits, cx));
             }
             EditorPaneEvent::CaretMoved(id) => {
                 let id = *id;
+                self.fire_hooks(crate::hooks::Event::Caret, Some(id), cx);
                 let editor = self.editor.clone();
                 self.lsp
                     .update(cx, |lsp, cx| lsp.signature_help(&editor, id, false, cx));
@@ -2561,6 +2580,7 @@ impl Workspace {
             EditorPaneEvent::SelectionChanged => self.selection_changed(window, cx),
             EditorPaneEvent::Saved(id, kind) => {
                 let (id, kind) = (*id, *kind);
+                self.fire_hooks(crate::hooks::Event::Save, Some(id), cx);
                 let editor = self.editor.clone();
                 self.lsp.update(cx, |lsp, cx| lsp.did_save(&editor, id, cx));
                 if let Some(path) = self.tab_path(id, cx) {
@@ -5039,20 +5059,28 @@ impl Workspace {
         if !problems.is_empty() {
             window.push_notification(format!("File associations: {}", problems.join("; ")), cx);
         }
-        let retyped = self.editor.update(cx, |editor, cx| {
+        self.editor.update(cx, |editor, cx| {
             editor.apply_settings(&settings, window, cx);
-            editor.update_languages(cx)
         });
-        // Files whose language changed go to that language's server.
+        self.retype_files(window, cx);
+        self.project.update(cx, |project, cx| {
+            project.set_compact(settings.compact_folders, cx)
+        });
+        cx.notify();
+    }
+
+    /// The open files' languages again, after languages changed (file
+    /// associations, extensions): those whose language changed go to that
+    /// language's server.
+    fn retype_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let retyped = self
+            .editor
+            .update(cx, |editor, cx| editor.update_languages(cx));
         let editor = self.editor.clone();
         for id in retyped {
             self.lsp
                 .update(cx, |lsp, cx| lsp.did_open(&editor, id, window, cx));
         }
-        self.project.update(cx, |project, cx| {
-            project.set_compact(settings.compact_folders, cx)
-        });
-        cx.notify();
     }
 
     fn on_toggle_project(
@@ -6165,6 +6193,7 @@ impl Workspace {
                     )
                 });
         }
+        right = right.children(self.status_item_elements(cx));
         let update = match crate::update::Updater::status(cx) {
             crate::update::Status::Available(release) => {
                 Some(format!("Update to {}", release.version))

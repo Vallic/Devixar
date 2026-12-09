@@ -88,6 +88,19 @@ pub fn open(page: Page, workspace: WeakEntity<Workspace>, window: &mut Window, c
             }
         },
     );
+    let extension_source = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder("https://github.com/valicm/devixar-wakatime, or a folder")
+    });
+    let extension_busy = Rc::new(RefCell::new(None));
+    let extension_subscription = window.subscribe(&extension_source, cx, {
+        let (input, busy) = (extension_source.clone(), extension_busy.clone());
+        move |_, event: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                install_extension(&input, &busy, window, cx);
+            }
+        }
+    });
     let (fonts, font_subscriptions) = FontSelects::new(window, cx);
     // Filled before the first frame, but not from here: this runs inside an
     // update of the workspace, which `gather` reads.
@@ -131,6 +144,7 @@ pub fn open(page: Page, workspace: WeakEntity<Workspace>, window: &mut Window, c
         agent_subscription,
         ollama_subscription,
         docs_subscription,
+        extension_subscription,
         font_subscriptions,
         probed_subscription,
         probing,
@@ -140,6 +154,8 @@ pub fn open(page: Page, workspace: WeakEntity<Workspace>, window: &mut Window, c
         agent,
         ollama,
         docs_language,
+        extension_source,
+        extension_busy,
         fonts,
         probed,
     };
@@ -170,6 +186,10 @@ pub fn open(page: Page, workspace: WeakEntity<Workspace>, window: &mut Window, c
         dialog
             .title("Settings")
             .w(px(1000.))
+            // Enter in a text field adds what it holds (an agent, a file
+            // association, an extension to install); it does not close
+            // Settings, which has no OK. Escape does.
+            .on_ok(|_, _, _| false)
             .child(div().h(height).child(panel))
             .footer(footer(&workspace, &inputs.probed.borrow(), cx))
     });
@@ -246,6 +266,10 @@ struct Inputs {
     agent: Entity<InputState>,
     ollama: Entity<InputState>,
     docs_language: Entity<InputState>,
+    /// A git URL or folder to install an extension from.
+    extension_source: Entity<InputState>,
+    /// What is being done to extensions in the background, while it is.
+    extension_busy: Rc<RefCell<Option<String>>>,
     fonts: FontSelects,
     probed: Rc<RefCell<Probed>>,
 }
@@ -684,7 +708,7 @@ fn general_pages(workspace: &WeakEntity<Workspace>, inputs: &Inputs, cx: &App) -
         agents_page(&inputs.agent, &inputs.ollama, &probed),
         servers_page(workspace, &probed),
         docs_page(workspace, &inputs.docs_language, cx),
-        extensions_page(cx),
+        extensions_page(inputs, cx),
         keymap_page(workspace, &inputs.probed),
         import_page(&probed),
     ]
@@ -1995,20 +2019,37 @@ fn servers_page(workspace: &WeakEntity<Workspace>, probed: &Probed) -> SettingPa
                     .child(health_tag(health));
                 if let Some((server, command)) = install.clone() {
                     let workspace = workspace.clone();
-                    row = row.child(
-                        Button::new(SharedString::from(id.clone()))
-                            .label("Install")
-                            .outline()
-                            .small()
-                            .on_click(move |_, window, cx| {
-                                let action = crate::notifications::NoticeAction::Run {
-                                    name: format!("Install {server}"),
-                                    command: command.clone(),
-                                };
-                                _ = workspace
-                                    .update(cx, |ws, cx| ws.run_notice_action(action, window, cx));
-                            }),
-                    );
+                    let copied = command.clone();
+                    row = row
+                        .child(
+                            Button::new(SharedString::from(id.clone()))
+                                .label("Install")
+                                .outline()
+                                .small()
+                                .tooltip(format!("Runs {command} in a terminal tab"))
+                                .on_click(move |_, window, cx| {
+                                    let action = crate::notifications::NoticeAction::Run {
+                                        name: format!("Install {server}"),
+                                        command: command.clone(),
+                                    };
+                                    _ = workspace.update(cx, |ws, cx| {
+                                        ws.run_notice_action(action, window, cx)
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("{id}-copy")))
+                                .icon(IconName::Copy)
+                                .ghost()
+                                .small()
+                                .tooltip("Copy the install command, to run it yourself")
+                                .on_click(move |_, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copied.clone(),
+                                    ));
+                                    window.push_notification(format!("Copied: {copied}"), cx);
+                                }),
+                        );
                 }
                 row
             }),
@@ -2236,53 +2277,283 @@ fn docs_page(
             )
 }
 
-fn extensions_page(cx: &App) -> SettingPage {
+fn extensions_page(inputs: &Inputs, cx: &App) -> SettingPage {
     let loaded = crate::extensions::Extensions::global(cx).loaded.clone();
     let dir = crate::settings::extensions_dir();
-    let mut group = SettingGroup::new();
+    let busy = inputs.extension_busy.clone();
+    let install = SettingItem::new(
+        "Install an extension",
+        SettingField::render({
+            let (input, busy) = (inputs.extension_source.clone(), busy.clone());
+            move |_, _, cx| {
+                let note = busy.borrow().clone();
+                let add = (input.clone(), busy.clone());
+                gpui_kit::component::v_flex()
+                    .gap_1()
+                    .w(px(520.))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&input).small()))
+                            .child(
+                                Button::new("extension-install")
+                                    .label("Install")
+                                    .outline()
+                                    .small()
+                                    .disabled(note.is_some())
+                                    .on_click(move |_, window, cx| {
+                                        install_extension(&add.0, &add.1, window, cx)
+                                    }),
+                            ),
+                    )
+                    .when_some(note, |this, note| {
+                        this.child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(note),
+                        )
+                    })
+            }
+        }),
+    )
+    .layout(Axis::Vertical)
+    .description(
+        "A git repository is cloned into the extensions folder. A folder on this computer is linked: \
+         edit it there, then Reload below.",
+    );
+    let mut installed = section("Installed");
     if loaded.is_empty() {
-        group = group.item(
-            SettingItem::new("No extensions", SettingField::render(|_, _, _| div())).description(
-                "Add a folder with an extension.toml to the extensions folder, then restart.",
+        installed = installed.item(
+            SettingItem::new("No extensions yet", SettingField::render(|_, _, _| div())).description(
+                "Install one above, or put a folder with an extension.toml in the extensions folder.",
             ),
         );
     }
     for ext in loaded {
-        let failed = ext.error.is_some();
-        let mut description = ext.description.clone();
-        if let Some(err) = &ext.error {
-            description = format!("{description} Error: {err}");
+        let mut about: Vec<String> = Vec::new();
+        if !ext.description.is_empty() {
+            about.push(ext.description.clone());
         }
-        group = group.item(
+        let adds = ext.adds();
+        if !adds.is_empty() {
+            about.push(format!("Adds {adds}."));
+        }
+        about.push(match (&ext.origin, &ext.linked) {
+            (_, Some(target)) => format!("Linked to {}.", crate::projects::tilde(target)),
+            (Some(origin), None) => format!("From {origin}."),
+            (None, None) => format!("In {}.", crate::projects::tilde(&ext.path)),
+        });
+        if let Some(err) = &ext.error {
+            about.push(format!("Error: {err}"));
+        }
+        let busy = busy.clone();
+        installed = installed.item(
             SettingItem::new(
                 ext.name.clone(),
-                SettingField::render(move |_, _, _| {
-                    if failed {
-                        Tag::danger().outline().small().child("Error")
-                    } else {
-                        Tag::success().outline().small().child("Loaded")
-                    }
-                }),
+                SettingField::render(move |_, _, _| extension_controls(&ext, &busy)),
             )
-            .description(format!("{description} ({})", ext.path.display())),
+            .description(about.join(" ")),
         );
     }
     SettingPage::new("Extensions")
         .icon(IconName::Package)
-        .description("Extensions add languages, language servers, docsets and tasks.")
-        .group(group)
+        .description(
+            "Extensions add languages, language servers, docsets, tasks, hooks and status bar items. \
+             Changes apply at once.",
+        )
+        .group(SettingGroup::new().item(install))
+        .group(installed)
         .group(
             SettingGroup::new().item(
                 SettingItem::new(
                     "Extensions folder",
                     SettingField::render({
                         let dir = dir.clone();
-                        move |_, _, _| folder_button("extensions-folder", dir.clone())
+                        move |_, _, _| {
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("extensions-reload")
+                                        .label("Reload")
+                                        .outline()
+                                        .small()
+                                        .tooltip("Read the extensions again, after editing one")
+                                        .on_click(|_, window, cx| {
+                                            crate::extensions::reload(cx);
+                                            window.push_notification("Extensions reloaded.", cx);
+                                        }),
+                                )
+                                .child(folder_button("extensions-folder", dir.clone()))
+                        }
                     }),
                 )
                 .description(dir.display().to_string()),
             ),
         )
+}
+
+/// An installed extension's buttons: Update (a clone), Open Folder, Remove,
+/// and its switch.
+fn extension_controls(
+    ext: &crate::extensions::ExtensionInfo,
+    busy: &Rc<RefCell<Option<String>>>,
+) -> Div {
+    let id = |what: &str| SharedString::from(format!("extension-{what}-{}", ext.folder));
+    let working = busy.borrow().is_some();
+    h_flex()
+        .gap_1()
+        .items_center()
+        .when(ext.error.is_some(), |this| {
+            this.child(Tag::danger().outline().small().child("Error"))
+        })
+        .when(ext.updatable(), |this| {
+            let (path, name, busy) = (ext.path.clone(), ext.name.clone(), busy.clone());
+            this.child(
+                Button::new(id("update"))
+                    .icon(IconName::Download)
+                    .ghost()
+                    .small()
+                    .disabled(working)
+                    .tooltip("Update: git pull")
+                    .on_click(move |_, window, cx| {
+                        update_extension(&path, &name, &busy, window, cx)
+                    }),
+            )
+        })
+        .child({
+            let path = ext.path.clone();
+            Button::new(id("folder"))
+                .icon(IconName::FolderOpen)
+                .ghost()
+                .small()
+                .tooltip("Open Folder")
+                .on_click(move |_, _, cx| cx.open_with_system(&path))
+        })
+        .child({
+            let ext = ext.clone();
+            Button::new(id("remove"))
+                .icon(IconName::Trash)
+                .ghost()
+                .small()
+                .disabled(working)
+                .tooltip("Remove")
+                .on_click(move |_, window, cx| remove_extension(&ext, window, cx))
+        })
+        .child({
+            let folder = ext.folder.clone();
+            gpui_kit::component::switch::Switch::new(id("enabled"))
+                .checked(ext.enabled)
+                .disabled(ext.error.is_some())
+                .tooltip(if ext.enabled { "Turn off" } else { "Turn on" })
+                .on_click(move |enabled, window, cx| {
+                    if let Err(err) = crate::extensions::set_enabled(&folder, *enabled, cx) {
+                        window.push_notification(err, cx);
+                    }
+                })
+        })
+}
+
+fn install_extension(
+    input: &Entity<InputState>,
+    busy: &Rc<RefCell<Option<String>>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if busy.borrow().is_some() {
+        return;
+    }
+    let source = input.read(cx).value().trim().to_string();
+    if source.is_empty() {
+        window.push_notification("Paste a git URL or the path of a folder.", cx);
+        return;
+    }
+    *busy.borrow_mut() = Some(format!("Installing {source}…"));
+    let (input, busy) = (input.clone(), busy.clone());
+    window
+        .spawn(cx, async move |cx| {
+            let result = cx
+                .background_spawn(async move { crate::extensions::install(&source) })
+                .await;
+            _ = cx.update(|window, cx| {
+                *busy.borrow_mut() = None;
+                match result {
+                    Ok(name) => {
+                        input.update(cx, |input, cx| input.set_value("", window, cx));
+                        crate::extensions::reload(cx);
+                        window.push_notification(format!("Installed {name}."), cx);
+                    }
+                    Err(err) => window.push_notification(err, cx),
+                }
+                window.refresh();
+            });
+        })
+        .detach();
+    window.refresh();
+}
+
+fn update_extension(
+    path: &std::path::Path,
+    name: &str,
+    busy: &Rc<RefCell<Option<String>>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if busy.borrow().is_some() {
+        return;
+    }
+    *busy.borrow_mut() = Some(format!("Updating {name}…"));
+    let (path, name, busy) = (path.to_path_buf(), name.to_string(), busy.clone());
+    window
+        .spawn(cx, async move |cx| {
+            let result = cx
+                .background_spawn(async move { crate::extensions::update(&path) })
+                .await;
+            _ = cx.update(|window, cx| {
+                *busy.borrow_mut() = None;
+                match result {
+                    Ok(said) => {
+                        crate::extensions::reload(cx);
+                        window.push_notification(format!("{name}: {said}"), cx);
+                    }
+                    Err(err) => window.push_notification(format!("{name}: {err}"), cx),
+                }
+                window.refresh();
+            });
+        })
+        .detach();
+    window.refresh();
+}
+
+fn remove_extension(ext: &crate::extensions::ExtensionInfo, window: &mut Window, cx: &mut App) {
+    let title = format!("Remove the extension “{}”?", ext.name);
+    let description = match &ext.linked {
+        Some(target) => format!(
+            "Only the link goes: the folder it leads to, {}, stays.",
+            crate::projects::tilde(target)
+        ),
+        None => format!(
+            "Its folder, {}, is moved to the trash when possible.",
+            crate::projects::tilde(&ext.path)
+        ),
+    };
+    let ext = Rc::new(ext.clone());
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let ext = ext.clone();
+        alert
+            .title(title.clone())
+            .description(description.clone())
+            .confirm()
+            .ok_text("Remove")
+            .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+            .on_ok(move |_, window, cx| {
+                match crate::extensions::remove(&ext, cx) {
+                    Ok(()) => window.push_notification(format!("Removed {}.", ext.name), cx),
+                    Err(err) => window.push_notification(err, cx),
+                }
+                true
+            })
+    });
 }
 
 fn keymap_page(workspace: &WeakEntity<Workspace>, probed: &Rc<RefCell<Probed>>) -> SettingPage {

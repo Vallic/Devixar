@@ -37,6 +37,7 @@ mod git;
 mod git_panel;
 mod grammars;
 mod grid;
+mod hooks;
 mod import;
 mod instance;
 mod keymap;
@@ -222,7 +223,7 @@ fn main() {
         gpui_kit::init(cx);
 
         let settings = settings::Settings::load();
-        let extensions = extensions::Extensions::load();
+        let extensions = extensions::Extensions::load(&settings.disabled_extensions);
         let mut languages = languages::Languages::builtin();
         languages.extend(extensions.languages.clone());
         for problem in languages.set_associations(&settings.file_associations) {

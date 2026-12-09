@@ -18,6 +18,7 @@ gpui_kit::assets::icon_assets!(
         Container,
         Contrast,
         Database,
+        Download,
         FileArchive,
         FileBraces,
         FileCode,
@@ -54,6 +55,7 @@ gpui_kit::assets::icon_assets!(
         SquarePlay,
         Table,
         TextSearch,
+        Trash,
         Wrench,
         ZoomIn,
         ZoomOut

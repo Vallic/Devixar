@@ -9,6 +9,19 @@ does the app when it offers the update (docs/releasing.md).
 
 ## [Unreleased]
 
+### Added
+
+- Extension hooks and status bar items. An extension's `[[hook]]` runs a
+  command when a file is opened, focused, edited or saved, or its caret
+  moves, with the file, line and project filled in and an optional
+  throttle; a `[[status]]` item shows the first line of a command's output
+  in the status bar, run again every few minutes, with a link to open on a
+  click. A failing command is reported once, with the extension's `help`.
+  WakaTime is now an extension:
+  [devixar-wakatime](https://github.com/valicm/devixar-wakatime), cloned
+  into the extensions folder. `wakatime-cli` is found in `~/.wakatime/`,
+  where WakaTime installs it.
+
 ### Fixed
 
 - The Agent tool window did not list Claude Code (or Codex) unless Zed's
