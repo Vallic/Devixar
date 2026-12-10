@@ -41,7 +41,7 @@ impl Workspace {
                     std::fs::create_dir_all(dir)
                         .map_err(|err| format!("Could not create {}: {err}", dir.display()))?;
                 }
-                std::fs::write(path, text)
+                crate::safe_write::write(path, text)
                     .map_err(|err| format!("Could not write {}: {err}", path.display()))
             }
         }

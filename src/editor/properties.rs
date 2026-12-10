@@ -279,7 +279,7 @@ impl EditorPane {
         let written = new
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(new, bytes));
+            .and_then(|()| crate::safe_write::write(new, bytes));
         if let Err(err) = written {
             window.push_notification(format!("Could not save {}: {err}", new.display()), cx);
             return false;

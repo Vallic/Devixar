@@ -23,6 +23,7 @@ pub const KNOWN: &[(&str, &str, &str)] = &[
     ("Qwen Code", "qwen", "qwen"),
     ("Goose", "goose", "goose session"),
     ("Crush", "crush", "crush"),
+    ("Mistral Vibe", "vibe", "vibe"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

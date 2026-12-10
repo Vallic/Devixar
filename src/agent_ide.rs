@@ -286,7 +286,6 @@ impl Server {
     ) -> std::io::Result<(Self, smol::channel::Receiver<Incoming>)> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
-        listener.set_nonblocking(true)?;
         let token = new_token()?;
         remove_stale_locks(dir);
         let lock = dir.join(format!("{port}.lock"));
@@ -343,6 +342,7 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        wake_listener(self.port);
         _ = std::fs::remove_file(&self.lock);
     }
 }
@@ -444,6 +444,13 @@ fn process_runs(_pid: u32) -> bool {
     true
 }
 
+/// Ends the accept loop of the listener on `port`, which waits for a
+/// connection: this one, after which it sees its stop flag.
+pub(crate) fn wake_listener(port: u16) {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+}
+
 /// Takes connections until the window stops listening.
 fn accept(
     listener: TcpListener,
@@ -452,8 +459,11 @@ fn accept(
     clients: Arc<Clients>,
     stop: Arc<AtomicBool>,
 ) {
+    // Blocks until a connection comes: the server's drop makes one to end
+    // the loop, so that nothing wakes it up meanwhile.
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
+            Ok(_) if stop.load(Ordering::Relaxed) => break,
             Ok((stream, _)) => {
                 let client = next_client();
                 let (token, incoming, clients, stop) = (
@@ -469,7 +479,6 @@ fn accept(
                     log::warn!("Claude Code connection: {err}");
                 }
             }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => std::thread::sleep(POLL * 4),
             Err(err) => {
                 log::warn!("Claude Code connection: {err}");
                 std::thread::sleep(POLL * 4);
@@ -824,13 +833,39 @@ mod tests {
 
         // Gone: the lock file with it, and the connection.
         let lock = config.join("ide").join(format!("{}.lock", server.port()));
+        let port = server.port();
         drop(server);
         assert!(!lock.exists());
         assert!(matches!(
             incoming.recv_blocking(),
             Ok(Incoming::Disconnected(_))
         ));
+        // The listener, which waits without polling, was woken and closed.
+        assert!(stops_listening(port));
         _ = std::fs::remove_dir_all(&config);
+    }
+
+    /// Whether nothing listens on the port within a second, as the system
+    /// lists its sockets: a connection to find out would wake the listener
+    /// itself. True where the list is not at hand.
+    pub(crate) fn stops_listening(port: u16) -> bool {
+        let wanted = format!(":{port:04X} ");
+        (0..100).any(|_| {
+            let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
+                return true;
+            };
+            // Columns: sl, local address, remote address, state (0A: listen).
+            let listening = table.lines().skip(1).any(|line| {
+                let mut columns = line.split_whitespace().skip(1);
+                let local = columns.next().unwrap_or_default();
+                let state = columns.nth(1).unwrap_or_default();
+                format!("{local} ").ends_with(&wanted) && state == "0A"
+            });
+            if listening {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            !listening
+        })
     }
 
     /// A client request carrying `token`.

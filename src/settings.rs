@@ -306,7 +306,8 @@ impl Settings {
             }
         }
         table.remove(last);
-        std::fs::write(&path, doc.to_string()).map_err(|err| format!("{}: {err}", path.display()))
+        crate::safe_write::write(&path, doc.to_string())
+            .map_err(|err| format!("{}: {err}", path.display()))
     }
 
     /// Like `set`, with the key given as its parts, for keys that contain
@@ -316,7 +317,7 @@ impl Settings {
         let text =
             std::fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
         let out = set_toml_path(&text, parts, value.into())?;
-        std::fs::write(&path, out).map_err(|err| format!("{}: {err}", path.display()))
+        crate::safe_write::write(&path, out).map_err(|err| format!("{}: {err}", path.display()))
     }
 
     pub fn set(key: &str, value: impl Into<toml_edit::Value>) -> Result<(), String> {
@@ -324,7 +325,7 @@ impl Settings {
         let text =
             std::fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
         let out = set_toml_value(&text, key, value.into())?;
-        std::fs::write(&path, out).map_err(|err| format!("{}: {err}", path.display()))
+        crate::safe_write::write(&path, out).map_err(|err| format!("{}: {err}", path.display()))
     }
 
     /// Why the settings file cannot be read, if it cannot.
@@ -523,7 +524,7 @@ impl Session {
     pub fn save(&self) {
         let _ = std::fs::create_dir_all(data_dir());
         if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(Self::path(), text);
+            let _ = crate::safe_write::write(&Self::path(), text);
         }
     }
 

@@ -250,6 +250,10 @@ pub fn parse_languages(toml_text: &str) -> anyhow::Result<Vec<LanguageDef>> {
 #[derive(Clone, Default)]
 pub struct Languages {
     defs: Vec<Arc<LanguageDef>>,
+    /// Every definition's extensions as file name endings (`.blade.php`),
+    /// lower case, with the index of its definition: longest first, in the
+    /// definitions' order among those of one length.
+    suffixes: Vec<(String, usize)>,
     /// From the `file_associations` setting: (pattern, matcher, language id).
     associations: Vec<(String, globset::GlobMatcher, String)>,
 }
@@ -259,10 +263,30 @@ impl Global for Languages {}
 impl Languages {
     pub fn builtin() -> Self {
         let defs = parse_languages(BUILTIN).expect("assets/languages.toml is valid");
-        Self {
+        let mut languages = Self {
             defs: defs.into_iter().map(Arc::new).collect(),
+            suffixes: Vec::new(),
             associations: Vec::new(),
-        }
+        };
+        languages.index_suffixes();
+        languages
+    }
+
+    /// Fills `suffixes`, which `for_path` goes through for each file.
+    fn index_suffixes(&mut self) {
+        self.suffixes = self
+            .defs
+            .iter()
+            .enumerate()
+            .flat_map(|(ix, def)| {
+                def.extensions
+                    .iter()
+                    .map(move |ext| (format!(".{}", ext.to_ascii_lowercase()), ix))
+            })
+            .collect();
+        // Stable: among endings of one length, the first definition wins.
+        self.suffixes
+            .sort_by_key(|(suffix, _)| std::cmp::Reverse(suffix.len()));
     }
 
     /// Sets the user's file associations, pattern → language id. A pattern
@@ -310,6 +334,7 @@ impl Languages {
                 None => self.defs.push(Arc::new(def)),
             }
         }
+        self.index_suffixes();
     }
 
     pub fn all(&self) -> &[Arc<LanguageDef>] {
@@ -341,17 +366,12 @@ impl Languages {
         }
         let lower = file_name.to_ascii_lowercase();
         // Longest matching extension first, so `blade.php` beats `php`.
-        let mut best: Option<(&Arc<LanguageDef>, usize)> = None;
-        for def in &self.defs {
-            for ext in &def.extensions {
-                let suffix = format!(".{}", ext.to_ascii_lowercase());
-                if lower.ends_with(&suffix) && best.is_none_or(|(_, len)| suffix.len() > len) {
-                    best = Some((def, suffix.len()));
-                }
-            }
-        }
-        if let Some((def, _)) = best {
-            return Some(def.clone());
+        if let Some((_, ix)) = self
+            .suffixes
+            .iter()
+            .find(|(suffix, _)| lower.ends_with(suffix.as_str()))
+        {
+            return Some(self.defs[*ix].clone());
         }
         if lower.starts_with("dockerfile") {
             return self.get("dockerfile");

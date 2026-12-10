@@ -69,6 +69,12 @@ impl Package {
     }
 }
 
+/// Whether installing an update quits Devixar (the Windows installer
+/// replaces it while it is closed).
+pub fn install_quits() -> bool {
+    matches!(package(), Package::WindowsInstaller)
+}
+
 pub fn package() -> Package {
     // Found once: it cannot change while the app runs, the About page asks on
     // every frame it draws, and finding out may mean running `rpm`.

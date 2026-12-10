@@ -235,6 +235,16 @@ pub fn update_workspaces(
     }
 }
 
+/// Saves the modified files of every window, as before quitting: the names
+/// of those left unsaved, which quitting would lose.
+pub fn save_everything(current: &mut Window, cx: &mut App) -> Vec<String> {
+    let mut unsaved = Vec::new();
+    update_workspaces(current, cx, |workspace, window, cx| {
+        unsaved.extend(workspace.save_all(window, cx));
+    });
+    unsaved
+}
+
 /// Devixar's frontmost window, else its newest.
 fn front_window(cx: &App) -> Option<AnyWindowHandle> {
     let ours = entries(cx);

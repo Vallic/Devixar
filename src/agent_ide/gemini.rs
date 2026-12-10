@@ -76,7 +76,6 @@ impl Server {
     ) -> std::io::Result<(Self, smol::channel::Receiver<Incoming>)> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
-        listener.set_nonblocking(true)?;
         let token = new_token()?;
         std::fs::create_dir_all(dir)?;
         remove_stale_files(dir);
@@ -158,6 +157,7 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        super::wake_listener(self.port);
         _ = std::fs::remove_file(&self.file);
     }
 }
@@ -258,8 +258,11 @@ fn accept(
     sessions: Arc<Sessions>,
     stop: Arc<AtomicBool>,
 ) {
+    // Blocks until a connection comes: the server's drop makes one to end
+    // the loop, so that nothing wakes it up meanwhile.
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
+            Ok(_) if stop.load(Ordering::Relaxed) => break,
             Ok((stream, _)) => {
                 let (token, incoming, sessions, stop) = (
                     token.clone(),
@@ -274,7 +277,6 @@ fn accept(
                     log::warn!("Gemini CLI connection: {err}");
                 }
             }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => std::thread::sleep(POLL * 4),
             Err(err) => {
                 log::warn!("Gemini CLI connection: {err}");
                 std::thread::sleep(POLL * 4);
@@ -583,39 +585,27 @@ fn events(
         return respond(&mut stream, 404, &[], "");
     };
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n";
-    let mut open =
-        stream.write_all(head.as_bytes()).is_ok() && stream.set_read_timeout(Some(POLL)).is_ok();
+    let mut open = stream.write_all(head.as_bytes()).is_ok();
     if open {
         _ = incoming.send_blocking(Incoming::Connected);
     }
     let mut pinged = Instant::now();
-    let mut ignored = [0u8; 512];
     while open && !stop.load(Ordering::Relaxed) {
-        // Gemini CLI sends nothing on this connection: a read that ends
-        // means it closed it.
-        match stream.read(&mut ignored) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(_) => break,
-        }
-        loop {
-            match notes.try_recv() {
-                Ok(text) => {
-                    if !write_chunk(&mut stream, &format!("event: message\ndata: {text}\n\n")) {
-                        open = false;
-                        break;
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                // Its session ended, or a newer stream took over.
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    open = false;
-                    break;
-                }
+        // Waits for a message to send; between them, wakes only to see
+        // whether Gemini CLI went away or the window stopped listening.
+        match notes.recv_timeout(STREAM_CHECK) {
+            Ok(text) => {
+                open = write_chunk(&mut stream, &format!("event: message\ndata: {text}\n\n"));
+                continue;
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            // Its session ended, or a newer stream took over.
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        if open && pinged.elapsed() >= PING_EVERY {
+        if closed(&mut stream) {
+            break;
+        }
+        if pinged.elapsed() >= PING_EVERY {
             pinged = Instant::now();
             open = write_chunk(&mut stream, ": ping\n\n");
         }
@@ -633,6 +623,28 @@ fn events(
     if !replaced {
         _ = incoming.send_blocking(Incoming::Disconnected(client));
     }
+}
+
+/// How often an idle event stream looks whether it is still open.
+const STREAM_CHECK: Duration = Duration::from_millis(250);
+
+/// Whether Gemini CLI closed the event stream, which it sends nothing on:
+/// a read that does not wait, of what it would have sent all the same.
+fn closed(stream: &mut TcpStream) -> bool {
+    let mut ignored = [0u8; 512];
+    if stream.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let ended = loop {
+        match stream.read(&mut ignored) {
+            Ok(0) => break true,
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::WouldBlock => break false,
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(_) => break true,
+        }
+    };
+    ended || stream.set_nonblocking(false).is_err()
 }
 
 /// Writes `text` as one chunk of the stream; false once the other side is
@@ -843,6 +855,7 @@ mod tests {
 
         drop(server);
         assert!(!file.exists());
+        assert!(super::super::tests::stops_listening(port));
         _ = std::fs::remove_dir_all(&dir);
     }
 

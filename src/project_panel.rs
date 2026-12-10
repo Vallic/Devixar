@@ -498,19 +498,24 @@ impl ProjectPanel {
                     .filter(|e| !HIDDEN.iter().any(|h| e.file_name() == *h))
                     .map(|e| {
                         let path = e.path();
-                        // Follow symlinks to decide folder or file.
-                        let is_dir = path.is_dir();
+                        // The entry's type comes with the folder's listing;
+                        // only a link is followed to decide folder or file.
+                        let is_dir = match e.file_type() {
+                            Ok(kind) if kind.is_symlink() => path.is_dir(),
+                            Ok(kind) => kind.is_dir(),
+                            Err(_) => path.is_dir(),
+                        };
                         (path, is_dir)
                     })
                     .collect()
             })
             .unwrap_or_default();
-        children.sort_by(|(a, a_dir), (b, b_dir)| {
-            b_dir.cmp(a_dir).then_with(|| {
-                let a = a.file_name().map(|n| n.to_string_lossy().to_lowercase());
-                let b = b.file_name().map(|n| n.to_string_lossy().to_lowercase());
-                a.cmp(&b)
-            })
+        // Folders first, then by name, case ignored: each name lowered once.
+        children.sort_by_cached_key(|(path, is_dir)| {
+            (
+                !*is_dir,
+                path.file_name().map(|n| n.to_string_lossy().to_lowercase()),
+            )
         });
         self.children.insert(dir.to_path_buf(), children.clone());
         children
@@ -1080,7 +1085,7 @@ impl ProjectPanel {
                     if path.is_dir() { "folder" } else { "file" },
                     name(path)
                 ),
-                "It is moved to the trash when possible.".to_string(),
+                "It is moved to the trash.".to_string(),
             ),
             _ => {
                 let mut names: Vec<String> = paths.iter().take(5).map(|p| name(p)).collect();
@@ -1089,10 +1094,7 @@ impl ProjectPanel {
                 }
                 (
                     format!("Delete {} items?", paths.len()),
-                    format!(
-                        "{}. They are moved to the trash when possible.",
-                        names.join(", ")
-                    ),
+                    format!("{}. They are moved to the trash.", names.join(", ")),
                 )
             }
         };
@@ -1107,27 +1109,90 @@ impl ProjectPanel {
                 .ok_text("Delete")
                 .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
                 .on_ok(move |_, window, cx| {
-                    let mut errors = Vec::new();
+                    let mut kept = Vec::new();
                     for path in paths.iter() {
-                        if let Err(err) = delete_path(path) {
-                            errors.push(err);
+                        if let Err(err) = trash_path(path) {
+                            kept.push((path.clone(), err));
                         }
-                    }
-                    if let Some(err) = errors.first() {
-                        window.push_notification(err.clone(), cx);
                     }
                     let paths = paths.to_vec();
-                    _ = this.update(cx, |panel, cx| {
-                        panel.marked.clear();
-                        panel.cut.retain(|p| p.exists());
-                        panel.refresh_paths(&paths, cx);
-                        if let Some(first) = paths.first() {
-                            panel.after_change(first, cx);
-                        }
-                    });
+                    _ = this.update(cx, |panel, cx| panel.deleted(&paths, cx));
+                    if !kept.is_empty() {
+                        // Asked once this question has closed.
+                        let this = this.clone();
+                        window.defer(cx, move |window, cx| {
+                            _ = this.update(cx, |panel, cx| {
+                                panel.confirm_permanent_delete(kept, window, cx)
+                            });
+                        });
+                    }
                     true
                 })
         });
+    }
+
+    /// What could not go to the trash (none on its drive, say) may be
+    /// deleted for good instead: asked, as that cannot be undone.
+    fn confirm_permanent_delete(
+        &mut self,
+        kept: Vec<(PathBuf, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let names: Vec<String> = kept
+            .iter()
+            .take(5)
+            .map(|(p, _)| format!("“{}”", p.file_name().unwrap_or_default().to_string_lossy()))
+            .collect();
+        let more = kept.len().saturating_sub(names.len());
+        let title = if kept.len() == 1 {
+            "Delete it for good?".to_string()
+        } else {
+            format!("Delete {} items for good?", kept.len())
+        };
+        let description = format!(
+            "{}{} could not be moved to the trash: {}. Deleted now, {} cannot be brought back.",
+            names.join(", "),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            },
+            kept[0].1,
+            if kept.len() == 1 { "it" } else { "they" },
+        );
+        let this = cx.entity().downgrade();
+        let paths: std::rc::Rc<Vec<PathBuf>> =
+            std::rc::Rc::new(kept.into_iter().map(|(p, _)| p).collect());
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (paths, this) = (paths.clone(), this.clone());
+            alert
+                .title(title.clone())
+                .description(description.clone())
+                .confirm()
+                .ok_text("Delete for Good")
+                .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    let errors: Vec<String> = paths
+                        .iter()
+                        .filter_map(|path| delete_permanently(path).err())
+                        .collect();
+                    if let Some(err) = errors.first() {
+                        window.push_notification(err.clone(), cx);
+                    }
+                    _ = this.update(cx, |panel, cx| panel.deleted(&paths, cx));
+                    true
+                })
+        });
+    }
+
+    fn deleted(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        self.marked.clear();
+        self.cut.retain(|p| p.exists());
+        self.refresh_paths(paths, cx);
+        if let Some(first) = paths.first() {
+            self.after_change(first, cx);
+        }
     }
 
     fn after_change(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -1607,22 +1672,47 @@ fn load_gitignore(root: &Path) -> Gitignore {
     builder.build().unwrap_or_else(|_| Gitignore::empty())
 }
 
-pub(crate) fn delete_path(path: &Path) -> Result<(), String> {
-    // Prefer the trash so a mistake can be undone.
-    if let Ok(status) = std::process::Command::new("gio")
-        .arg("trash")
-        .arg(path)
-        .status()
-        && status.success()
+/// Moves `path` to the trash, where a mistake can be undone. A link goes,
+/// what it leads to stays.
+pub(crate) fn trash_path(path: &Path) -> Result<(), String> {
+    #[allow(unused_mut)]
+    let mut trash = trash::TrashContext::default();
+    // Through Finder it would ask for permission to control it, and take a
+    // second.
+    #[cfg(target_os = "macos")]
     {
-        return Ok(());
+        use trash::macos::{DeleteMethod, TrashContextExtMacos as _};
+        trash.set_delete_method(DeleteMethod::NsFileManager);
     }
-    let result = if path.is_dir() {
+    trash.delete(path).map_err(|err| trash_error(&err))
+}
+
+fn trash_error(err: &trash::Error) -> String {
+    match err {
+        trash::Error::Unknown { description } => description.clone(),
+        trash::Error::Os { description, .. } => description.clone(),
+        #[cfg(all(unix, not(target_os = "macos")))]
+        trash::Error::FileSystem { path, source } => format!("{}: {source}", path.display()),
+        other => other.to_string(),
+    }
+}
+
+/// Deletes `path` for good: no trash.
+pub(crate) fn delete_permanently(path: &Path) -> Result<(), String> {
+    // A link to a folder goes as a file: what it leads to stays.
+    let is_dir = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+    let result = if is_dir {
         std::fs::remove_dir_all(path)
     } else {
         std::fs::remove_file(path)
     };
     result.map_err(|e| format!("Could not delete {}: {e}", path.display()))
+}
+
+/// The trash, or where there is none, deleted for good: for what Devixar
+/// keeps itself (an extension's folder).
+pub(crate) fn delete_path(path: &Path) -> Result<(), String> {
+    trash_path(path).or_else(|_| delete_permanently(path))
 }
 
 /// `paths` without repeats and without those inside another of them.

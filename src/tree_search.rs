@@ -3,7 +3,7 @@
 //! (Replace in Files). File names are Go to File's job; a link hands the
 //! query over. The results stay while you open them one by one.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -206,6 +206,9 @@ impl TreeSearch {
         self.searching = true;
         cx.notify();
         self.search = cx.spawn(async move |this, cx| {
+            // A newer search drops this task, and the guard with it, which
+            // stops the walk below at its next file.
+            let (_guard, cancel) = search::CancelOnDrop::new();
             // Typing fast restarts the search; wait for a pause.
             cx.background_executor()
                 .timer(Duration::from_millis(220))
@@ -218,11 +221,11 @@ impl TreeSearch {
                     };
                     let mut lines = search::find_in_files(
                         &root,
-                        &root,
                         &regex,
                         LINE_LIMIT + 1,
                         options.include_ignored,
                         mask.as_ref(),
+                        &cancel,
                     );
                     let truncated = lines.len() > LINE_LIMIT;
                     lines.truncate(LINE_LIMIT);
@@ -247,7 +250,7 @@ impl TreeSearch {
         let Some(m) = self.hits.get(ix) else { return };
         self.selected = ix;
         cx.emit(TreeSearchEvent::Open {
-            path: self.root.join(&m.rel),
+            path: m.path.clone(),
             line: Some((m.line, m.column)),
         });
         cx.notify();
@@ -418,7 +421,8 @@ impl TreeSearch {
             .when(!selected, |row| row.hover(|s| s.bg(theme.list_hover)))
             .on_click(cx.listener(move |this, _, _, cx| this.open(ix, cx)));
         let m = &self.hits[ix];
-        let file = Path::new(&m.rel)
+        let file = m
+            .path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();

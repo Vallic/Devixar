@@ -1,6 +1,6 @@
 [package]
 name = "devixar"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "A fast, native code editor: project tree, code editor, multi-tab terminal, structure view, debugger, LSP and offline docs."
 license = "GPL-3.0-or-later"
@@ -67,6 +67,9 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 httparse = "1"
 getrandom = "0.3"
 ignore = "0.4"
+# Delete in the project tree moves to the trash: the Recycle Bin on Windows,
+# the Trash on macOS, the freedesktop.org trash on Linux and BSD.
+trash = { version = "5.4", default-features = false, features = ["coinit_apartmentthreaded", "freedesktop"] }
 log = "0.4"
 env_logger = "0.11"
 notify = "8"

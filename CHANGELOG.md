@@ -7,6 +7,75 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
+## [0.2.2] - 2026-12-09
+
+### Added
+
+- Mistral Vibe: in the Agent tool window when `vibe-acp` is installed, and
+  in the terminal's + menu as `vibe`.
+
+### Changed
+
+- Saving writes the new content beside the file and then puts it in the
+  file's place, so a crash, a full disk or a power cut leaves the old
+  content or the new one, never half a file. Permissions, symbolic links
+  and hard links stay as they were. Settings, Replace in Files and
+  agents' and language servers' edits save the same way.
+- Delete in the project tree moves to the trash on every system: the
+  Recycle Bin on Windows, the Trash on macOS, and on Linux without GNOME's
+  `gio` too. What cannot go to the trash is deleted for good only after a
+  second question.
+- Replace in Files saves nothing before you confirm. It counts the matches
+  of an open file in its tab, unsaved edits included, and leaves alone a
+  file that changed after the list was made, saying how many.
+- With `autosave = false`, tasks, git operations, Replace in Files and Open
+  in Browser no longer save every modified file first, as
+  docs/editor.md says.
+- Find in Files reads files on every core and skips a file with no match
+  after one pass over it: a search of a 130,000-file tree went from about
+  4 seconds to 0.2. Typing a new query stops the search for the old one,
+  which kept reading the whole project before. Results come in file order.
+- Go to File lists the project's files on every core too (0.6 seconds to
+  0.15 for the same tree), and Replace in Files counts only in files that
+  have a match.
+- The terminal no longer allocates for every cell each time it draws, the
+  project tree opens a folder without asking the system about each entry
+  again, and finding a file's language no longer builds a string for every
+  known extension.
+- The Claude Code, Gemini CLI and Xdebug listeners no longer wake up ten
+  times a second while nothing connects, and a Gemini CLI connection four
+  times a second instead of forty.
+- A Markdown, SVG or table preview follows typing once it pauses, rather
+  than copying and parsing the whole file on every key, and not at all
+  while it is hidden: it catches up when shown.
+
+### Fixed
+
+- Closing a tab, choosing Save, lost its edits when the save failed (a
+  character its encoding cannot write, a write error): the tab now stays
+  open, modified.
+- Closing the window, Close Project and Open Project lost the edits of
+  files that could not be saved. They now ask, naming the files.
+- Save All, and closing the window, overwrote a file that had changed on
+  disk while it had edits here, or created a deleted one again. Such a file
+  now waits for its banner's choice. Ctrl+S also checks the file on disk
+  first, before the watcher has said it changed.
+- Restart Now after an update saved only the window it was clicked in; it
+  saves every window, and does not restart while a file is left unsaved.
+  So does the Windows installer, which closes Devixar.
+- The formatter command (`formatter` in a code style) ran after a save
+  that failed, and its result replaced edits made while it ran.
+- Go to File and Find in Files opened the wrong file, or none, for a file
+  name that is not UTF-8. On Windows they showed `src\main.rs` as a file
+  name with no folder; `file:line` now also takes a name with a colon.
+- The first file added to a project with no files did not reach the
+  language servers.
+- Language servers and debug adapters that write `content-length` in lower
+  case were not understood; a language server's message that is not JSON
+  ended the connection.
+- Two Devixars started at the same moment could both run, the second
+  taking the first's place for later starts.
+
 ## [0.2.1] - 2026-12-09
 
 ### Added
@@ -632,7 +701,8 @@ The first release.
   app or the terminal, before tasks and git operations, and on closing a
   tab; it never overwrites a file changed on disk.
 
-[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/Vallic/Devixar/releases/tag/v0.2.2
 [0.2.1]: https://github.com/Vallic/Devixar/releases/tag/v0.2.1
 [0.2.0]: https://github.com/Vallic/Devixar/releases/tag/v0.2.0
 [0.1.6]: https://github.com/Vallic/Devixar/releases/tag/v0.1.6

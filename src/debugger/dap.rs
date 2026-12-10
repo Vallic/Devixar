@@ -36,8 +36,8 @@ pub fn read_message(input: &mut impl BufRead) -> io::Result<Option<Value>> {
             }
             continue;
         }
-        if let Some(value) = line.strip_prefix("Content-Length:") {
-            length = value.trim().parse::<usize>().ok();
+        if let Some(value) = crate::lsp::content_length(line) {
+            length = value;
         }
     }
     let mut body = vec![0; length.unwrap_or(0)];
