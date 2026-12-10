@@ -53,7 +53,15 @@ pub fn run(name: &str) -> Result<PathBuf> {
     let partial = dir.join(format!(".{file_name}.part"));
 
     println!("Downloading {url}");
+    // ureq has no timeouts by default: a server that stops answering would
+    // hang the download for good. These end only a stall, never a slow but
+    // steady download.
     let mut response = ureq::get(&url)
+        .config()
+        .timeout_connect(Some(std::time::Duration::from_secs(15)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
+        .timeout_per_read(Some(std::time::Duration::from_secs(60)))
+        .build()
         .header(
             "User-Agent",
             concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),

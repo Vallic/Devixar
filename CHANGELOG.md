@@ -7,6 +7,14 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
+## [Unreleased]
+
+### Fixed
+
+- Update checks, DevDocs and language server downloads could wait forever
+  on a server that stopped answering. They now give up after a stall: 15
+  seconds to connect, 30 for an answer, a minute without data.
+
 ## [0.2.2] - 2026-12-09
 
 ### Added
