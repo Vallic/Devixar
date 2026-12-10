@@ -275,6 +275,12 @@ const SHORTCUTS: &[(&str, &str, &str, &str)] = &[
     ("Tool Windows", "Git: Pull", "git-pull", "Ctrl+T"),
     (
         "Tool Windows",
+        "Git: Resolve Conflicts",
+        "git-resolve",
+        "Ctrl+Alt+Shift+M",
+    ),
+    (
+        "Tool Windows",
         "Problems Tool Window",
         "toggle-problems",
         "Alt+6",

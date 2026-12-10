@@ -7,6 +7,28 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
+## [0.2.3] - 2026-12-10
+
+### Added
+
+- Git: Resolve Conflicts has a shortcut, Ctrl+Alt+Shift+M, and can be bound
+  in keymap.toml (`git-resolve`). With no conflict in the open file it opens
+  the project's first conflicted file.
+- A conflicted file shows a bar above the editor with Resolve Conflicts… and
+  Mark Resolved.
+- The conflict resolver has a bar above the diff for the conflict in focus:
+  previous/next, Accept Current, Accept Incoming, Accept Both or Undo, and
+  All Current / All Incoming. Choosing a side moves on to the next open
+  conflict.
+
+### Fixed
+
+- The conflict resolver's Accept buttons sat at the right end of the rows,
+  past the longest line, out of sight in files with long lines.
+- Update checks, DevDocs and language server downloads could wait forever
+  on a server that stopped answering. They now give up after a stall: 15
+  seconds to connect, 30 for an answer, a minute without data.
+
 ## [0.2.2] - 2026-12-09
 
 ### Added
@@ -701,7 +723,8 @@ The first release.
   app or the terminal, before tasks and git operations, and on closing a
   tab; it never overwrites a file changed on disk.
 
-[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/Vallic/Devixar/releases/tag/v0.2.3
 [0.2.2]: https://github.com/Vallic/Devixar/releases/tag/v0.2.2
 [0.2.1]: https://github.com/Vallic/Devixar/releases/tag/v0.2.1
 [0.2.0]: https://github.com/Vallic/Devixar/releases/tag/v0.2.0

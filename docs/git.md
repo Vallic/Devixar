@@ -105,15 +105,23 @@ local_history_days = 3    # 0 turns local history off
 
 ## Merge conflicts
 
-Files with conflicts are listed first in the Git tool window (Alt+9). A
-click on one opens it side by side, one conflict at a time: Accept Current
-(your side, HEAD), Accept Incoming (theirs) or Accept Both, with Undo.
-**Apply and Mark Resolved** writes the result into the file (one Ctrl+Z
-takes it back) and runs `git add` on it. The ✓ beside a conflicted file
-marks it resolved as it is, after you edited it by hand. For the open file
-the same dialog is in the editor's right-click menu and in Find Action
-(Git: Resolve Conflicts…). During a rebase, "current" is the branch being
-rebased onto; the marker labels next to the buttons say which is which.
+Files with conflicts are listed first in the Git tool window (Alt+9), and an
+open one shows a bar above the editor: **Resolve Conflicts…** and **Mark
+Resolved**. **Git: Resolve Conflicts…** (Ctrl+Alt+Shift+M, also in the
+editor's right-click menu and Find Action) does the same for the open file,
+or, when it has no conflicts, for the first conflicted file of the project.
+
+The resolver shows the file with each conflict in place. The bar above it
+works on one conflict at a time: the arrows (or the conflict's own row) pick
+it, then Accept Current (your side, HEAD), Accept Incoming (theirs) or Accept
+Both; the bar then moves on to the next open conflict, and Undo takes a
+choice back. **All Current** and **All Incoming** decide every conflict at
+once. **Apply and Mark Resolved**, once every conflict has a side, writes the
+result into the file (one Ctrl+Z takes it back) and runs `git add` on it.
+**Mark Resolved** (or the ✓ beside the file in the Git window) adds the file
+as it is, after you edited it by hand. During a rebase, "current" is the
+branch being rebased onto; the marker labels on the buttons say which is
+which.
 
 ## Comparing
 

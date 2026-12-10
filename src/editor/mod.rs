@@ -180,6 +180,7 @@ pub fn init(cx: &mut App) {
             KeyBinding::new("alt-f5", NextChange, Some(TEXT)),
             KeyBinding::new("alt-shift-f5", PreviousChange, Some(TEXT)),
             KeyBinding::new("ctrl-alt-z", RollbackLines, Some(TEXT)),
+            KeyBinding::new("ctrl-alt-shift-m", ResolveConflicts, Some(NOT_TERMINAL)),
             KeyBinding::new("ctrl-shift-[", Collapse, Some(TEXT)),
             KeyBinding::new("ctrl-shift-]", Expand, Some(TEXT)),
             KeyBinding::new("ctrl-{", Collapse, Some(TEXT)),
@@ -517,6 +518,10 @@ pub enum EditorPaneEvent {
     CaretMoved(u64),
     /// The caret or the selection moved (for Claude Code, which follows it).
     SelectionChanged,
+    /// Resolve Conflicts was pressed in a conflicted file's banner.
+    ResolveConflicts(PathBuf),
+    /// Mark Resolved (git add) was pressed in a conflicted file's banner.
+    MarkResolved(PathBuf),
 }
 
 pub struct EditorPane {
@@ -2975,8 +2980,25 @@ impl EditorPane {
         }
     }
 
+    /// Files git lists as in conflict (an unfinished merge, rebase or
+    /// cherry-pick), in path order.
+    pub fn conflicted_files(&self) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = self
+            .git_states
+            .iter()
+            .filter(|(path, state)| **state == crate::git::FileState::Conflict && !path.is_dir())
+            .map(|(path, _)| path.clone())
+            .collect();
+        files.sort();
+        files
+    }
+
     fn render_banner(&self, tab: &EditorTab, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = cx.theme();
+        let merge_conflict = !tab.deleted
+            && !tab.conflict
+            && !tab.image_only
+            && self.git_states.get(&tab.path) == Some(&crate::git::FileState::Conflict);
         let (message, color) = if tab.deleted && tab.image_only {
             ("The image was deleted on disk.", theme.danger)
         } else if tab.image_only {
@@ -2990,6 +3012,11 @@ impl EditorPane {
             (
                 "The file changed on disk and has unsaved changes here.",
                 theme.warning,
+            )
+        } else if merge_conflict {
+            (
+                "This file has merge conflicts.",
+                crate::themes::extra(cx).git(crate::git::FileState::Conflict),
             )
         } else if tab.read_only {
             (
@@ -3011,6 +3038,29 @@ impl EditorPane {
                 .border_color(color.opacity(0.5))
                 .text_sm()
                 .child(div().flex_1().child(message))
+                .when(merge_conflict, |this| {
+                    let (resolve, resolved) = (tab.path.clone(), tab.path.clone());
+                    this.child(
+                        Button::new("resolve-conflicts")
+                            .label("Resolve Conflicts…")
+                            .primary()
+                            .xsmall()
+                            .tooltip("Choose a side for each conflict (Ctrl+Alt+Shift+M)")
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(EditorPaneEvent::ResolveConflicts(resolve.clone()))
+                            })),
+                    )
+                    .child(
+                        Button::new("mark-resolved")
+                            .label("Mark Resolved")
+                            .xsmall()
+                            .ghost()
+                            .tooltip("git add the file as it is now, after editing it by hand")
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(EditorPaneEvent::MarkResolved(resolved.clone()))
+                            })),
+                    )
+                })
                 .when(tab.conflict, |this| {
                     this.child(
                         Button::new("reload-from-disk")
