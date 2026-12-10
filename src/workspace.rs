@@ -1443,10 +1443,46 @@ impl Workspace {
     }
 
     /// Annotate with Git Blame. `line` is the 0-based line to show first.
+    /// Resolve Conflicts: the open file when it has conflict markers, else
+    /// the first file git lists as in conflict.
     fn resolve_active_conflicts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = self.text_tab(window, cx).map(|tab| tab.path.clone()) {
-            self.resolve_conflicts(path, window, cx);
+        let editor = self.editor.read(cx);
+        let active = editor
+            .active_tab()
+            .filter(|tab| !tab.image_only)
+            .map(|tab| (tab.path.clone(), tab.text(cx)));
+        let conflicted = editor.conflicted_files();
+        let path = match active {
+            Some((path, text))
+                if crate::diff_view::has_conflict_markers(&text) || conflicted.contains(&path) =>
+            {
+                Some(path)
+            }
+            active => conflicted
+                .into_iter()
+                .next()
+                .or(active.map(|(path, _)| path)),
+        };
+        match path {
+            Some(path) => self.resolve_conflicts(path, window, cx),
+            None => window.push_notification("No files with merge conflicts.", cx),
         }
+    }
+
+    /// Mark Resolved: saves the file and runs `git add` on it as it is.
+    fn mark_resolved(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            editor.autosave(crate::editor::SaveKind::Auto, window, cx)
+        });
+        let Some((top, repo_rel)) = Self::repo_path(&path) else {
+            return;
+        };
+        self.run_git(
+            "Marking as resolved",
+            move |_| git::stage(&top, &[repo_rel]),
+            window,
+            cx,
+        );
     }
 
     /// The merge conflicts of a file, side by side: a side (or both) for
@@ -2646,6 +2682,10 @@ impl Workspace {
                 self.breakpoints_changed(&path.clone(), cx)
             }
             EditorPaneEvent::FormatAndSave(id) => self.format_and_save(*id, window, cx),
+            EditorPaneEvent::ResolveConflicts(path) => {
+                self.resolve_conflicts(path.clone(), window, cx)
+            }
+            EditorPaneEvent::MarkResolved(path) => self.mark_resolved(path.clone(), window, cx),
             EditorPaneEvent::SaveAs(id) => self.save_as(*id, window, cx),
             EditorPaneEvent::Opened(id) => {
                 let id = *id;
@@ -7066,7 +7106,7 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("collapse-all", "Collapse All", ""),
     ("expand-all", "Expand All", ""),
     ("find", "Find in File", "Ctrl+F"),
-    ("git-resolve", "Git: Resolve Conflicts…", ""),
+    ("git-resolve", "Git: Resolve Conflicts…", "Ctrl+Alt+Shift+M"),
     ("compare-file", "Compare with File…", ""),
     ("compare-clipboard", "Compare with Clipboard", ""),
     ("paste-from-history", "Paste from History…", "Ctrl+Shift+V"),

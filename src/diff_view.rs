@@ -2,12 +2,18 @@
 //! for a commit, one file of it, a working-tree change, or a local history
 //! version.
 
+use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::diff::{Diff, DiffFile, DiffMode, DiffState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::diff::{
+    Diff, DiffConflictResolution, DiffFile, DiffLinePosition, DiffMode, DiffSide, DiffState,
+};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -125,12 +131,71 @@ pub fn open(title: impl Into<SharedString>, patch: &str, window: &mut Window, cx
     });
 }
 
+/// Whether `text` has a git conflict: a `<<<<<<<` line and a `>>>>>>>`
+/// line after it.
+pub fn has_conflict_markers(text: &str) -> bool {
+    let mut lines = text.lines();
+    lines.any(|line| line.starts_with("<<<<<<<")) && lines.any(|line| line.starts_with(">>>>>>>"))
+}
+
 /// What Apply does with the resolved text.
 pub type OnResolved = std::rc::Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+/// Scrolls to conflict `ix` with a couple of lines above it, so its
+/// "Current change" heading shows too.
+fn scroll_to_conflict(state: &Entity<DiffState>, rel: &str, ix: usize, cx: &mut App) {
+    state.update(cx, |state, cx| {
+        let Some(conflict) = state
+            .files()
+            .first()
+            .and_then(|file| file.conflicts().get(ix))
+        else {
+            return;
+        };
+        let start = conflict.lines().start;
+        let candidates = [
+            start.saturating_sub(2),
+            start.saturating_sub(1),
+            conflict.current_lines().start,
+            conflict.incoming_lines().start,
+        ];
+        if let Some(position) = candidates
+            .into_iter()
+            .filter(|line| *line >= 1)
+            .map(|line| DiffLinePosition::new(rel.to_string(), DiffSide::Modified, line))
+            .find(|position| state.has_line(position))
+        {
+            state.scroll_to_line(position, cx);
+        }
+    });
+}
+
+/// The first conflict after `from` (wrapping) that has no side chosen yet.
+fn next_unresolved(state: &DiffState, rel: &str, count: usize, from: usize) -> Option<usize> {
+    (1..=count)
+        .map(|step| (from + step) % count)
+        .find(|ix| state.conflict_resolution(rel, *ix).is_none())
+}
+
+/// A conflict marker's label, shortened: a commit hash to 7 characters.
+fn short_label(label: &str) -> String {
+    let label = label.trim();
+    if label.len() > 12 && label.chars().all(|c| c.is_ascii_hexdigit()) {
+        label[..7].to_string()
+    } else if label.chars().count() > 30 {
+        format!("{}…", label.chars().take(29).collect::<String>())
+    } else {
+        label.to_string()
+    }
+}
 
 /// A file with merge conflicts: each conflict gets Accept Current (yours),
 /// Accept Incoming (theirs) and Accept Both; Apply hands the resolved text
 /// to `on_apply`. False when the text has no conflict markers that read.
+///
+/// The commands are in a bar above the diff, for the conflict in focus: the
+/// diff's own ones sit at the right end of its rows, which are as wide as
+/// the longest line and so often out of sight.
 pub fn open_conflicts(
     rel: String,
     text: &str,
@@ -148,16 +213,160 @@ pub fn open_conflicts(
         None => file,
     };
     let state = cx.new(|cx| DiffState::new([file], cx));
+    scroll_to_conflict(&state, &rel, 0, cx);
+    // The conflict the bar's commands act on. Outside the dialog's builder,
+    // which runs every frame.
+    let current = Rc::new(Cell::new(0usize));
     let title: SharedString = format!(
         "Resolve {count} conflict{} in {rel}",
         if count == 1 { "" } else { "s" }
     )
     .into();
-    window.open_dialog(cx, move |dialog, window, _| {
+    window.open_dialog(cx, move |dialog, window, cx| {
         let viewport = window.viewport_size();
         let width = (viewport.width - px(80.)).max(px(480.));
-        let height = (viewport.height - px(260.)).max(px(240.));
+        let height = (viewport.height - px(300.)).max(px(240.));
         let diff = Diff::new(&state);
+        let ix = current.get().min(count - 1);
+        let (resolution, resolved, current_label, incoming_label) = {
+            let diff_state = state.read(cx);
+            let conflict = &diff_state.files()[0].conflicts()[ix];
+            let resolved = (0..count)
+                .filter(|ix| diff_state.conflict_resolution(&rel, *ix).is_some())
+                .count();
+            (
+                diff_state.conflict_resolution(&rel, ix),
+                resolved,
+                short_label(conflict.current_label()),
+                short_label(conflict.incoming_label()),
+            )
+        };
+        let theme = cx.theme();
+
+        let go = |id: &'static str, icon: IconName, tooltip: &'static str, step: isize| {
+            let (state, rel, current) = (state.clone(), rel.clone(), current.clone());
+            Button::new(id)
+                .icon(icon)
+                .ghost()
+                .small()
+                .tooltip(tooltip)
+                .disabled(count < 2)
+                .on_click(move |_, _, cx| {
+                    let ix = (current.get() as isize + step).rem_euclid(count as isize) as usize;
+                    current.set(ix);
+                    scroll_to_conflict(&state, &rel, ix, cx);
+                })
+        };
+        // Chooses a side for the conflict in focus, then moves on to the next
+        // one still open.
+        let choose = |id: &'static str,
+                      label: String,
+                      side: Option<DiffConflictResolution>,
+                      primary: bool| {
+            let (state, rel, current) = (state.clone(), rel.clone(), current.clone());
+            Button::new(id)
+                .label(label)
+                .small()
+                .when_else(primary, |b| b.primary(), |b| b.outline())
+                .on_click(move |_, _, cx| {
+                    let ix = current.get();
+                    state.update(cx, |state, cx| state.resolve_conflict(&rel, ix, side, cx));
+                    if side.is_some()
+                        && let Some(next) = next_unresolved(state.read(cx), &rel, count, ix)
+                    {
+                        current.set(next);
+                        scroll_to_conflict(&state, &rel, next, cx);
+                    }
+                })
+        };
+        // The same side for every conflict at once.
+        let choose_all = |id: &'static str, label: &'static str, side: DiffConflictResolution| {
+            let (state, rel) = (state.clone(), rel.clone());
+            Button::new(id)
+                .label(label)
+                .small()
+                .ghost()
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |state, cx| {
+                        for ix in 0..count {
+                            state.resolve_conflict(&rel, ix, Some(side), cx);
+                        }
+                    })
+                })
+        };
+
+        let mut bar = h_flex()
+            .w_full()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(theme.muted.opacity(0.5))
+            .child(go(
+                "conflict-prev",
+                IconName::ArrowUp,
+                "Previous conflict",
+                -1,
+            ))
+            .child(go("conflict-next", IconName::ArrowDown, "Next conflict", 1))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(format!("Conflict {} of {count}", ix + 1)),
+            )
+            .child(div().w(px(8.)));
+        bar = match resolution {
+            Some(side) => {
+                let chosen = match side {
+                    DiffConflictResolution::Current => "Current change accepted",
+                    DiffConflictResolution::Incoming => "Incoming change accepted",
+                    _ => "Both changes accepted",
+                };
+                bar.child(div().text_sm().text_color(theme.success).child(chosen))
+                    .child(choose("conflict-undo", "Undo".into(), None, false))
+            }
+            None => bar
+                .child(choose(
+                    "conflict-current",
+                    format!("Accept Current ({current_label})"),
+                    Some(DiffConflictResolution::Current),
+                    true,
+                ))
+                .child(choose(
+                    "conflict-incoming",
+                    format!("Accept Incoming ({incoming_label})"),
+                    Some(DiffConflictResolution::Incoming),
+                    true,
+                ))
+                .child(choose(
+                    "conflict-both",
+                    "Accept Both".into(),
+                    Some(DiffConflictResolution::Both),
+                    false,
+                )),
+        };
+        let bar = bar
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("{resolved} of {count} resolved")),
+            )
+            .when(count > 1, |bar| {
+                bar.child(choose_all(
+                    "conflicts-all-current",
+                    "All Current",
+                    DiffConflictResolution::Current,
+                ))
+                .child(choose_all(
+                    "conflicts-all-incoming",
+                    "All Incoming",
+                    DiffConflictResolution::Incoming,
+                ))
+            });
+
         let (state, rel, on_apply) = (state.clone(), rel.clone(), on_apply.clone());
         // A plain dialog draws no buttons of its own.
         let buttons = h_flex()
@@ -174,6 +383,12 @@ pub fn open_conflicts(
                     .label("Apply and Mark Resolved")
                     .primary()
                     .small()
+                    .disabled(resolved < count)
+                    .tooltip(if resolved < count {
+                        "Choose a side for every conflict first"
+                    } else {
+                        "Write the result into the file and git add it"
+                    })
                     .on_click(
                         move |_, window, cx| match state.read(cx).resolved_text(&rel) {
                             Some(text) => {
@@ -192,6 +407,7 @@ pub fn open_conflicts(
             .child(
                 v_flex()
                     .gap_2()
+                    .child(bar)
                     .child(div().h(height).child(diff))
                     .child(buttons),
             )
@@ -203,7 +419,26 @@ pub fn open_conflicts(
 mod tests {
     use gpui_kit::component::diff::DiffFile;
 
-    use super::patch_of;
+    use super::{has_conflict_markers, patch_of, short_label};
+
+    #[test]
+    fn finds_conflict_markers() {
+        assert!(has_conflict_markers(
+            "a\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> b\n"
+        ));
+        assert!(!has_conflict_markers(">>>>>>> b\n<<<<<<< HEAD\n"));
+        assert!(!has_conflict_markers("plain\n"));
+    }
+
+    #[test]
+    fn shortens_marker_labels() {
+        assert_eq!(
+            short_label("1feea95a9fe7844957b56dc38907ca1014710440"),
+            "1feea95"
+        );
+        assert_eq!(short_label("HEAD"), "HEAD");
+        assert_eq!(short_label(""), "");
+    }
 
     #[test]
     fn reads_conflict_markers() {
