@@ -140,6 +140,11 @@ pub struct Settings {
     /// Codex through their ACP adapters, are listed without this; one here
     /// with the same name replaces it.
     pub acp_agents: std::collections::BTreeMap<String, String>,
+    /// Git servers whose name does not say what they are, host = "github",
+    /// "gitlab" or "gitea", for links to their pages: `"git.example.com" =
+    /// "gitlab"`. A web address after it, when the pages are elsewhere (an
+    /// SSH alias): `"github-work" = "github https://github.com"`.
+    pub git_hosts: std::collections::BTreeMap<String, String>,
     /// The agent the Agent tool window starts: the one picked there last.
     pub acp_agent: String,
     /// Extensions turned off in Settings → Extensions, by folder name.
@@ -218,6 +223,7 @@ impl Default for Settings {
             dlv_path: String::new(),
             agents: Default::default(),
             acp_agents: Default::default(),
+            git_hosts: Default::default(),
             acp_agent: String::new(),
             disabled_extensions: Vec::new(),
             ollama_models_in_menu: true,

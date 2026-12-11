@@ -479,8 +479,8 @@ impl Render for TerminalPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
         let ids: Rc<Vec<u64>> = Rc::new(self.tabs.iter().map(|tab| tab.id).collect());
-        // The editor's tabs, a size up: told apart at a glance, the names
-        // readable, the close button not next to the name.
+        // The size the editor's tabs have too: the names readable, the
+        // close button not next to the name.
         let mut bar = TabBar::new("terminal-tabs")
             .selected_index(self.active)
             .context_menu({

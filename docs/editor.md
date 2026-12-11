@@ -99,7 +99,9 @@ All and Expand All are in Find Action.
 
 **Long lines.** Markdown and plain text files wrap at the editor's width;
 code does not. Settings → Editor → Soft wrap changes that to all files or
-none, and Find Action → Soft Wrap in This Tab switches the open tab.
+none, and Find Action → Soft Wrap in This Tab switches the open tab. A file
+with a line longer than 64 KB (minified code, JSON on one line) always
+wraps: unwrapped, a line that long would make the editor slow.
 
 **Problems.** F2 goes to the next error in the file and Shift+F2 to the
 previous one (to warnings when there are no errors). The status bar counts
@@ -396,6 +398,18 @@ task passes. Short confirmations still pop up and fade.
 - A file opens again where it was left: the caret and scroll position are
   remembered for the last 60 files of a project. Two open files of the
   same name show their folders in the tab.
+- **Large files.** Files up to 8 MB open for editing. Larger ones, up to
+  256 MB, open read-only, without highlighting, folding, Structure or Git
+  marks; their lines longer than 4,096 characters are shown broken into
+  rows.
+- **Very large files**, over 256 MB (logs, database dumps), are shown a
+  page of 8 MB at a time, read-only. The bar above the text says where the
+  page is in the file; First, Previous, Next and Last move between pages,
+  and a click on the strip under them goes to that point of the file.
+  Previous Page and Next Page of Large File are in Find Action, for a
+  shortcut in keymap.toml (`previous-page`, `next-page`). Find searches the
+  page shown, and line numbers count from the page's first line. When the
+  file grows, as a log does, the page is read again.
 
 ## Saving and reloading
 

@@ -59,6 +59,9 @@ ollama_hosts = []         # Ollama on other computers, see ai-agents.md
 [agents]                  # your own coding agents, see ai-agents.md
 "Aider (local)" = "aider --model ollama_chat/qwen3"
 
+[git_hosts]               # Git servers by kind, for links to them, see git.md
+"git.example.com" = "gitlab"
+
 [file_associations]       # like VS Code's files.associations
 "*.tpl" = "html"
 "Jenkinsfile" = "kotlin"

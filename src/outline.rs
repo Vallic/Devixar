@@ -342,6 +342,12 @@ struct Compiled {
 static CACHE: LazyLock<Mutex<HashMap<String, Option<Arc<Compiled>>>>> =
     LazyLock::new(Default::default);
 
+/// Whether files of `grammar` have an outline: without one, their text is
+/// not worth copying to look.
+pub fn has_outline(grammar: &str) -> bool {
+    query_source(grammar).is_some()
+}
+
 fn compiled(grammar: &str) -> Option<Arc<Compiled>> {
     let mut cache = CACHE.lock().unwrap();
     cache

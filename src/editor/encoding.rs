@@ -90,6 +90,21 @@ impl FileEncoding {
         self.encoding == UTF_8 && self.bom
     }
 
+    /// The bytes a line ends with in this encoding: "\n".
+    pub fn newline(&self) -> &'static [u8] {
+        if self.encoding == UTF_16LE {
+            &[0x0A, 0x00]
+        } else if self.encoding == UTF_16BE {
+            &[0x00, 0x0A]
+        } else {
+            b"\n"
+        }
+    }
+
+    pub fn is_utf8(&self) -> bool {
+        self.encoding == UTF_8
+    }
+
     /// Two bytes a character: zero bytes are text in it.
     pub fn is_wide(&self) -> bool {
         self.encoding == UTF_16LE || self.encoding == UTF_16BE

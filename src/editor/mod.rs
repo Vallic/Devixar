@@ -7,6 +7,7 @@ pub mod encoding;
 pub mod find;
 pub mod groups;
 pub mod image_view;
+pub mod pages;
 mod properties;
 pub mod scan;
 pub mod select;
@@ -17,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+use pages::{Page, PageAt};
 
 use gpui_kit::base::input::InputContextMenuCapabilities;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -33,7 +36,8 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -71,6 +75,10 @@ actions!(
         ShowLocalHistory,
         ShowGitHistory,
         ShowGitDiff,
+        /// The file at the caret's line, or the selected lines, on the
+        /// repository's website (GitHub, GitLab, Gitea).
+        OpenOnRemote,
+        CopyRemoteLink,
         CompareWithClipboard,
         CompareWithFile,
         ResolveConflicts,
@@ -87,6 +95,8 @@ actions!(
         JoinLines,
         ToggleCase,
         SortLines,
+        NextFilePage,
+        PreviousFilePage,
         StartNewLine,
         StartNewLineAbove,
         ToggleSoftWrap,
@@ -261,7 +271,16 @@ pub fn init(cx: &mut App) {
 
 /// Files larger than this open read-only and without highlighting.
 pub const LARGE_FILE: u64 = 8 * 1024 * 1024;
-const MAX_FILE: u64 = 64 * 1024 * 1024;
+/// A large file's lines longer than this many bytes are shown broken into
+/// rows of it: the text widget lays a line out whole, every frame.
+const LONG_LINE: usize = 4096;
+/// A file with a line longer than this many bytes wraps, whatever the
+/// `soft_wrap` setting: wrapped, only the rows in view are laid out.
+const WRAP_LINE: usize = 64 * 1024;
+/// Larger files are shown a page at a time ([`pages`]): held whole, one of
+/// 256 MB takes about two seconds and 1.5 GB of memory; one of 5 GB, half a
+/// minute and 30 GB.
+const MAX_FILE: u64 = 256 * 1024 * 1024;
 
 pub struct EditorTab {
     pub id: u64,
@@ -343,6 +362,14 @@ pub struct EditorTab {
     pub soft_wrap: bool,
     /// Too large for wrapping, folding and highlighting.
     large: bool,
+    /// Lines over [`LONG_LINE`] are shown broken into rows: the text is not
+    /// the file's (the tab is read-only).
+    broken_lines: bool,
+    /// A line over [`WRAP_LINE`]: the tab wraps, and cannot be unwrapped.
+    long_lines: bool,
+    /// The part of the file shown, for a file over [`MAX_FILE`]: the text is
+    /// that page's (the tab is read-only).
+    page: Option<Page>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -469,6 +496,11 @@ impl EditorTab {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default()
     }
+
+    /// Too large for highlighting, folding and an outline.
+    pub fn is_large(&self) -> bool {
+        self.large
+    }
 }
 
 /// Why a file was saved.
@@ -537,6 +569,8 @@ pub struct EditorPane {
     idle_save: Option<Task<()>>,
     /// Files changed since the last commit, for the tab names' colors.
     git_states: std::collections::HashMap<PathBuf, crate::git::FileState>,
+    /// "GitHub", "GitLab" or "Gitea": the right-click menu links there.
+    remote_host: Option<&'static str>,
     /// The commit HEAD was at when last told; None before that.
     git_head: Option<Option<String>>,
     /// Places the caret jumped from, the latest last, for Navigate Back.
@@ -594,6 +628,7 @@ impl EditorPane {
             focus_handle: cx.focus_handle(),
             idle_save: None,
             git_states: Default::default(),
+            remote_host: None,
             back: Vec::new(),
             forward: Vec::new(),
             navigating: false,
@@ -884,7 +919,8 @@ impl EditorPane {
                 .map_or("text".to_string(), |l| l.grammar().to_string())
         };
         let show_whitespace = settings.show_whitespace;
-        let soft_wrap = !loaded.large && wraps(&settings.soft_wrap, &path, language.as_deref());
+        let soft_wrap = !loaded.large
+            && (loaded.long_lines || wraps(&settings.soft_wrap, &path, language.as_deref()));
         let text = loaded.text;
         let table = crate::csv_view::is_table(&path) && !image_only;
         let hinted = !loaded.large && (table || language.as_ref().is_some_and(|l| l.id == "php"));
@@ -1023,7 +1059,7 @@ impl EditorPane {
                 let state = state.read(cx);
                 (
                     state.cursor(),
-                    state.cursor_position(),
+                    caret_position(state),
                     state.selected_range(),
                 )
             };
@@ -1129,6 +1165,9 @@ impl EditorPane {
                 last_selection: 0..0,
                 soft_wrap,
                 large: loaded.large,
+                broken_lines: loaded.broken_lines,
+                long_lines: loaded.long_lines,
+                page: loaded.page,
                 _subscriptions: subscriptions,
             },
         );
@@ -1136,7 +1175,8 @@ impl EditorPane {
             .places
             .iter()
             .find(|place| place.path == path)
-            .filter(|_| restore && !image_only)
+            // A page's lines are not the file's.
+            .filter(|_| restore && !image_only && self.tabs[insert_at].page.is_none())
             .cloned();
         if let Some(place) = left_at {
             let tab = &mut self.tabs[insert_at];
@@ -1339,7 +1379,9 @@ impl EditorPane {
         let rewrap = self.soft_wrap_setting != settings.soft_wrap;
         self.soft_wrap_setting.clone_from(&settings.soft_wrap);
         for tab in &mut self.tabs {
-            let wrap = !tab.large && wraps(&settings.soft_wrap, &tab.path, tab.language.as_deref());
+            let wrap = !tab.large
+                && (tab.long_lines
+                    || wraps(&settings.soft_wrap, &tab.path, tab.language.as_deref()));
             let changed = rewrap && std::mem::replace(&mut tab.soft_wrap, wrap) != wrap;
             tab.state.update(cx, |state, cx| {
                 state.set_show_whitespaces(settings.show_whitespace, window, cx);
@@ -1500,7 +1542,7 @@ impl EditorPane {
             return;
         };
         let reading = Reading::detect(Some(&self.tabs[ix]), cx);
-        let Ok(loaded) = load_file(path, reading) else {
+        let Ok(loaded) = read_again(&self.tabs[ix], reading) else {
             return;
         };
         self.tabs[ix].crlf = loaded.crlf;
@@ -1805,7 +1847,7 @@ impl EditorPane {
             return;
         }
         let reading = Reading::detect(Some(&self.tabs[ix]), cx);
-        let Ok(loaded) = load_file(&path, reading) else {
+        let Ok(loaded) = read_again(&self.tabs[ix], reading) else {
             return;
         };
         self.show_loaded(ix, loaded, window, cx);
@@ -1826,6 +1868,21 @@ impl EditorPane {
         tab.conflict = false;
         tab.crlf = loaded.crlf;
         tab.encoding = loaded.encoding;
+        tab.broken_lines = loaded.broken_lines;
+        if loaded.page.is_some() && !tab.read_only {
+            // Grown past what is held whole: a page of it, not to be saved.
+            tab.read_only = true;
+            tab.state
+                .update(cx, |state, cx| state.set_readonly(true, cx));
+        }
+        tab.page = loaded.page;
+        if !tab.long_lines && loaded.long_lines && !tab.soft_wrap {
+            // The file now has a line too long to lay out unwrapped.
+            tab.soft_wrap = true;
+            tab.state
+                .update(cx, |state, cx| state.set_soft_wrap(true, window, cx));
+        }
+        tab.long_lines = loaded.long_lines;
         if tab.text(cx) == loaded.text {
             tab.dirty = false;
             cx.notify();
@@ -2186,6 +2243,86 @@ impl EditorPane {
 
     fn on_toggle_case(&mut self, _: &ToggleCase, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_op(window, cx, |text, sel, _| edit_ops::toggle_case(text, sel));
+    }
+
+    fn on_next_file_page(&mut self, _: &NextFilePage, window: &mut Window, cx: &mut Context<Self>) {
+        self.page_command(PageAt::Next, window, cx);
+    }
+
+    fn on_previous_file_page(
+        &mut self,
+        _: &PreviousFilePage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.page_command(PageAt::Previous, window, cx);
+    }
+
+    fn page_command(&mut self, at: PageAt, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.active;
+        if self.tabs.get(ix).is_some_and(|tab| tab.page.is_some()) {
+            self.go_to_page(ix, at, window, cx);
+        } else if self.tabs.get(ix).is_some() {
+            window.push_notification(
+                format!(
+                    "Only files over {} are shown in pages.",
+                    pages::size(MAX_FILE)
+                ),
+                cx,
+            );
+        }
+    }
+
+    /// Shows another page of a file shown in pages: the caret at its start,
+    /// or at its end coming back from the page after it.
+    pub fn go_to_page(
+        &mut self,
+        ix: usize,
+        at: PageAt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((page, path, encoding)) = self
+            .tabs
+            .get(ix)
+            .and_then(|tab| Some((tab.page?, tab.path.clone(), tab.encoding)))
+        else {
+            return;
+        };
+        let loaded = match load_page(&path, Reading::As(encoding), at, Some(page)) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                window.push_notification(err, cx);
+                return;
+            }
+        };
+        if loaded.page == Some(page) && loaded.mtime == self.tabs[ix].mtime {
+            // The first or the last page already.
+            return;
+        }
+        let back = at == PageAt::Previous;
+        let tab = &mut self.tabs[ix];
+        tab.page = loaded.page;
+        tab.mtime = loaded.mtime;
+        tab.crlf = loaded.crlf;
+        tab.broken_lines = loaded.broken_lines;
+        tab.deleted = false;
+        let text = loaded.text;
+        tab.state.update(cx, |state, cx| {
+            state.set_value(text, window, cx);
+            let caret = if back {
+                let last = state.text().lines_len().saturating_sub(1);
+                Position::new(last as u32, 0)
+            } else {
+                Position::new(0, 0)
+            };
+            state.set_cursor_position(caret, window, cx);
+        });
+        tab.version += 1;
+        tab.pending_edits.clear();
+        let id = tab.id;
+        cx.emit(EditorPaneEvent::Changed(id, Rc::new(Vec::new())));
+        cx.notify();
     }
 
     fn on_sort_lines(&mut self, _: &SortLines, window: &mut Window, cx: &mut Context<Self>) {
@@ -2617,7 +2754,12 @@ impl EditorPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs.get_mut(self.active).filter(|tab| !tab.large) else {
+        // Unwrapped, a large file or a very long line freezes the window.
+        let Some(tab) = self
+            .tabs
+            .get_mut(self.active)
+            .filter(|tab| !tab.large && !tab.long_lines)
+        else {
             return;
         };
         tab.soft_wrap = !tab.soft_wrap;
@@ -2647,6 +2789,8 @@ impl EditorPane {
             "join-lines" => self.on_join_lines(&JoinLines, window, cx),
             "toggle-case" => self.on_toggle_case(&ToggleCase, window, cx),
             "sort-lines" => self.on_sort_lines(&SortLines, window, cx),
+            "next-page" => self.on_next_file_page(&NextFilePage, window, cx),
+            "previous-page" => self.on_previous_file_page(&PreviousFilePage, window, cx),
             "start-new-line" => self.on_start_new_line(&StartNewLine, window, cx),
             "start-new-line-above" => self.on_start_new_line_above(&StartNewLineAbove, window, cx),
             "soft-wrap" => self.on_toggle_soft_wrap(&ToggleSoftWrap, window, cx),
@@ -2805,8 +2949,8 @@ impl EditorPane {
             .and_then(|id| ids.iter().position(|shown| *shown == id))
             .unwrap_or(0);
         let split = self.split;
+        // The terminal's tabs' size: one look for every tab bar.
         let mut bar = TabBar::new(("editor-tabs", group as usize))
-            .small()
             .selected_index(selected)
             .on_click({
                 let (this, ids) = (this.clone(), ids.clone());
@@ -2945,23 +3089,25 @@ impl EditorPane {
                     })
                     .prefix(
                         Icon::new(crate::file_icons::icon(&tab.path))
-                            .size_3p5()
+                            .size_4()
                             .text_color(crate::file_icons::color(&tab.path, theme))
                             .ml_2(),
                     )
                     .child(div().text_color(color).child(label))
                     .suffix(
-                        Button::new(("close-tab", tab.id))
-                            .icon(gpui_kit::component::IconName::Close)
-                            .ghost()
-                            .xsmall()
-                            .on_click(move |_, window, cx| {
-                                _ = this.update(cx, |pane, cx| {
-                                    if let Some(ix) = pane.index_of(id) {
-                                        pane.close_tab(ix, window, cx)
-                                    }
-                                });
-                            }),
+                        div().pl_2().child(
+                            Button::new(("close-tab", tab.id))
+                                .icon(gpui_kit::component::IconName::Close)
+                                .ghost()
+                                .small()
+                                .on_click(move |_, window, cx| {
+                                    _ = this.update(cx, |pane, cx| {
+                                        if let Some(ix) = pane.index_of(id) {
+                                            pane.close_tab(ix, window, cx)
+                                        }
+                                    });
+                                }),
+                        ),
                     ),
             );
         }
@@ -2969,6 +3115,36 @@ impl EditorPane {
     }
 
     /// Colors tab names by their files' state in git, as the project tree does.
+    /// The website the repository is on, named in the right-click menu.
+    pub fn set_remote_host(&mut self, host: Option<&'static str>, cx: &mut Context<Self>) {
+        if host != self.remote_host {
+            self.remote_host = host;
+            cx.notify();
+        }
+    }
+
+    /// The active file, and its selected lines (1-based, first and last),
+    /// else the caret's line. No lines in an image, or in a large file whose
+    /// lines are broken or paged: they are not the file's own.
+    pub fn active_lines(&self, cx: &App) -> Option<(PathBuf, Option<(usize, usize)>)> {
+        let tab = self.tabs.get(self.active)?;
+        if tab.image_only || tab.broken_lines || tab.page.is_some() {
+            return Some((tab.path.clone(), None));
+        }
+        let state = tab.state.read(cx);
+        let range = state.selected_range();
+        let at = |offset: usize| position_at(state.text(), offset);
+        let first = at(range.start).line as usize;
+        let end = at(range.end);
+        // Whole lines selected end at the start of the next one.
+        let last = if range.is_empty() || end.character > 0 || end.line as usize == first {
+            end.line as usize
+        } else {
+            end.line as usize - 1
+        };
+        Some((tab.path.clone(), Some((first + 1, last + 1))))
+    }
+
     pub fn set_git_states(
         &mut self,
         states: std::collections::HashMap<PathBuf, crate::git::FileState>,
@@ -3018,9 +3194,18 @@ impl EditorPane {
                 "This file has merge conflicts.",
                 crate::themes::extra(cx).git(crate::git::FileState::Conflict),
             )
+        } else if let Some(page) = tab.page {
+            return Some(self.render_page_bar(tab, page, cx));
+        } else if tab.broken_lines {
+            (
+                "Read-only: the file is large. Lines longer than 4,096 characters are shown broken into rows.",
+                theme.info,
+            )
+        } else if tab.read_only && tab.large {
+            ("Read-only: the file is large.", theme.info)
         } else if tab.read_only {
             (
-                "Read-only: the file is large or not valid UTF-8.",
+                "Read-only: the file is not all valid text in its encoding.",
                 theme.info,
             )
         } else {
@@ -3092,6 +3277,109 @@ impl EditorPane {
         )
     }
 
+    /// A click that shows page `at` in the tab `id`.
+    fn page_listener(
+        id: u64,
+        at: PageAt,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static + use<> {
+        let pane = cx.entity().downgrade();
+        move |_, window, cx| {
+            _ = pane.update(cx, |pane, cx| {
+                if let Some(ix) = pane.tabs.iter().position(|t| t.id == id) {
+                    pane.go_to_page(ix, at, window, cx);
+                }
+            });
+        }
+    }
+
+    /// For a file shown in pages: where the page is in the file, buttons to
+    /// the pages around it, and a strip of the whole file to jump with.
+    fn render_page_bar(&self, tab: &EditorTab, page: Page, cx: &mut Context<Self>) -> AnyElement {
+        /// The strip's parts: a click on one goes to the page at its start.
+        const PARTS: u64 = 100;
+        let color = cx.theme().info;
+        let id = tab.id;
+        let at = if page.start == 0 {
+            "from the start".to_string()
+        } else {
+            format!(
+                "from {} ({}%)",
+                pages::size(page.start),
+                page.start * 100 / page.total.max(1)
+            )
+        };
+        let message = format!(
+            "Read-only, a page at a time: {} {at}, of {}. Find searches this \
+             page; its line numbers count from its own first line.",
+            pages::size(page.end - page.start),
+            pages::size(page.total),
+        );
+        // No gaps between the parts: a click anywhere on the strip goes.
+        let strip = h_flex().w_full().h(px(6.)).children((0..PARTS).map(|part| {
+            let (from, to) = (page.total * part / PARTS, page.total * (part + 1) / PARTS);
+            let shown = from < page.end && to > page.start;
+            div()
+                .id(("page-strip", part as usize))
+                .flex_1()
+                .h_full()
+                .cursor_pointer()
+                .bg(color.opacity(if shown { 0.9 } else { 0.25 }))
+                .hover(|this| this.bg(color.opacity(0.6)))
+                .on_click(Self::page_listener(
+                    id,
+                    PageAt::Fraction(part as f64 / PARTS as f64),
+                    cx,
+                ))
+        }));
+        v_flex()
+            .w_full()
+            .px_3()
+            .py_1()
+            .gap_1()
+            .bg(color.opacity(0.15))
+            .border_b_1()
+            .border_color(color.opacity(0.5))
+            .text_sm()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(message))
+                    .child(
+                        Button::new("first-page")
+                            .label("First")
+                            .xsmall()
+                            .ghost()
+                            .disabled(page.is_first())
+                            .on_click(Self::page_listener(id, PageAt::First, cx)),
+                    )
+                    .child(
+                        Button::new("previous-page")
+                            .label("Previous")
+                            .xsmall()
+                            .disabled(page.is_first())
+                            .on_click(Self::page_listener(id, PageAt::Previous, cx)),
+                    )
+                    .child(
+                        Button::new("next-page")
+                            .label("Next")
+                            .xsmall()
+                            .disabled(page.is_last())
+                            .on_click(Self::page_listener(id, PageAt::Next, cx)),
+                    )
+                    .child(
+                        Button::new("last-page")
+                            .label("Last")
+                            .xsmall()
+                            .ghost()
+                            .disabled(page.is_last())
+                            .on_click(Self::page_listener(id, PageAt::Last, cx)),
+                    ),
+            )
+            .child(strip)
+            .into_any_element()
+    }
+
     /// The editor, and for Markdown its preview beside it or instead of it.
     fn render_tab_body(&self, tab: &EditorTab, cx: &mut Context<Self>) -> AnyElement {
         let state = tab.state.clone();
@@ -3106,11 +3394,15 @@ impl EditorPane {
             // window): so it gets nothing to show, and the menu below opens
             // on the press instead, as the project tree's does. The press
             // still places the caret first, unless it is in the selection.
+            // The element sets the state's read-only flag at every render:
+            // without this, a read-only tab took typing.
             Editor::new(&tab.state)
+                .readonly(tab.read_only)
                 .bordered(false)
                 .h_full()
                 .context_menu(|menu, _, _| menu)
         };
+        let remote_host = self.remote_host;
         let context_menu = {
             // Weak: the element keeps this closure, so a strong handle here
             // would be a cycle that never frees the buffer (nor the language
@@ -3121,6 +3413,7 @@ impl EditorPane {
                     return menu;
                 };
                 let selection = !state.read(cx).selected_range().is_empty();
+                let remote_host = remote_host;
                 // Paused in a debug session (here or in another window).
                 let paused = cx
                     .try_global::<crate::debugger::DebugState>()
@@ -3163,6 +3456,10 @@ impl EditorPane {
                     .menu("Git: Rollback Lines", Box::new(RollbackLines))
                     .menu("Git: Resolve Conflicts…", Box::new(ResolveConflicts))
                     .menu("Git: Show History", Box::new(ShowGitHistory))
+                    .when_some(remote_host, |menu, host| {
+                        menu.menu(format!("Git: Open on {host}"), Box::new(OpenOnRemote))
+                            .menu(format!("Git: Copy {host} Link"), Box::new(CopyRemoteLink))
+                    })
                     .menu("Local History…", Box::new(ShowLocalHistory))
                     .separator()
                     .menu("Compare with Clipboard", Box::new(CompareWithClipboard))
@@ -3709,6 +4006,8 @@ impl Render for EditorPane {
             .on_action(cx.listener(Self::on_join_lines))
             .on_action(cx.listener(Self::on_toggle_case))
             .on_action(cx.listener(Self::on_sort_lines))
+            .on_action(cx.listener(Self::on_next_file_page))
+            .on_action(cx.listener(Self::on_previous_file_page))
             .on_action(cx.listener(Self::on_start_new_line))
             .on_action(cx.listener(Self::on_start_new_line_above))
             .on_action(cx.listener(Self::on_copy))
@@ -3852,6 +4151,12 @@ struct Loaded {
     encoding: encoding::FileEncoding,
     read_only: bool,
     large: bool,
+    /// Long lines were broken for showing: see [`break_long_lines`].
+    broken_lines: bool,
+    /// Not large, with a line over [`WRAP_LINE`].
+    long_lines: bool,
+    /// The part of the file read, when it is too large to read whole.
+    page: Option<Page>,
     mtime: Option<SystemTime>,
 }
 
@@ -3892,6 +4197,118 @@ mod margin_tests {
         assert_eq!(at(-700., 80), None);
         assert_eq!(at(0., 120), None);
         assert_eq!(at(0., 0), None);
+    }
+}
+
+#[cfg(test)]
+mod long_line_tests {
+    use super::break_long_lines;
+
+    #[test]
+    fn positions_from_the_index_match_counting() {
+        use gpui_kit::component::input::{Rope, RopeExt as _};
+        let text = Rope::from("aé😀b\n\nxyz é\r\nlast");
+        for offset in 0..=text.len() {
+            if text.is_char_boundary(offset) {
+                assert_eq!(
+                    super::position_at(&text, offset),
+                    text.offset_to_position(offset),
+                    "at {offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn short_lines_are_kept_as_they_are() {
+        let (text, broken) = break_long_lines("abc\ndef\n".into(), 3);
+        assert_eq!((text.as_str(), broken), ("abc\ndef\n", false));
+    }
+
+    #[test]
+    fn long_lines_are_broken_into_rows_at_character_boundaries() {
+        let (text, broken) = break_long_lines("abcdefg\nhi\n".into(), 3);
+        assert_eq!((text.as_str(), broken), ("abc\ndef\ng\nhi\n", true));
+        // "é" is two bytes: no row ends inside it.
+        let (text, _) = break_long_lines("aéééb".into(), 2);
+        assert_eq!(text, "a\né\né\né\nb");
+        // A character wider than a row is a row of its own.
+        let (text, _) = break_long_lines("😀😀".into(), 2);
+        assert_eq!(text, "😀\n😀");
+    }
+
+    #[test]
+    fn a_large_file_of_one_long_line_opens_in_rows() {
+        let dir = std::env::temp_dir().join(format!("devixar-long-line-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".phpcs-cache");
+        let size = super::LARGE_FILE as usize + 1;
+        std::fs::write(&path, "x".repeat(size)).unwrap();
+        let loaded = super::load_file(&path, super::Reading::As(Default::default())).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(loaded.large && loaded.read_only && loaded.broken_lines);
+        assert!(
+            loaded
+                .text
+                .lines()
+                .all(|line| line.len() <= super::LONG_LINE)
+        );
+        assert_eq!(loaded.text.replace('\n', "").len(), size);
+    }
+
+    #[test]
+    fn a_very_long_line_makes_a_small_file_wrap() {
+        let dir = std::env::temp_dir().join(format!("devixar-wrap-line-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (short, long) = (dir.join("short.js"), dir.join("long.js"));
+        std::fs::write(&short, "x".repeat(super::WRAP_LINE)).unwrap();
+        std::fs::write(&long, format!("a\n{}\n", "x".repeat(super::WRAP_LINE + 1))).unwrap();
+        let load = |path| super::load_file(path, super::Reading::As(Default::default())).unwrap();
+        let (short, long) = (load(&short), load(&long));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!short.long_lines);
+        // Kept as it is, and editable: it only wraps.
+        assert!(long.long_lines && !long.read_only && !long.broken_lines);
+    }
+
+    #[test]
+    fn a_file_over_the_limit_opens_a_page_at_a_time() {
+        use super::pages::PageAt;
+        let dir = std::env::temp_dir().join(format!("devixar-pages-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Sparse: nothing is written, and it reads as zero bytes.
+        let path = dir.join("dump.bin");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(super::MAX_FILE + 1).unwrap();
+        let err = super::load_file(&path, super::Reading::As(Default::default()))
+            .err()
+            .expect("binary");
+        assert!(err.contains("binary"), "{err}");
+        // 20 MB of lines, "é" in each: three pages.
+        let path = dir.join("big.log");
+        let text: String = (0..200_000)
+            .map(|n| format!("{n:09} é {}\n", "x".repeat(86)))
+            .collect();
+        std::fs::write(&path, &text).unwrap();
+        let reading = super::Reading::Detect(Default::default());
+        let load = |at, current| super::load_page(&path, reading, at, current).unwrap();
+        let first = load(PageAt::First, None);
+        let page = first.page.unwrap();
+        assert!(first.read_only && first.large && first.encoding.is_utf8());
+        assert_eq!(first.text, text[..page.end as usize]);
+        let next = load(PageAt::Next, Some(page));
+        let second = next.page.unwrap();
+        assert_eq!(next.text, text[second.start as usize..second.end as usize]);
+        let back = load(PageAt::Previous, Some(second));
+        assert_eq!(back.page, Some(page));
+        let last = load(PageAt::Last, Some(page)).page.unwrap();
+        assert_eq!(last.end, text.len() as u64);
+        // Read again after the file grew: the same start, the new end.
+        std::fs::write(&path, format!("{text}more\n")).unwrap();
+        let again = load(PageAt::Same, Some(last));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(again.page.unwrap().start, last.start);
+        assert!(again.text.ends_with("more\n"));
     }
 }
 
@@ -4019,6 +4436,9 @@ fn image_file(path: &Path) -> Result<Loaded, String> {
         encoding: Default::default(),
         read_only: true,
         large: false,
+        broken_lines: false,
+        long_lines: false,
+        page: None,
         mtime: meta.modified().ok(),
     })
 }
@@ -4030,11 +4450,7 @@ fn load_file(path: &Path, reading: Reading) -> Result<Loaded, String> {
         return Err(format!("{} is a folder", path.display()));
     }
     if meta.len() > MAX_FILE {
-        return Err(format!(
-            "{} is too large to open ({} MB).",
-            path.display(),
-            meta.len() / 1024 / 1024
-        ));
+        return load_page(path, reading, PageAt::First, None);
     }
     let bytes =
         std::fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
@@ -4056,14 +4472,139 @@ fn load_file(path: &Path, reading: Reading) -> Result<Loaded, String> {
         text
     };
     let large = meta.len() > LARGE_FILE;
+    // Read-only, so never written back: rows of the long lines are safe.
+    let (text, broken_lines) = if large {
+        break_long_lines(text, LONG_LINE)
+    } else {
+        (text, false)
+    };
+    let long_lines = !large && text.split('\n').any(|line| line.len() > WRAP_LINE);
     Ok(Loaded {
         text,
         crlf,
         encoding,
         read_only: wrong || large,
         large,
+        broken_lines,
+        long_lines,
+        page: None,
         mtime: meta.modified().ok(),
     })
+}
+
+/// The page `at` of a file too large to hold, from the page shown:
+/// whole lines of up to [`pages::PAGE`] bytes, read-only.
+fn load_page(
+    path: &Path,
+    reading: Reading,
+    at: PageAt,
+    current: Option<Page>,
+) -> Result<Loaded, String> {
+    let fail = |e: std::io::Error| format!("Could not read {}: {e}", path.display());
+    let mut file = std::fs::File::open(path).map_err(fail)?;
+    let meta = file.metadata().map_err(fail)?;
+    let total = meta.len();
+    // What the file is in, by its start, whatever page is shown.
+    let head = pages::read_range(&mut file, 0, total.min(64 * 1024)).map_err(fail)?;
+    let encoding = match reading {
+        Reading::As(encoding) => encoding.as_read(&head),
+        Reading::Detect(legacy) => encoding::FileEncoding::detect(&head)
+            .or_else(|| {
+                // UTF-8 cut inside a character at the sample's end.
+                std::str::from_utf8(&head)
+                    .err()
+                    .filter(|err| err.error_len().is_none())
+                    .map(|_| Default::default())
+            })
+            .unwrap_or(legacy),
+    };
+    if head[..head.len().min(8192)].contains(&0) && !encoding.is_wide() {
+        return Err(format!("{} looks like a binary file.", path.display()));
+    }
+    let layout = pages::Layout {
+        newline: encoding.newline(),
+        utf8: encoding.is_utf8(),
+    };
+    let page = pages::locate(&mut file, total, at, current, layout).map_err(fail)?;
+    let bytes = pages::read_range(&mut file, page.start, page.end).map_err(fail)?;
+    let (text, _) = encoding.decode(&bytes);
+    drop(bytes);
+    let crlf = text.contains("\r\n");
+    let text = if crlf {
+        text.replace("\r\n", "\n")
+    } else {
+        text
+    };
+    let (text, broken_lines) = break_long_lines(text, LONG_LINE);
+    Ok(Loaded {
+        text,
+        crlf,
+        encoding,
+        read_only: true,
+        large: true,
+        broken_lines,
+        long_lines: false,
+        page: Some(page),
+        mtime: meta.modified().ok(),
+    })
+}
+
+/// The tab's file read again: its page, for a file shown in pages.
+fn read_again(tab: &EditorTab, reading: Reading) -> Result<Loaded, String> {
+    match tab.page {
+        Some(page) => load_page(&tab.path, reading, PageAt::Same, Some(page)),
+        None => load_file(&tab.path, reading),
+    }
+}
+
+/// `text` with every line longer than `max` bytes broken into rows of at
+/// most `max` bytes (at a character boundary), and whether any was. A single
+/// line of megabytes (minified code, a cache file) freezes the window: the
+/// text widget shapes and paints a line whole on every frame.
+fn break_long_lines(text: String, max: usize) -> (String, bool) {
+    if text.split('\n').all(|line| line.len() <= max) {
+        return (text, false);
+    }
+    let mut out = String::with_capacity(text.len() + text.len() / max + 1);
+    for (ix, mut line) in text.split('\n').enumerate() {
+        if ix > 0 {
+            out.push('\n');
+        }
+        while line.len() > max {
+            let mut end = max;
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == 0 {
+                // A character wider than `max`: a row of its own.
+                end = line.chars().next().map_or(line.len(), char::len_utf8);
+            }
+            out.push_str(&line[..end]);
+            line = &line[end..];
+            if line.is_empty() {
+                break;
+            }
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    (out, true)
+}
+
+/// The caret's line and character, as `cursor_position()` gives them.
+pub fn caret_position(state: &EditorState) -> Position {
+    position_at(state.text(), state.cursor())
+}
+
+/// The line and character at byte `offset`, as `offset_to_position` gives
+/// them, but from the rope's index: that one counts the characters of the
+/// line before `offset`, milliseconds in a line of megabytes, at every caret
+/// blink.
+pub fn position_at(text: &Rope, offset: usize) -> Position {
+    let point = text.offset_to_point(offset);
+    let start = text.line_start_offset(point.row);
+    let character = text.byte_to_char_idx(start + point.column) - text.byte_to_char_idx(start);
+    Position::new(point.row as u32, character as u32)
 }
 
 /// Whether a file's long lines wrap, by the `soft_wrap` setting: "all"
