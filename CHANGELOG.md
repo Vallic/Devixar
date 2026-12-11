@@ -7,6 +7,54 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
+## [0.2.4] - 2026-12-11
+
+### Added
+
+- The Git tool window's log can show one branch, local or remote, instead
+  of all of them, and be searched by message, author or hash.
+- Add Remote… (`git remote add`) in the branch switcher of a repository
+  without a remote, and in Find Action; it can push the current branch
+  there right away.
+- Links to GitHub, GitLab and Gitea (Forgejo, Codeberg): the branch
+  switcher opens the branch on the website, starts a pull (merge) request,
+  and opens or copies a link to the active file at the selected lines; the
+  editor's right-click menu has the file links too, and a commit's
+  right-click menu in the log opens it there. Servers whose name does not
+  say what they are go in settings.toml under `[git_hosts]`.
+- Files over 256 MB, such as logs and database dumps of many gigabytes,
+  open read-only a page of 8 MB at a time. The bar above the text shows
+  where the page is in the file, with First, Previous, Next and Last, and a
+  strip to click anywhere in the file. Previous Page and Next Page of Large
+  File are in Find Action and can get shortcuts in keymap.toml. A 10 GB
+  file opens in about a second, in 0.2 GB of memory.
+
+### Changed
+
+- Editor tabs are the size of the terminal's tabs: one look for both, the
+  names easier to read and the close button further from them.
+- Files up to 256 MB are read whole (up to 64 MB before; larger ones did
+  not open), read-only above 8 MB as before.
+- A file with a line longer than 64 KB, such as minified code, always
+  wraps. Unwrapped, typing in it was slow and the window could freeze.
+
+### Fixed
+
+- A large file (over 8 MB) made of one long line, such as a `.phpcs-cache`
+  or minified code, froze the window when opened or clicked. Its lines
+  longer than 4,096 characters are now shown broken into rows; the file
+  stays read-only. The read-only bar now says why a file is read-only.
+- Large files opened much faster and took far less memory: the Structure
+  view parsed all of a large file, again at every keystroke. A 60 MB file
+  took 9 seconds and 2.4 GB of memory to open, and now takes under one
+  second and 0.4 GB.
+- The caret's line and column were counted from the start of the line at
+  every caret blink, slow in a line of megabytes.
+- A read-only file (a large one, or one not all valid text in its
+  encoding) took typing all the same, and was then marked as changed.
+- The first push of a branch always went to `origin`, also in a repository
+  whose only remote has another name.
+
 ## [0.2.3] - 2026-12-10
 
 ### Added
@@ -723,7 +771,8 @@ The first release.
   app or the terminal, before tasks and git operations, and on closing a
   tab; it never overwrites a file changed on disk.
 
-[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/Vallic/Devixar/releases/tag/v0.2.4
 [0.2.3]: https://github.com/Vallic/Devixar/releases/tag/v0.2.3
 [0.2.2]: https://github.com/Vallic/Devixar/releases/tag/v0.2.2
 [0.2.1]: https://github.com/Vallic/Devixar/releases/tag/v0.2.1

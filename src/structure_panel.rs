@@ -128,6 +128,12 @@ impl StructurePanel {
         let Some(target) = &self.target else {
             return;
         };
+        if !outline::has_outline(&target.grammar) {
+            // Plain text, or a large file: copying all of it at every edit
+            // would find nothing.
+            self.refresh = Task::ready(());
+            return;
+        }
         let state = target.state.clone();
         let grammar = target.grammar.clone();
         self.refresh = cx.spawn(async move |this, cx| {

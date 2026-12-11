@@ -260,6 +260,11 @@ pub struct Workspace {
     branch: Option<SharedString>,
     /// The current branch's commits not pushed and not pulled: "↑1 ↓7".
     branch_sync: Option<SharedString>,
+    /// Where the branch is pushed, and the repository's website.
+    upstream: Option<git::Upstream>,
+    remote: Option<crate::git_remote::Remote>,
+    /// The repository's remotes, by name.
+    remotes: Rc<Vec<String>>,
     message: Option<SharedString>,
     /// The tool windows Hide All Tool Windows closed (left, right, bottom):
     /// the next press opens them again.
@@ -759,6 +764,9 @@ impl Workspace {
             last_task: None,
             branch: read_branch(&root).map(Into::into),
             branch_sync: None,
+            upstream: None,
+            remote: None,
+            remotes: Rc::new(Vec::new()),
             message: None,
             hidden_tools: None,
             focus_handle: cx.focus_handle(),
@@ -842,9 +850,33 @@ impl Workspace {
         if !git::is_repo(&root) {
             return;
         }
-        let work = cx.background_spawn(async move { (git::branches(&root), git::head_oid(&root)) });
+        let hosts = Settings::global(cx).git_hosts.clone();
+        let work = cx.background_spawn(async move {
+            let upstream = git::upstream(&root);
+            let remote = upstream
+                .as_ref()
+                .and_then(|up| crate::git_remote::Remote::parse(&up.url, &hosts));
+            let remotes = git::remotes(&root);
+            (
+                git::branches(&root),
+                git::head_oid(&root),
+                upstream,
+                remote,
+                remotes,
+            )
+        });
         self._background.push(cx.spawn(async move |this, cx| {
-            let (branches, head) = work.await;
+            let (branches, head, upstream, remote, remotes) = work.await;
+            _ = this.update(cx, |this, cx| {
+                this.remotes = Rc::new(remotes);
+                let host = remote.as_ref().map(|r| r.host.name());
+                this.editor
+                    .update(cx, |editor, cx| editor.set_remote_host(host, cx));
+                this.git_panel
+                    .update(cx, |panel, cx| panel.set_remote(remote.clone(), cx));
+                this.upstream = upstream;
+                this.remote = remote;
+            });
             // A commit, a switch or a pull moved HEAD: the gutter's marks
             // compare with it.
             _ = this.update(cx, |this, cx| {
@@ -1835,8 +1867,11 @@ impl Workspace {
     }
 
     fn git_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let command = git::push_command(self.branches.iter().find(|b| b.current));
-        self.git_terminal("Git: Push", command, window, cx);
+        let command = git::push_command(
+            self.branches.iter().find(|b| b.current),
+            git::push_remote(&self.remotes),
+        );
+        self.git_terminal("Git: Push", &command, window, cx);
     }
 
     fn on_git_push(&mut self, _: &GitPush, window: &mut Window, cx: &mut Context<Self>) {
@@ -1908,6 +1943,101 @@ impl Workspace {
         });
         // After the dialog is open: it gives the focus back, on closing, to what
         // had it when it opened, which must not be its own field.
+        field.update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    /// `git remote add`, and if asked the current branch's first push there.
+    fn on_add_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::checkbox::Checkbox;
+        let taken = self.remotes.clone();
+        let suggested = if taken.iter().any(|r| r == "origin") {
+            ""
+        } else {
+            "origin"
+        };
+        let name = cx.new(|cx| InputState::new(window, cx).default_value(suggested));
+        let url = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("git@github.com:owner/repo.git or https://…")
+        });
+        let field = url.clone();
+        let push = Rc::new(std::cell::Cell::new(false));
+        let branch = self.branch.clone();
+        let this = cx.entity().downgrade();
+        let submit = {
+            let (name, url, push) = (name.clone(), url.clone(), push.clone());
+            move |window: &mut Window, cx: &mut App| -> bool {
+                let remote = name.read(cx).value().trim().to_string();
+                let address = url.read(cx).value().trim().to_string();
+                let problem = if !git::valid_remote_name(&remote) {
+                    Some("A remote's name is letters, digits, dots, dashes and underscores.")
+                } else if taken.contains(&remote) {
+                    Some("This repository has a remote by that name.")
+                } else if address.is_empty() || address.contains(char::is_whitespace) {
+                    Some("Give the repository's URL, as its website shows it for cloning.")
+                } else {
+                    None
+                };
+                if let Some(problem) = problem {
+                    window.push_notification(problem, cx);
+                    return false;
+                }
+                let push = push.get();
+                _ = this.update(cx, |ws, cx| {
+                    let (remote2, address) = (remote.clone(), address.clone());
+                    ws.run_git_then(
+                        "Adding the remote",
+                        move |root| git::add_remote(root, &remote2, &address),
+                        move |ws, ok, window, cx| {
+                            if ok && push {
+                                let command = format!(
+                                    "git push -u {} HEAD",
+                                    crate::terminal::shell_quote(&remote)
+                                );
+                                ws.git_terminal("Git: Push", &command, window, cx);
+                            }
+                        },
+                        window,
+                        cx,
+                    )
+                });
+                true
+            }
+        };
+        // An alert, for its Add and Cancel buttons: a plain dialog has none.
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
+            let submit = submit.clone();
+            let muted = cx.theme().muted_foreground;
+            let flag = push.clone();
+            let label = match &branch {
+                Some(branch) => format!("Push {branch} there now, and track it"),
+                None => "Push the current branch there now, and track it".to_string(),
+            };
+            dialog
+                .title("Add Remote")
+                .width(px(520.))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(div().text_sm().text_color(muted).child("Name"))
+                        .child(Input::new(&name))
+                        .child(div().text_sm().text_color(muted).child("URL"))
+                        .child(Input::new(&url))
+                        .child(
+                            Checkbox::new("add-remote-push")
+                                .label(label)
+                                .checked(flag.get())
+                                .small()
+                                .on_click(move |checked, window, _| {
+                                    flag.set(*checked);
+                                    window.refresh();
+                                }),
+                        ),
+                )
+                .confirm()
+                .ok_text("Add")
+                .on_ok(move |_, window, cx| submit(window, cx))
+        });
+        // After the dialog is open: see `on_new_branch`.
         field.update(cx, |state, cx| state.focus(window, cx));
     }
 
@@ -2004,6 +2134,8 @@ impl Workspace {
         let branch = self.branch.clone()?;
         let branches = self.branches.clone();
         let this = this.clone();
+        let remote = self.remote.as_ref().map(|r| r.host);
+        let has_remote = !self.remotes.is_empty();
         Some(
             Button::new("branch-menu")
                 .label(match &self.branch_sync {
@@ -2047,7 +2179,41 @@ impl Workspace {
                             &this,
                             crate::shortcuts::hint("Git Log", "toggle-git", cx),
                             |ws, w, cx| ws.on_toggle_git(&ToggleGit, w, cx),
-                        ))
+                        ));
+                    if let Some(host) = remote {
+                        let name = host.name();
+                        let page = |label: String, page: RemotePage| {
+                            menu_item(&this, label, move |ws, w, cx| {
+                                ws.open_remote_page(page, w, cx)
+                            })
+                        };
+                        menu = menu
+                            .separator()
+                            .item(page(format!("Open on {name}"), RemotePage::Repository))
+                            .item(page(
+                                format!("Create {} on {name}", host.request_name()),
+                                RemotePage::Request,
+                            ))
+                            .item(page(
+                                format!("Open File on {name}"),
+                                RemotePage::File { copy: false },
+                            ))
+                            .item(page(
+                                format!("Copy {name} Link to File"),
+                                RemotePage::File { copy: true },
+                            ));
+                    } else if has_remote {
+                        menu = menu.separator().item(PopupMenuItem::label(
+                            "Remote not known as GitHub, GitLab or Gitea ([git_hosts])",
+                        ));
+                    } else {
+                        menu = menu.separator().item(menu_item(
+                            &this,
+                            "Add Remote…",
+                            |ws, w, cx| ws.on_add_remote(w, cx),
+                        ));
+                    }
+                    menu = menu
                         .separator()
                         .item(PopupMenuItem::label("Local Branches"));
                     for branch in branches.iter().filter(|b| !b.remote).take(40) {
@@ -2089,6 +2255,75 @@ impl Workspace {
                     menu
                 }),
         )
+    }
+
+    /// A page of the repository's website: the branch, a new pull request,
+    /// or the active file at its selected lines (opened, or its link copied).
+    fn open_remote_page(&mut self, page: RemotePage, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(remote), Some(up)) = (&self.remote, &self.upstream) else {
+            window.push_notification(
+                if self.upstream.is_some() {
+                    "This repository's remote is not on a host known as GitHub, GitLab or \
+                     Gitea: name its kind in settings.toml under [git_hosts]."
+                } else {
+                    "This repository has no remote: Add Remote… in the branch menu sets one."
+                },
+                cx,
+            );
+            return;
+        };
+        let url = match page {
+            RemotePage::Repository => match &up.branch {
+                Some(branch) => remote.branch(branch),
+                None => remote.repository(),
+            },
+            RemotePage::Request => match &up.branch {
+                Some(branch) if *branch != up.base => remote.new_request(branch, &up.base),
+                Some(_) => {
+                    window.push_notification(
+                        format!(
+                            "This is the remote's default branch: a {} starts from another branch.",
+                            remote.host.request_name()
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                None => {
+                    window.push_notification(
+                        "Push the branch first: it is not on the remote yet.",
+                        cx,
+                    );
+                    return;
+                }
+            },
+            RemotePage::File { .. } => {
+                let Some((path, lines)) = self.editor.read(cx).active_lines(cx) else {
+                    window.push_notification("No file is open.", cx);
+                    return;
+                };
+                let Ok(rel) = path.strip_prefix(&self.root) else {
+                    window.push_notification("This file is not in the project.", cx);
+                    return;
+                };
+                let rel = format!("{}{}", up.prefix, rel.to_string_lossy().replace('\\', "/"));
+                // Not pushed: the commit, which is there once it is.
+                let rev = match &up.branch {
+                    Some(branch) => crate::git_remote::Rev::Branch(branch.clone()),
+                    None => crate::git_remote::Rev::Commit(up.head.clone()),
+                };
+                remote.file(&rev, &rel, lines)
+            }
+        };
+        if let RemotePage::File { copy: true } = page {
+            cx.write_to_clipboard(ClipboardItem::new_string(url));
+            window.push_notification(
+                format!("Copied the link to the file on {}.", remote.host.name()),
+                cx,
+            );
+        } else {
+            cx.open_url(&url);
+        }
     }
 
     /// The Git tool window, showing only the commits that touched `path`.
@@ -2793,15 +3028,16 @@ impl Workspace {
     /// The active editor changed: retarget the Structure view, the status
     /// bar and the window title.
     fn active_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let active = self
-            .editor
-            .read(cx)
-            .active_tab()
-            .map(|tab| (tab.state.clone(), tab.language.clone(), tab.file_name()));
+        let active = self.editor.read(cx).active_tab().map(|tab| {
+            let state = tab.state.clone();
+            (state, tab.language.clone(), tab.file_name(), tab.is_large())
+        });
         match &active {
-            Some((state, language, name)) => {
+            Some((state, language, name, large)) => {
+                // A large file's outline would parse all of it at every edit.
                 let grammar = language
                     .as_ref()
+                    .filter(|_| !large)
                     .map_or("text".to_string(), |l| l.grammar().to_string());
                 self.structure.update(cx, |s, cx| {
                     s.set_target(Some((state.clone(), grammar)), window, cx)
@@ -4970,6 +5206,15 @@ impl Workspace {
                     self.show_git_history(path, cx);
                 }
             }
+            "git-add-remote" => self.on_add_remote(window, cx),
+            "git-open-remote" => self.open_remote_page(RemotePage::Repository, window, cx),
+            "git-new-request" => self.open_remote_page(RemotePage::Request, window, cx),
+            "git-open-file-remote" => {
+                self.open_remote_page(RemotePage::File { copy: false }, window, cx)
+            }
+            "git-copy-file-link" => {
+                self.open_remote_page(RemotePage::File { copy: true }, window, cx)
+            }
             "git-file-diff" => {
                 if let Some(path) = self.editor.read(cx).active_path().map(Path::to_path_buf) {
                     self.show_git_diff(&path, window, cx);
@@ -6271,7 +6516,7 @@ impl Workspace {
                 );
             }
             let state = tab.state.read(cx);
-            let pos = state.cursor_position();
+            let pos = crate::editor::caret_position(state);
             if let Some((path, lines)) = &self.line_blame
                 && *path == tab.path
                 && !tab.dirty
@@ -6946,6 +7191,16 @@ impl Render for Workspace {
                 }),
             )
             .on_action(
+                cx.listener(|this, _: &crate::editor::OpenOnRemote, window, cx| {
+                    this.run_action("git-open-file-remote", window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::editor::CopyRemoteLink, window, cx| {
+                    this.run_action("git-copy-file-link", window, cx)
+                }),
+            )
+            .on_action(
                 cx.listener(|this, _: &crate::editor::ShowGitDiff, window, cx| {
                     this.run_action("git-file-diff", window, cx)
                 }),
@@ -7092,6 +7347,8 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("join-lines", "Join Lines", "Ctrl+Shift+J"),
     ("toggle-case", "Toggle Case", "Ctrl+Shift+U"),
     ("sort-lines", "Sort Lines", ""),
+    ("next-page", "Next Page of Large File", ""),
+    ("previous-page", "Previous Page of Large File", ""),
     ("start-new-line", "Start New Line", "Shift+Enter"),
     (
         "start-new-line-above",
@@ -7206,6 +7463,27 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ),
     ("local-history", "Local History of Current File…", ""),
     ("git-file-history", "Git: History of Current File", ""),
+    ("git-add-remote", "Git: Add Remote…", ""),
+    (
+        "git-open-remote",
+        "Git: Open Branch on GitHub, GitLab or Gitea",
+        "",
+    ),
+    (
+        "git-new-request",
+        "Git: Create Pull Request (Merge Request)",
+        "",
+    ),
+    (
+        "git-open-file-remote",
+        "Git: Open File on GitHub, GitLab or Gitea",
+        "",
+    ),
+    (
+        "git-copy-file-link",
+        "Git: Copy Link to File on GitHub, GitLab or Gitea",
+        "",
+    ),
     ("git-file-diff", "Git: Changes in Current File", ""),
     ("file-structure", "File Structure", "Ctrl+F12"),
     ("run-task", "Run Task…", "Alt+Shift+F10"),
@@ -7516,4 +7794,15 @@ mod tests {
         // Nothing typed: the list's own order.
         assert_eq!(label_rank("Anything", ""), label_rank("Else", " "));
     }
+}
+
+/// A page of the repository's website.
+#[derive(Clone, Copy)]
+enum RemotePage {
+    /// The branch, or the repository when it was not pushed.
+    Repository,
+    /// A new pull (merge) request of the branch.
+    Request,
+    /// The active file at its selected lines; `copy`: the link, not opened.
+    File { copy: bool },
 }

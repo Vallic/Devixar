@@ -1,7 +1,8 @@
 //! The Git tool window (Alt+9), in the bottom area:
 //! changed files on the left, the commit log with its branch graph on the
 //! right. Click a changed file for its diff, a commit for its message and
-//! files. It can also show the history of one file or folder.
+//! files. The log shows one branch or all of them, can be searched by
+//! message, author or hash, and can show the history of one file or folder.
 //!
 //! A file's checkbox is git's index: ticked is staged. Under the list, the
 //! message field commits what is staged (Ctrl+Enter), or amends the last
@@ -9,11 +10,13 @@
 
 use std::ops::Range;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
@@ -22,7 +25,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::git::{self, Area, Change, LogLine};
+use crate::git::{self, Area, Branch, Change, LogLine};
+use crate::git_remote::Remote;
 
 /// How many commits the log shows.
 const LOG_LIMIT: usize = 1000;
@@ -62,6 +66,15 @@ pub struct GitPanel {
     /// Show only the commits that touched this path (relative), and whether
     /// it is a file.
     filter: Option<(String, bool)>,
+    /// The branch the log shows; `None`: all of them.
+    branch: Option<Branch>,
+    branches: Vec<Branch>,
+    /// Commits whose message or author has this, or whose hash starts so.
+    search: Entity<InputState>,
+    /// Typing waits a moment before git runs.
+    search_delay: Task<()>,
+    /// The repository's website, for a commit's page there.
+    remote: Option<Remote>,
     changes_scroll: UniformListScrollHandle,
     log_scroll: UniformListScrollHandle,
     focus_handle: FocusHandle,
@@ -89,6 +102,21 @@ impl GitPanel {
                 crate::shortcuts::native_text("Ctrl+Enter")
             ))
         });
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Message, author or hash"));
+        let searching = cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                this.search_delay = cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    _ = this.update(cx, |this, cx| {
+                        this.selected = None;
+                        this.refresh(cx);
+                    });
+                });
+            }
+        });
         let subscription = cx.subscribe_in(
             &message,
             window,
@@ -105,7 +133,12 @@ impl GitPanel {
             message,
             amend: false,
             busy: false,
-            _subscriptions: vec![subscription],
+            _subscriptions: vec![subscription, searching],
+            branch: None,
+            branches: Vec::new(),
+            search,
+            search_delay: Task::ready(()),
+            remote: None,
             root,
             changes: Vec::new(),
             rows: Vec::new(),
@@ -129,24 +162,38 @@ impl GitPanel {
             return;
         }
         let root = self.root.clone();
-        let filter = self.filter.clone();
+        let mut filter = git::LogFilter {
+            branch: self.branch.as_ref().map(branch_ref),
+            path: self.filter.clone(),
+            text: self.search.read(cx).value().trim().to_string(),
+        };
         let work = cx.background_spawn(async move {
             if !git::is_repo(&root) {
                 return Err("This project is not a git repository.".to_string());
             }
-            let log = match &filter {
-                Some((path, is_file)) => git::path_log(&root, path, *is_file, LOG_LIMIT)?,
-                None => git::log(&root, LOG_LIMIT)?,
-            };
-            Ok((git::status(&root)?, log))
+            let branches = git::branches(&root).unwrap_or_default();
+            // A branch deleted since it was picked: all of them again.
+            let gone = filter
+                .branch
+                .as_ref()
+                .is_some_and(|picked| !branches.iter().any(|b| &branch_ref(b) == picked));
+            if gone {
+                filter.branch = None;
+            }
+            let log = git::log(&root, &filter, LOG_LIMIT)?;
+            Ok((git::status(&root)?, log, branches, gone))
         });
         self.refresh = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok((changes, log)) => {
+                    Ok((changes, log, branches, gone)) => {
                         this.set_changes(changes);
                         this.log = log;
+                        this.branches = branches;
+                        if gone {
+                            this.branch = None;
+                        }
                         this.error = None;
                     }
                     Err(err) => this.error = Some(err.into()),
@@ -184,6 +231,73 @@ impl GitPanel {
         self.loaded = false;
         self.refresh(cx);
         cx.notify();
+    }
+
+    /// The log of one branch; `None` shows all of them.
+    fn set_branch(&mut self, branch: Option<Branch>, cx: &mut Context<Self>) {
+        self.branch = branch;
+        self.selected = None;
+        self.refresh(cx);
+        cx.notify();
+    }
+
+    /// The repository's website, for links to commits.
+    pub fn set_remote(&mut self, remote: Option<Remote>, cx: &mut Context<Self>) {
+        if remote != self.remote {
+            self.remote = remote;
+            cx.notify();
+        }
+    }
+
+    fn render_branch_filter(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = match &self.branch {
+            Some(branch) => format!("Branch: {}", branch.name),
+            None => "Branch: All".to_string(),
+        };
+        let this = cx.entity().downgrade();
+        let branches = self.branches.clone();
+        let picked = self.branch.as_ref().map(branch_ref);
+        Button::new("git-branch-filter")
+            .label(label)
+            .ghost()
+            .xsmall()
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                let item = |label: String, branch: Option<Branch>| {
+                    let this = this.clone();
+                    let checked = picked == branch.as_ref().map(branch_ref);
+                    PopupMenuItem::new(label)
+                        .checked(checked)
+                        .on_click(move |_, _, cx| {
+                            _ = this.update(cx, |panel, cx| panel.set_branch(branch.clone(), cx));
+                        })
+                };
+                let mut menu = menu
+                    .scrollable(true)
+                    .max_h(px(480.))
+                    .item(item("All Branches".into(), None));
+                for remote in [false, true] {
+                    let group: Vec<&Branch> =
+                        branches.iter().filter(|b| b.remote == remote).collect();
+                    if group.is_empty() {
+                        continue;
+                    }
+                    menu = menu.separator().item(PopupMenuItem::label(if remote {
+                        "Remote Branches"
+                    } else {
+                        "Local Branches"
+                    }));
+                    for branch in group {
+                        let label = if branch.current {
+                            format!("{} (current)", branch.name)
+                        } else {
+                            branch.name.clone()
+                        };
+                        menu = menu.item(item(label, Some(branch.clone())));
+                    }
+                }
+                menu
+            })
     }
 
     fn staged_count(&self) -> usize {
@@ -548,7 +662,27 @@ impl GitPanel {
             highlights.push((byte..byte + ch.len_utf8(), style));
         }
         let selected = self.selected == Some(ix);
-        h_flex()
+        let menu = (!line.hash.is_empty()).then(|| {
+            let hash = line.hash.clone();
+            let remote = self.remote.clone();
+            move |menu: gpui_kit::component::menu::PopupMenu, _: &mut Window, _: &mut Context<_>| {
+                let copy = hash.clone();
+                let menu = menu.item(PopupMenuItem::new("Copy Hash").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                }));
+                match &remote {
+                    Some(remote) => {
+                        let url = remote.commit(&hash);
+                        menu.item(
+                            PopupMenuItem::new(format!("Open on {}", remote.host.name()))
+                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                        )
+                    }
+                    None => menu,
+                }
+            }
+        });
+        let row = h_flex()
             .id(("git-log", ix))
             .w_full()
             .h(px(22.))
@@ -619,8 +753,11 @@ impl GitPanel {
                         .text_color(theme.muted_foreground)
                         .child(line.short.clone()),
                 )
-            })
-            .into_any_element()
+            });
+        match menu {
+            Some(menu) => row.context_menu(menu).into_any_element(),
+            None => row.into_any_element(),
+        }
     }
 }
 
@@ -640,6 +777,12 @@ impl Render for GitPanel {
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Git"),
+            )
+            .child(self.render_branch_filter(cx))
+            .child(
+                div()
+                    .w(px(220.))
+                    .child(Input::new(&self.search).xsmall().cleanable(true)),
             )
             .when_some(self.filter.clone(), |this, (path, _)| {
                 this.child(
@@ -723,18 +866,33 @@ impl Render for GitPanel {
                 )
                 .into_any_element()
             };
-            let log = crate::scrollbar::list(
-                uniform_list(
-                    "git-log",
-                    self.log.len(),
-                    cx.processor(|this, range: Range<usize>, _, cx| {
-                        range.map(|ix| this.render_log_row(ix, cx)).collect()
-                    }),
+            let searched = !self.search.read(cx).value().trim().is_empty();
+            let log = if self.log.is_empty() {
+                div()
+                    .p_3()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(if searched {
+                        "No commits have this in their message, author or hash."
+                    } else {
+                        "No commits"
+                    })
+                    .into_any_element()
+            } else {
+                crate::scrollbar::list(
+                    uniform_list(
+                        "git-log",
+                        self.log.len(),
+                        cx.processor(|this, range: Range<usize>, _, cx| {
+                            range.map(|ix| this.render_log_row(ix, cx)).collect()
+                        }),
+                    )
+                    .track_scroll(&self.log_scroll)
+                    .size_full(),
+                    &self.log_scroll,
                 )
-                .track_scroll(&self.log_scroll)
-                .size_full(),
-                &self.log_scroll,
-            );
+                .into_any_element()
+            };
             h_resizable("git-columns")
                 .child(
                     resizable_panel()
@@ -859,4 +1017,13 @@ pub fn open_commit(
                 ),
         )
     });
+}
+
+/// A branch's full ref, as `git log` takes it.
+fn branch_ref(branch: &Branch) -> String {
+    if branch.remote {
+        format!("refs/remotes/{}", branch.name)
+    } else {
+        format!("refs/heads/{}", branch.name)
+    }
 }

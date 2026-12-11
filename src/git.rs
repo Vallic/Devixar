@@ -47,6 +47,8 @@ pub struct LogLine {
     pub subject: String,
     pub author: String,
     pub date: String,
+    /// The commit's time, in seconds: found commits are sorted by it.
+    pub time: i64,
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
@@ -167,6 +169,40 @@ pub fn create_branch(root: &Path, name: &str) -> Result<String, String> {
     git(root, &["switch", "-c", name]).map(|_| format!("Created and switched to {name}"))
 }
 
+/// The repository's remotes, by name.
+pub fn remotes(root: &Path) -> Vec<String> {
+    git(root, &["remote"])
+        .map(|out| out.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Whether `name` can name a new remote: what git takes, less the odd
+/// characters a shell or a ref would need quoted.
+pub fn valid_remote_name(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.ends_with(".lock")
+}
+
+/// `git remote add`: the repository gets a remote, for pushing to and
+/// pulling from.
+pub fn add_remote(root: &Path, name: &str, url: &str) -> Result<String, String> {
+    if !valid_remote_name(name) {
+        return Err(format!("\"{name}\" cannot name a remote."));
+    }
+    let url = url.trim();
+    if url.is_empty() || url.starts_with('-') || url.contains(char::is_whitespace) {
+        return Err(format!("\"{url}\" is not a repository's URL."));
+    }
+    git(root, &["remote", "add", "--", name, url]).map(|_| format!("Added the remote {name}"))
+}
+
 pub fn fetch(root: &Path) -> Result<String, String> {
     git(root, &["fetch", "--all", "--prune"]).map(|_| "Fetched all remotes".to_string())
 }
@@ -221,22 +257,81 @@ fn parse_status(out: &str) -> Vec<Change> {
 
 const FIELD: char = '\u{1f}';
 
-pub fn log(root: &Path, limit: usize) -> Result<Vec<LogLine>, String> {
+const LOG_FORMAT: &str = "--format=%x1f%H%x1f%h%x1f%D%x1f%s%x1f%an%x1f%ar%x1f%ct";
+
+/// Which commits the log shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogFilter {
+    /// A branch's full ref (`refs/heads/main`, `refs/remotes/origin/main`);
+    /// `None`: all branches.
+    pub branch: Option<String>,
+    /// Only the commits that touched this path (relative to the root), and
+    /// whether it is a file: a file is followed across renames.
+    pub path: Option<(String, bool)>,
+    /// Only the commits whose message or author has this text (any case),
+    /// or whose hash starts with it.
+    pub text: String,
+}
+
+/// The commit log, newest first: with its branch graph, unless it is
+/// filtered by a path or a text (the graph would have gaps).
+pub fn log(root: &Path, filter: &LogFilter, limit: usize) -> Result<Vec<LogLine>, String> {
     let limit = format!("-n{limit}");
-    let out = git(
-        root,
-        &[
-            "log",
-            "--graph",
-            "--all",
-            "--date-order",
-            "--color=never",
-            "--decorate=short",
-            &limit,
-            "--format=%x1f%H%x1f%h%x1f%D%x1f%s%x1f%an%x1f%ar",
-        ],
-    )?;
-    Ok(parse_log(&out))
+    let text = filter.text.trim();
+    let rev = filter.branch.as_deref().unwrap_or("--all");
+    let mut args = vec![
+        "log",
+        "--color=never",
+        "--decorate=short",
+        &limit,
+        LOG_FORMAT,
+    ];
+    if filter.path.is_none() && text.is_empty() {
+        args.extend(["--graph", "--date-order"]);
+    }
+    args.push(rev);
+    fn path_args<'a>(args: &mut Vec<&'a str>, path: &'a Option<(String, bool)>) {
+        if let Some((path, is_file)) = path {
+            if *is_file {
+                args.push("--follow");
+            }
+            args.extend(["--", path.as_str()]);
+        }
+    }
+    if text.is_empty() {
+        path_args(&mut args, &filter.path);
+        return Ok(parse_log(&git(root, &args)?));
+    }
+    // git ANDs --grep with --author: one run for each, merged.
+    let mut found: Vec<LogLine> = Vec::new();
+    for pick in [format!("--grep={text}"), format!("--author={text}")] {
+        let mut args = args.clone();
+        args.extend(["--regexp-ignore-case", "--fixed-strings", pick.as_str()]);
+        path_args(&mut args, &filter.path);
+        found.extend(parse_log(&git(root, &args)?));
+    }
+    if text.len() >= 4 && text.chars().all(|c| c.is_ascii_hexdigit()) {
+        let commit = format!("{text}^{{commit}}");
+        if let Ok(hash) = git(root, &["rev-parse", "--verify", "--quiet", &commit]) {
+            let out = git(
+                root,
+                &[
+                    "log",
+                    "-1",
+                    "--color=never",
+                    "--decorate=short",
+                    LOG_FORMAT,
+                    hash.trim(),
+                ],
+            )?;
+            found.extend(parse_log(&out));
+        }
+    }
+    found.sort_by_key(|line| std::cmp::Reverse(line.time));
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|line| seen.insert(line.hash.clone()));
+    found.truncate(limit[2..].parse().unwrap_or(usize::MAX));
+    Ok(found)
 }
 
 fn parse_log(out: &str) -> Vec<LogLine> {
@@ -262,6 +357,7 @@ fn parse_log(out: &str) -> Vec<LogLine> {
                     subject: get(3),
                     author: get(4),
                     date: get(5),
+                    time: get(6).trim().parse().unwrap_or_default(),
                 }
             }
         })
@@ -396,28 +492,64 @@ pub fn files_patch(old: &Path, new: &Path) -> Result<String, String> {
     )
 }
 
-/// Commits that touched a file or folder, newest first. A file is followed
-/// across renames.
-pub fn path_log(
-    root: &Path,
-    path: &str,
-    is_file: bool,
-    limit: usize,
-) -> Result<Vec<LogLine>, String> {
-    let limit = format!("-n{limit}");
-    let mut args = vec![
-        "log",
-        "--color=never",
-        "--decorate=short",
-        &limit,
-        "--format=%x1f%H%x1f%h%x1f%D%x1f%s%x1f%an%x1f%ar",
-    ];
-    if is_file {
-        args.push("--follow");
-    }
-    args.extend(["--", path]);
-    let out = git(root, &args)?;
-    Ok(parse_log(&out))
+/// Where the current branch is pushed, for links to its pages on the
+/// remote's website.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Upstream {
+    /// The remote's URL: the branch's remote, else `origin`, else the
+    /// first one.
+    pub url: String,
+    /// The branch's name on the remote; `None` when it was not pushed.
+    pub branch: Option<String>,
+    /// The remote's default branch (`origin/HEAD`), what a pull request
+    /// goes into.
+    pub base: String,
+    /// The commit checked out.
+    pub head: String,
+    /// The project's folder in the repository: `""` at its top, else
+    /// `sub/dir/`.
+    pub prefix: String,
+}
+
+pub fn upstream(root: &Path) -> Option<Upstream> {
+    let read = |args: &[&str]| git(root, args).ok().map(|out| out.trim().to_string());
+    let head = read(&["rev-parse", "--verify", "--quiet", "HEAD"])?;
+    let prefix = read(&["rev-parse", "--show-prefix"]).unwrap_or_default();
+    let local = read(&["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    let tracked = local.as_ref().and_then(|local| {
+        let remote = read(&["config", "--get", &format!("branch.{local}.remote")])?;
+        let merge = read(&["config", "--get", &format!("branch.{local}.merge")])?;
+        // "." tracks a local branch.
+        (remote != ".").then(|| (remote, merge.trim_start_matches("refs/heads/").to_string()))
+    });
+    let (remote, branch) = match tracked {
+        Some((remote, branch)) => (remote, Some(branch)),
+        None => {
+            let remotes = read(&["remote"])?;
+            let remote = remotes
+                .lines()
+                .find(|r| *r == "origin")
+                .or_else(|| remotes.lines().next())?
+                .to_string();
+            (remote, None)
+        }
+    };
+    let url = read(&["remote", "get-url", &remote])?;
+    let base = read(&[
+        "symbolic-ref",
+        "--quiet",
+        "--short",
+        &format!("refs/remotes/{remote}/HEAD"),
+    ])
+    .and_then(|b| b.strip_prefix(&format!("{remote}/")).map(str::to_string))
+    .unwrap_or_else(|| "main".to_string());
+    Some(Upstream {
+        url,
+        branch,
+        base,
+        head,
+        prefix,
+    })
 }
 
 /// The top folder of the repository `path` is in.
@@ -617,11 +749,24 @@ pub fn ahead_behind(track: &str) -> (u32, u32) {
 /// The command that pushes the current branch: it sets the upstream on the
 /// first push. No branch name goes on the command line: names may hold
 /// characters the shell reads.
-pub fn push_command(current: Option<&Branch>) -> &'static str {
+/// The command that pushes the current branch. The first push of one sets
+/// its upstream on `remote`: `origin`, else the only remote there is.
+pub fn push_command(current: Option<&Branch>, remote: &str) -> String {
     match current {
-        Some(branch) if branch.upstream.is_none() => "git push -u origin HEAD",
-        _ => "git push",
+        Some(branch) if branch.upstream.is_none() => {
+            format!("git push -u {} HEAD", crate::terminal::shell_quote(remote))
+        }
+        _ => "git push".to_string(),
     }
+}
+
+/// The remote a branch's first push goes to: `origin`, else the first.
+pub fn push_remote(remotes: &[String]) -> &str {
+    remotes
+        .iter()
+        .find(|r| *r == "origin")
+        .or(remotes.first())
+        .map_or("origin", String::as_str)
 }
 
 /// Undoes the uncommitted changes of `targets`, staged or not, so they match
@@ -783,6 +928,18 @@ mod tests {
     }
 
     #[test]
+    fn checks_remote_names() {
+        for good in ["origin", "upstream", "my-fork", "gh.work", "a_b2"] {
+            assert!(valid_remote_name(good), "{good}");
+        }
+        for bad in [
+            "", "-x", ".x", "a b", "a/b", "a..b", "a.", "x.lock", "a;b", "ä",
+        ] {
+            assert!(!valid_remote_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn counts_commits_ahead_and_behind() {
         assert_eq!(ahead_behind("ahead 1"), (1, 0));
         assert_eq!(ahead_behind("behind 7"), (0, 7));
@@ -801,12 +958,22 @@ mod tests {
             upstream: upstream.map(String::from),
             track: String::new(),
         };
-        assert_eq!(push_command(Some(&branch(None))), "git push -u origin HEAD");
         assert_eq!(
-            push_command(Some(&branch(Some("origin/feature")))),
+            push_command(Some(&branch(None)), "origin"),
+            "git push -u origin HEAD"
+        );
+        assert_eq!(
+            push_command(Some(&branch(None)), "my remote"),
+            "git push -u 'my remote' HEAD"
+        );
+        assert_eq!(push_remote(&[]), "origin");
+        assert_eq!(push_remote(&["up".into(), "origin".into()]), "origin");
+        assert_eq!(push_remote(&["up".into(), "fork".into()]), "up");
+        assert_eq!(
+            push_command(Some(&branch(Some("origin/feature"))), "origin"),
             "git push"
         );
-        assert_eq!(push_command(None), "git push");
+        assert_eq!(push_command(None, "origin"), "git push");
     }
 
     #[test]
@@ -865,6 +1032,94 @@ mod tests {
         assert_eq!(status(&dir).unwrap()[0].area, Area::Unstaged);
         commit(&dir, "Second message", true).unwrap();
         assert_eq!(last_message(&dir).as_deref(), Some("Second message"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filters_the_log_by_branch_text_and_path() {
+        let dir = std::env::temp_dir().join(format!("devixar-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::trust::trust_here(&dir);
+        let run = |args: &[&str]| git(&dir, args).unwrap();
+        run(&["init", "--quiet", "--initial-branch=main"]);
+        run(&["config", "user.name", "Ana Author"]);
+        run(&["config", "user.email", "ana@example.invalid"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        let commit_as = |file: &str, message: &str, author: &str| {
+            std::fs::write(dir.join(file), message).unwrap();
+            run(&["add", file]);
+            run(&[
+                "commit",
+                "--quiet",
+                "-m",
+                message,
+                &format!("--author={author} <x@example.invalid>"),
+            ]);
+        };
+        commit_as("a.txt", "Add parser", "Ana Author");
+        run(&["switch", "--quiet", "-c", "feature"]);
+        commit_as("b.txt", "Feature work", "Bo Builder");
+        run(&["switch", "--quiet", "main"]);
+        commit_as("a.txt", "Fix the PARSER", "Ana Author");
+        let subjects = |filter: &LogFilter| -> Vec<String> {
+            log(&dir, filter, 100)
+                .unwrap()
+                .into_iter()
+                .filter(|l| !l.hash.is_empty())
+                .map(|l| l.subject)
+                .collect()
+        };
+        let all = LogFilter::default();
+        assert_eq!(subjects(&all).len(), 3);
+        let main = LogFilter {
+            branch: Some("refs/heads/main".into()),
+            ..Default::default()
+        };
+        assert_eq!(subjects(&main), ["Fix the PARSER", "Add parser"]);
+        // The message in any case, newest first.
+        let text = |t: &str| LogFilter {
+            text: t.into(),
+            ..Default::default()
+        };
+        assert_eq!(subjects(&text("parser")), ["Fix the PARSER", "Add parser"]);
+        // The author, and no regular expression.
+        assert_eq!(subjects(&text("bo build")), ["Feature work"]);
+        assert!(subjects(&text("P.rser")).is_empty());
+        // A hash's start.
+        let hash = run(&["rev-parse", "feature"]);
+        assert_eq!(subjects(&text(&hash[..7])), ["Feature work"]);
+        // Text and branch together.
+        let both = LogFilter {
+            text: "work".into(),
+            ..main.clone()
+        };
+        assert!(subjects(&both).is_empty());
+        let path = LogFilter {
+            path: Some(("b.txt".into(), true)),
+            ..Default::default()
+        };
+        assert_eq!(subjects(&path), ["Feature work"]);
+
+        // Links: no remote, nothing; then origin, not pushed yet.
+        assert_eq!(upstream(&dir), None);
+        assert!(remotes(&dir).is_empty());
+        assert!(add_remote(&dir, "-x", "git@github.com:o/r.git").is_err());
+        assert!(add_remote(&dir, "origin", "--upload-pack=x").is_err());
+        add_remote(&dir, "origin", " git@github.com:o/r.git ").unwrap();
+        assert!(add_remote(&dir, "origin", "git@github.com:o/r.git").is_err());
+        assert_eq!(remotes(&dir), ["origin"]);
+        let up = upstream(&dir).unwrap();
+        assert_eq!(up.url, "git@github.com:o/r.git");
+        assert_eq!(up.branch, None);
+        assert_eq!(up.base, "main");
+        assert_eq!(up.prefix, "");
+        run(&["config", "branch.main.remote", "origin"]);
+        run(&["config", "branch.main.merge", "refs/heads/trunk"]);
+        assert_eq!(upstream(&dir).unwrap().branch.as_deref(), Some("trunk"));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        crate::trust::trust_here(&dir.join("sub"));
+        assert_eq!(upstream(&dir.join("sub")).unwrap().prefix, "sub/");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1005,7 +1260,7 @@ mod tests {
         assert_eq!(branches.iter().any(|b| b.current), on_branch);
         // Before the first commit there is no log.
         if git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok() {
-            assert!(!log(root, 5).unwrap().is_empty());
+            assert!(!log(root, &LogFilter::default(), 5).unwrap().is_empty());
         }
         status(root).unwrap();
     }

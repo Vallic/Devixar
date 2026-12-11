@@ -24,7 +24,14 @@ starts from its message. Commit and Push pushes right after.
 Push and pull run in a terminal tab named "Git: Push" or "Git: Pull", so
 a password, a key's passphrase or a host-key question is asked there, and
 Ctrl+C stops them. The first push of a new branch sets its upstream on
-`origin`. Fetch runs in the background.
+`origin`, or on the only remote when there is no `origin`. Fetch runs in
+the background.
+
+A repository without a remote has **Add Remote…** in the branch switcher
+(and Find Action → "Git: Add Remote…" adds another one any time): a name,
+`origin` to begin with, and the URL the hosting site gives for cloning,
+`git@github.com:owner/repo.git` or `https://…`. Tick "Push … there now"
+to push the current branch right away and track it.
 
 ## In the project tree and the tabs
 
@@ -84,13 +91,50 @@ commit log, drawn as a branch graph.
 - Tick a file to stage it, untick it to unstage it.
 - Click a file to see its diff.
 - Click a commit to see its message and changed files, and any of those
-  files for its diff.
+  files for its diff. Right-click it to copy its hash or open it on the
+  repository's website.
+- **Branch:** the log shows all branches, or the one picked here, local
+  or remote.
+- **Search:** the field next to it keeps the commits whose message or
+  author has the text (in any case), or whose hash starts with it. The
+  graph is left out while searching.
 
 Diffs show side by side or unified. Right-click a file or folder for its
 Git history or its diff.
 
 Git is used through the `git` command. Version control has its own section
 in the [Settings](settings.md) window.
+
+## On GitHub, GitLab and Gitea
+
+When the repository's remote is on GitHub, GitLab or Gitea (Forgejo and
+Codeberg too), the branch switcher in the title bar has:
+
+- **Open on GitHub**: the branch's page, or the repository's when the
+  branch was not pushed.
+- **Create Pull Request on GitHub** (a Merge Request on GitLab): of the
+  current branch into the remote's default branch. The branch has to be
+  pushed first.
+- **Open File on GitHub** and **Copy GitHub Link to File**: the active
+  file, with the selected lines (or the caret's line) marked.
+
+The editor's right-click menu has the last two too ("Git: Open on GitHub",
+"Git: Copy GitHub Link"), and Find Action all four. The remote is the
+current branch's, else `origin`. A file link names the branch as it is
+on the remote, or the commit when the branch was not pushed; the lines
+are the ones in your copy, so a file changed since the last push may be
+off by a few.
+
+The kind of host is told by its name (github, gitlab, gitea, forgejo or
+codeberg in it). For a server with another name, or an SSH alias from
+`~/.ssh/config`, say what it is in settings.toml; after the kind, the web
+address when the pages are on another host than the remote's:
+
+```toml
+[git_hosts]
+"git.example.com" = "gitlab"
+"github-work" = "github https://github.com"
+```
 
 ## Local history
 

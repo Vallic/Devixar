@@ -35,6 +35,7 @@ mod fonts;
 mod frameworks;
 mod git;
 mod git_panel;
+mod git_remote;
 mod grammars;
 mod grid;
 mod hooks;

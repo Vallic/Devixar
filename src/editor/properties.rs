@@ -12,7 +12,7 @@ use gpui_kit::*;
 use super::encoding::FileEncoding;
 use super::{
     CopyPath, CopyReference, CopyRelativePath, EditorPane, EditorPaneEvent, Preview, PreviewLayout,
-    Reading, SaveKind, load_file, titles,
+    Reading, SaveKind, read_again, titles,
 };
 use crate::code_style;
 use crate::languages::{LanguageDef, Languages};
@@ -161,7 +161,7 @@ impl EditorPane {
             );
             return;
         }
-        let loaded = match load_file(&tab.path, Reading::As(encoding)) {
+        let loaded = match read_again(tab, Reading::As(encoding)) {
             Ok(loaded) => loaded,
             Err(err) => {
                 window.push_notification(err, cx);
