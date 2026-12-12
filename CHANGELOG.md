@@ -7,6 +7,21 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
+## [Unreleased]
+
+### Added
+
+- Shift+click in the terminal moves the end of the selection there: click
+  where it starts, scroll, Shift+click where it ends.
+
+### Fixed
+
+- Selecting in the terminal reaches output out of sight: dragging past the
+  top or bottom of the terminal scrolls it, faster the farther the pointer
+  is, and scrolling with the wheel while dragging takes the selection
+  along. The selection also follows the pointer off the terminal's sides
+  and ends where the button is let go, over the terminal or not.
+
 ## [0.2.4] - 2026-12-11
 
 ### Added

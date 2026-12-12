@@ -165,6 +165,12 @@ pub struct TerminalView {
     focus_handle: FocusHandle,
     layout: Rc<Cell<Option<Layout>>>,
     selecting: bool,
+    /// Where the pointer is while a selection is dragged, over the
+    /// terminal or not.
+    drag_at: Option<Point<Pixels>>,
+    /// Scrolls the output while a selection is dragged past its top or
+    /// bottom edge.
+    autoscroll: Option<Task<()>>,
     /// Where the shell started: paths in the output are looked for here
     /// too, after the folder the shell is in now.
     start_folder: Option<PathBuf>,
@@ -200,6 +206,8 @@ impl TerminalView {
             focus_handle: cx.focus_handle(),
             layout: Rc::new(Cell::new(None)),
             selecting: false,
+            drag_at: None,
+            autoscroll: None,
             start_folder: None,
             pointer: None,
             hovered: None,
@@ -1202,10 +1210,18 @@ impl TerminalView {
                     3 => SelectionType::Lines,
                     _ => SelectionType::Simple,
                 };
+                // Shift+click moves the end of the selection there, as in
+                // other terminals: click, scroll, Shift+click.
+                let extend = event.modifiers.shift && event.click_count == 1;
                 if let Some(session) = &self.session {
-                    session.term().lock().selection = Some(Selection::new(ty, point, side));
+                    let mut term = session.term().lock();
+                    match term.selection.as_mut() {
+                        Some(selection) if extend => selection.update(point, side),
+                        _ => term.selection = Some(Selection::new(ty, point, side)),
+                    }
                 }
                 self.selecting = true;
+                self.drag_at = None;
                 cx.notify();
             }
             MouseButton::Middle => {
@@ -1226,6 +1242,7 @@ impl TerminalView {
         if event.pressed_button.is_none() {
             // A press that was released elsewhere is over.
             self.link_press = None;
+            self.end_selection(cx);
             self.refresh_hover(cx);
             self.report_motion(None, event.position, &event.modifiers);
             return;
@@ -1262,16 +1279,119 @@ impl TerminalView {
             self.report_motion(Some(button), event.position, &event.modifiers);
             return;
         }
+        self.drag_selection(event.position, &event.modifiers, cx);
+    }
+
+    /// The pointer moved elsewhere in the window, off the terminal: a
+    /// selection being dragged follows it.
+    fn on_mouse_move_outside(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if !self.selecting {
             return;
         }
-        if let (Some((point, side)), Some(session)) =
-            (self.grid_point(event.position), &self.session)
+        if event.pressed_button != Some(MouseButton::Left) {
+            // Released where it was not seen.
+            self.end_selection(cx);
+            return;
+        }
+        self.drag_selection(event.position, &event.modifiers, cx);
+    }
+
+    /// Moves the end of the selection being dragged to a position in the
+    /// window. Above or below the grid the output scrolls, on a timer
+    /// while the pointer rests there, so the selection can reach lines out
+    /// of sight.
+    fn drag_selection(
+        &mut self,
+        position: Point<Pixels>,
+        modifiers: &Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.selecting || self.mouse_mode(modifiers) {
+            return;
+        }
+        // Still a click on a link, not a selection.
+        if self
+            .link_press
+            .as_ref()
+            .is_some_and(|press| !press.moved && near(press.at, position))
         {
+            return;
+        }
+        self.drag_at = Some(position);
+        self.extend_selection(position, cx);
+        if self.autoscroll.is_none() && self.autoscroll_lines(position).is_some() {
+            self.autoscroll = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(AUTOSCROLL_TICK).await;
+                    match this.update(cx, |view, cx| view.autoscroll_tick(cx)) {
+                        Ok(true) => {}
+                        _ => break,
+                    }
+                }
+            }));
+        }
+    }
+
+    /// Moves the end of the selection to the cell at a position; past the
+    /// edges of the grid, to the nearest cell.
+    fn extend_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if let (Some((point, side)), Some(session)) = (self.grid_point(position), &self.session) {
             if let Some(selection) = session.term().lock().selection.as_mut() {
                 selection.update(point, side);
             }
             cx.notify();
+        }
+    }
+
+    /// How many lines a drag at a position scrolls by each tick: up into
+    /// the scrollback above the grid, down below it, faster the farther the
+    /// pointer is. None over the grid.
+    fn autoscroll_lines(&self, position: Point<Pixels>) -> Option<i32> {
+        let layout = self.layout.get()?;
+        let top = layout.origin.y;
+        let bottom = top + layout.cell.height * layout.lines as f32;
+        let (distance, up) = if position.y < top {
+            (top - position.y, true)
+        } else if position.y >= bottom {
+            (position.y - bottom, false)
+        } else {
+            return None;
+        };
+        let lines = (f32::from(distance) / f32::from(layout.cell.height)) as i32 + 1;
+        let lines = lines.min(AUTOSCROLL_MAX_LINES);
+        Some(if up { lines } else { -lines })
+    }
+
+    /// One step of scrolling while a selection is dragged past an edge.
+    /// False, and over, when the drag ended or came back over the grid.
+    fn autoscroll_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let step = self
+            .drag_at
+            .filter(|_| self.selecting)
+            .and_then(|position| Some((position, self.autoscroll_lines(position)?)));
+        let (Some((position, lines)), Some(session)) = (step, &self.session) else {
+            self.autoscroll = None;
+            return false;
+        };
+        let offset = || session.term().lock().grid().display_offset();
+        let before = offset();
+        session.scroll(Scroll::Delta(lines));
+        if offset() != before {
+            self.extend_selection(position, cx);
+        }
+        true
+    }
+
+    /// The selection is made: it becomes the primary selection.
+    fn end_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.selecting {
+            return;
+        }
+        self.selecting = false;
+        self.drag_at = None;
+        self.autoscroll = None;
+        if let Some(text) = self.selection_text() {
+            write_primary(text, cx);
         }
     }
 
@@ -1335,11 +1455,17 @@ impl TerminalView {
             return;
         }
         if self.selecting {
-            self.selecting = false;
-            if let Some(text) = self.selection_text() {
-                write_primary(text, cx);
-            }
+            self.end_selection(cx);
             self.refresh_hover(cx);
+        }
+    }
+
+    /// A button let go elsewhere in the window, off the terminal: a
+    /// selection dragged there is made.
+    fn on_mouse_up_outside(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if event.button == MouseButton::Left && self.selecting {
+            self.link_press = None;
+            self.end_selection(cx);
         }
     }
 
@@ -1377,6 +1503,8 @@ impl TerminalView {
             session.write(seq.into_bytes());
         } else {
             session.scroll(Scroll::Delta(lines));
+            // Scrolling while a selection is dragged takes it along.
+            self.drag_selection(event.position, &event.modifiers, cx);
         }
         cx.stop_propagation();
         self.pointer = Some((event.position, event.modifiers));
@@ -1384,6 +1512,11 @@ impl TerminalView {
         cx.notify();
     }
 }
+
+/// How often the output scrolls while a selection is dragged past an edge.
+const AUTOSCROLL_TICK: Duration = Duration::from_millis(50);
+/// The most lines one tick scrolls by, with the pointer far past the edge.
+const AUTOSCROLL_MAX_LINES: i32 = 20;
 
 /// Whether two positions are one click apart at most, not a drag.
 fn near(a: Point<Pixels>, b: Point<Pixels>) -> bool {
@@ -1551,6 +1684,7 @@ impl Render for TerminalView {
                 });
 
         let view = cx.entity().downgrade();
+        let drag_view = view.clone();
         // The menu sits on a child: on the focused root its Shift+F10 would
         // take over Rerun Task's.
         let surface = div()
@@ -1605,9 +1739,31 @@ impl Render for TerminalView {
                         };
                         layout_cell.set(Some(layout));
                         this.update(cx, |view, _| view.resize(layout));
-                        (layout, font)
+                        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                        (layout, font, hitbox)
                     },
-                    move |_bounds, (layout, font), window, cx| {
+                    move |_bounds, (layout, font, hitbox), window, cx| {
+                        // A selection is dragged on when the pointer leaves
+                        // the terminal: the surface hears it only over it.
+                        window.on_mouse_event({
+                            let (view, hitbox) = (drag_view.clone(), hitbox.clone());
+                            move |event: &MouseMoveEvent, phase, window, cx| {
+                                if phase == DispatchPhase::Bubble && !hitbox.is_hovered(window) {
+                                    _ = view.update(cx, |view, cx| {
+                                        view.on_mouse_move_outside(event, cx)
+                                    });
+                                }
+                            }
+                        });
+                        window.on_mouse_event({
+                            let view = drag_view.clone();
+                            move |event: &MouseUpEvent, phase, window, cx| {
+                                if phase == DispatchPhase::Bubble && !hitbox.is_hovered(window) {
+                                    _ = view
+                                        .update(cx, |view, cx| view.on_mouse_up_outside(event, cx));
+                                }
+                            }
+                        });
                         let link = link.as_ref();
                         let find = find_paint.as_ref();
                         paint_grid(
