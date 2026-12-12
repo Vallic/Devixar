@@ -7,6 +7,35 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
+## [0.2.5] - 2026-12-12
+
+### Added
+
+- Shift+click in the terminal moves the end of the selection there: click
+  where it starts, scroll, Shift+click where it ends.
+- Database connections only for you, in one project: the Databases tool
+  window's plus button adds a connection either to the project's
+  `.devixar/databases.toml`, which can be committed, or to your own
+  `databases.toml`, which is in no project. There `projects` lists the
+  project folders a connection shows in, so production and your own
+  accounts stay out of the repository.
+- Databases through SSH: `ssh = "user@host"` (or a Host of
+  `~/.ssh/config`) reaches a database only that server can, through a
+  tunnel Devixar keeps open while it runs. It signs in with your SSH agent
+  or `ssh_key` and follows `~/.ssh/config`, ProxyJump included.
+
+### Fixed
+
+- Selecting in the terminal reaches output out of sight: dragging past the
+  top or bottom of the terminal scrolls it, faster the farther the pointer
+  is, and scrolling with the wheel while dragging takes the selection
+  along. The selection also follows the pointer off the terminal's sides
+  and ends where the button is let go, over the terminal or not.
+- Saving your own `databases.toml` in Devixar updates the Databases tool
+  window.
+- A database error from MariaDB's client is no longer hidden behind its
+  warning about signing in without a password.
+
 ## [0.2.4] - 2026-12-11
 
 ### Added
@@ -771,7 +800,8 @@ The first release.
   app or the terminal, before tasks and git operations, and on closing a
   tab; it never overwrites a file changed on disk.
 
-[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.2.5...HEAD
+[0.2.5]: https://github.com/Vallic/Devixar/releases/tag/v0.2.5
 [0.2.4]: https://github.com/Vallic/Devixar/releases/tag/v0.2.4
 [0.2.3]: https://github.com/Vallic/Devixar/releases/tag/v0.2.3
 [0.2.2]: https://github.com/Vallic/Devixar/releases/tag/v0.2.2

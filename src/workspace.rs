@@ -666,6 +666,7 @@ impl Workspace {
                 this.save_session(cx);
                 // Claude Code's lock file goes with the window.
                 this.ide = Default::default();
+                crate::ssh_tunnel::close_all();
                 async {}
             }),
         ];
@@ -3000,6 +3001,9 @@ impl Workspace {
                     if !problems.is_empty() {
                         window.push_notification(problems.join("\n"), cx);
                     }
+                }
+                if saved.as_deref() == Some(crate::db::user_config_path().as_path()) {
+                    self.databases.update(cx, |panel, cx| panel.refresh(cx));
                 }
                 if saved.as_deref() == Some(crate::settings::settings_path().as_path())
                     || theme_file
