@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -535,6 +535,7 @@ impl DatabasesPanel {
         cx.emit(DatabasesEvent::Open(path));
     }
 
+    /// Opens the project's databases.toml: shared, it can be committed.
     fn open_config(&mut self, cx: &mut Context<Self>) {
         let path = self.root.join(".devixar/databases.toml");
         if !path.exists() {
@@ -542,6 +543,26 @@ impl DatabasesPanel {
                 _ = std::fs::create_dir_all(dir);
             }
             _ = std::fs::write(&path, db::CONFIG_TEMPLATE);
+        }
+        cx.emit(DatabasesEvent::Open(path));
+    }
+
+    /// Opens the user's own databases.toml, with an example limited to this
+    /// project the first time: in no project, so never committed.
+    fn open_user_config(&mut self, cx: &mut Context<Self>) {
+        let path = db::user_config_path();
+        let text = std::fs::read_to_string(&path).ok();
+        if !text
+            .as_deref()
+            .is_some_and(|text| db::names_project(text, &self.root))
+        {
+            let mut text = text.unwrap_or_default();
+            let example = db::user_template(&self.root, text.is_empty());
+            text.push_str(&example);
+            if let Some(dir) = path.parent() {
+                _ = std::fs::create_dir_all(dir);
+            }
+            _ = std::fs::write(&path, text);
         }
         cx.emit(DatabasesEvent::Open(path));
     }
@@ -853,7 +874,7 @@ impl Render for DatabasesPanel {
         let status = if !self.loaded {
             "Looking for databases…".to_string()
         } else if self.connections.is_empty() {
-            "No databases found. Add one in .devixar/databases.toml.".to_string()
+            "No databases found. Add one with the plus button.".to_string()
         } else {
             let n = self.connections.len();
             format!("{n} {}", if n == 1 { "connection" } else { "connections" })
@@ -904,14 +925,38 @@ impl Render for DatabasesPanel {
                                 }
                             })),
                     )
-                    .child(
+                    .child({
+                        let panel = cx.entity().downgrade();
                         Button::new("db-config")
                             .icon(IconName::Plus)
                             .ghost()
                             .small()
-                            .tooltip("Add a connection (.devixar/databases.toml)")
-                            .on_click(cx.listener(|this, _, _, cx| this.open_config(cx))),
-                    )
+                            .tooltip("Add a connection")
+                            .dropdown_menu(move |menu, _, _| {
+                                let item = |label: &str, yours: bool| {
+                                    let panel = panel.clone();
+                                    PopupMenuItem::new(label.to_string()).on_click(
+                                        move |_, _, cx| {
+                                            _ = panel.update(cx, |this, cx| {
+                                                if yours {
+                                                    this.open_user_config(cx)
+                                                } else {
+                                                    this.open_config(cx)
+                                                }
+                                            });
+                                        },
+                                    )
+                                };
+                                menu.item(item(
+                                    "For Everyone with the Project (.devixar/databases.toml)",
+                                    false,
+                                ))
+                                .item(item(
+                                    "Only for Me, in This Project (your databases.toml)",
+                                    true,
+                                ))
+                            })
+                    })
                     .child(
                         Button::new("db-refresh")
                             .icon(IconName::RefreshCw)

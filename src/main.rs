@@ -71,6 +71,7 @@ mod shortcuts;
 mod signature;
 mod snippet;
 mod sql_complete;
+mod ssh_tunnel;
 mod structure_panel;
 mod symbols;
 mod tasks;

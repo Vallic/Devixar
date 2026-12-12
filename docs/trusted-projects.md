@@ -30,7 +30,7 @@ In restricted mode:
 | Git | Doesn't run: no changes, blame, history or switching branches (the branch's name is read from `.git/HEAD`). |
 | Tasks, Build, Run, the test at the cursor, Debug | Ask to trust the project instead. |
 | Reformat with a formatter command | Asks to trust the project. On Ctrl+S with `format_on_save`, the file is saved without it. |
-| `.devixar/databases.toml` | Not read (a connection's `password_command` is a shell command). DDEV, `.env` and Compose databases are still found. |
+| `.devixar/databases.toml` | Not read (a connection's `password_command` is a shell command, and `ssh` signs in to a server). DDEV, `.env` and Compose databases are still found, and so are your own `databases.toml`'s connections for the project. |
 
 Your own things are not the project's, and work as usual: extensions
 (which you installed), the terminal, coding agents you start (which ask

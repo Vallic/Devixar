@@ -5,7 +5,9 @@
 //!
 //! Connections are found in the project (DDEV, Laravel and Symfony `.env`
 //! files, Compose database containers, SQLite files) and read from
-//! `.devixar/databases.toml` and the user's `databases.toml`.
+//! `.devixar/databases.toml` and the user's `databases.toml`, whose
+//! connections can be limited to some projects. A connection can go
+//! through an SSH tunnel (crate::ssh_tunnel).
 
 use std::io::{Read as _, Write as _};
 use std::ops::Range;
@@ -16,6 +18,7 @@ use anyhow::{Context as _, anyhow, bail};
 use serde::Deserialize;
 
 use crate::containers::{Container, Engine};
+use crate::ssh_tunnel::{self, Ssh};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -47,6 +50,14 @@ impl Kind {
 
     fn mysql_family(self) -> bool {
         matches!(self, Kind::MySql | Kind::MariaDb)
+    }
+
+    fn default_port(self) -> u16 {
+        match self {
+            Kind::MySql | Kind::MariaDb => 3306,
+            Kind::Postgres => 5432,
+            Kind::Sqlite => 0,
+        }
     }
 
     /// Quotes a table or column name.
@@ -115,6 +126,9 @@ pub struct Connection {
     pub database: Option<String>,
     /// SQLite.
     pub path: Option<PathBuf>,
+    /// Through an SSH tunnel: `host` and `port` are then as the SSH host
+    /// sees them.
+    pub ssh: Option<Ssh>,
 }
 
 impl Connection {
@@ -131,11 +145,30 @@ impl Connection {
         match &self.via {
             Via::Container { name, .. } => format!("{} in {name}{db}", self.kind.label()),
             Via::Host => {
-                let host = self.host.as_deref().unwrap_or("localhost");
+                let host = match self.through_ssh() {
+                    Some((_, host, _)) => host,
+                    None => self.host.as_deref().unwrap_or("localhost"),
+                };
                 let port = self.port.map(|p| format!(":{p}")).unwrap_or_default();
-                format!("{} on {host}{port}{db}", self.kind.label())
+                let through = self
+                    .ssh
+                    .as_ref()
+                    .map(|ssh| format!(" through {}", ssh.target))
+                    .unwrap_or_default();
+                format!("{} on {host}{port}{db}{through}", self.kind.label())
             }
         }
+    }
+
+    /// Where the database is as the SSH host sees it: its localhost and
+    /// the kind's port unless told.
+    fn through_ssh(&self) -> Option<(&Ssh, &str, u16)> {
+        let ssh = self.ssh.as_ref()?;
+        Some((
+            ssh,
+            self.host.as_deref().unwrap_or("127.0.0.1"),
+            self.port.unwrap_or(self.kind.default_port()),
+        ))
     }
 }
 
@@ -220,19 +253,27 @@ fn client_command(conn: &Connection) -> anyhow::Result<Command> {
             Ok(cmd)
         }
         (Via::Host, kind) => {
+            // Through SSH the client reaches the tunnel's end here.
+            let (host, port) = match conn.through_ssh() {
+                Some((ssh, host, port)) => (
+                    Some("127.0.0.1".to_string()),
+                    Some(ssh_tunnel::open(ssh, host, port)?),
+                ),
+                None => (conn.host.clone(), conn.port),
+            };
             let mut cmd = if kind.mysql_family() {
                 let bin = crate::languages::which("mariadb")
                     .or_else(|| crate::languages::which("mysql"))
                     .ok_or_else(|| anyhow!("no MySQL client is installed (dnf install mariadb, apt install mariadb-client, brew install mysql-client)"))?;
                 let mut cmd = Command::new(bin);
                 cmd.args(["--batch", "--default-character-set=utf8mb4"]);
-                if let Some(host) = &conn.host {
+                if let Some(host) = &host {
                     cmd.arg(format!("--host={host}"));
                     if host != "localhost" {
                         cmd.arg("--protocol=TCP");
                     }
                 }
-                if let Some(port) = conn.port {
+                if let Some(port) = port {
                     cmd.arg(format!("--port={port}"));
                 }
                 if let Some(user) = &conn.user {
@@ -258,10 +299,10 @@ fn client_command(conn: &Connection) -> anyhow::Result<Command> {
                     "-v",
                     "ON_ERROR_STOP=1",
                 ]);
-                if let Some(host) = &conn.host {
+                if let Some(host) = &host {
                     cmd.args(["-h", host]);
                 }
-                if let Some(port) = conn.port {
+                if let Some(port) = port {
                     cmd.args(["-p", &port.to_string()]);
                 }
                 if let Some(user) = &conn.user {
@@ -346,6 +387,11 @@ pub fn run(conn: &Connection, sql: &str) -> anyhow::Result<Outcome> {
             Kind::Postgres => {}
         }
     }
+    let tunnel = conn.through_ssh();
+    if let Some((ssh, host, port)) = tunnel {
+        // Only what this statement makes the tunnel say.
+        ssh_tunnel::take_messages(ssh, host, port);
+    }
     let mut child = client_command(conn)?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -370,7 +416,15 @@ pub fn run(conn: &Connection, sql: &str) -> anyhow::Result<Outcome> {
     let status = child.wait()?;
     _ = writer.join();
     if !status.success() && !cut {
-        bail!("{}", clean_error(&stderr, conn));
+        let mut error = clean_error(&stderr, conn);
+        // "connect failed: Connection refused": nothing listens at that
+        // address on the SSH host.
+        if let Some((ssh, host, port)) = tunnel {
+            for message in ssh_tunnel::take_messages(ssh, host, port) {
+                error.push_str(&format!("\nssh {}: {message}", ssh.target));
+            }
+        }
+        bail!("{error}");
     }
     let text = String::from_utf8_lossy(&stdout);
     let (columns, mut table) = match conn.kind {
@@ -435,7 +489,12 @@ fn clean_error(stderr: &str, conn: &Connection) -> String {
     }
     let re = regex::Regex::new(r"^ERROR (\d+) \(([0-9A-Z]+)\) at line \d+: ").expect("pattern");
     text.lines()
-        .filter(|l| !l.starts_with("mysql: [Warning]") && !l.contains("Deprecated program name"))
+        .filter(|l| {
+            !l.starts_with("mysql: [Warning]")
+                && !l.contains("Deprecated program name")
+                // MariaDB 11.4's client, signing in without a password.
+                && !l.starts_with("WARNING: option --ssl-verify-server-cert")
+        })
         .map(|l| re.replace(l, "ERROR $1 ($2): ").to_string())
         .collect::<Vec<_>>()
         .join("\n")
@@ -830,12 +889,13 @@ pub fn detect(root: &Path, containers: &[Container]) -> (Vec<Connection>, Vec<St
     found.extend(dotenv_connections(root, containers, has_ddev));
     found.extend(compose_connections(root, containers, &found));
     found.extend(sqlite_files(root));
-    for (path, source) in [
-        (root.join(".devixar/databases.toml"), "databases.toml"),
+    for (path, source, yours) in [
         (
-            crate::settings::config_dir().join("databases.toml"),
-            "your databases.toml",
+            root.join(".devixar/databases.toml"),
+            "databases.toml",
+            false,
         ),
+        (user_config_path(), "your databases.toml", true),
     ] {
         // Its password_command is a shell command, run when connecting.
         if source == "databases.toml" && path.exists() && !crate::trust::is_trusted(root) {
@@ -845,7 +905,7 @@ pub fn detect(root: &Path, containers: &[Container]) -> (Vec<Connection>, Vec<St
             ));
             continue;
         }
-        match configured(&path, root, source) {
+        match configured(&path, root, source, yours) {
             Ok(list) => found.extend(list),
             Err(err) => problems.push(format!("{}: {err:#}", path.display())),
         }
@@ -928,6 +988,7 @@ fn ddev(root: &Path, containers: &[Container]) -> Option<Connection> {
         password: None,
         database: Some("db".into()),
         path: None,
+        ssh: None,
     })
 }
 
@@ -1072,6 +1133,7 @@ fn dotenv_connections(root: &Path, containers: &[Container], has_ddev: bool) -> 
             password: url.password.map(Secret::Plain),
             database: url.database.clone(),
             path: None,
+            ssh: None,
         };
         if url.kind == Kind::Sqlite {
             let path = url
@@ -1168,6 +1230,7 @@ fn compose_connections(
                 password: None,
                 database: None,
                 path: None,
+                ssh: None,
             })
         })
         .collect()
@@ -1234,6 +1297,7 @@ fn sqlite_files(root: &Path) -> Vec<Connection> {
                     password: None,
                     database: None,
                     path: Some(path),
+                    ssh: None,
                 });
             }
         }
@@ -1266,16 +1330,84 @@ struct ConfigEntry {
     path: Option<PathBuf>,
     container: Option<String>,
     engine: Option<String>,
+    /// Your own file only: the project folders it shows in; every project
+    /// without it.
+    projects: Option<Vec<String>>,
+    ssh: Option<String>,
+    ssh_port: Option<u16>,
+    ssh_key: Option<String>,
 }
 
-fn configured(path: &Path, root: &Path, source: &str) -> anyhow::Result<Vec<Connection>> {
+/// The user's own databases.toml: never in a project, so never committed.
+pub fn user_config_path() -> PathBuf {
+    crate::settings::config_dir().join("databases.toml")
+}
+
+/// `~/shop` as the home folder's `shop`.
+fn expand_home(path: &str) -> PathBuf {
+    let rest = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\"));
+    match (rest, dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        (None, Some(home)) if path == "~" => home,
+        _ => PathBuf::from(path),
+    }
+}
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    canonical(a) == canonical(b)
+}
+
+/// A project folder as written in `projects`: from the home folder, `~/shop`.
+fn project_entry(root: &Path) -> String {
+    let shown = match dirs::home_dir().and_then(|home| root.strip_prefix(home).ok()) {
+        Some(rest) if !rest.as_os_str().is_empty() => format!("~/{}", rest.display()),
+        _ => root.display().to_string(),
+    };
+    toml::Value::String(shown).to_string()
+}
+
+/// Whether the user's databases.toml names this project already.
+pub fn names_project(text: &str, root: &Path) -> bool {
+    text.contains(&project_entry(root)) || text.contains(&root.display().to_string())
+}
+
+/// The connections of a databases.toml: the project's, or the user's own
+/// (`yours`), where an entry can name the projects it is for.
+fn configured(
+    path: &Path,
+    root: &Path,
+    source: &str,
+    yours: bool,
+) -> anyhow::Result<Vec<Connection>> {
     let Some(text) = read(path) else {
         return Ok(Vec::new());
     };
     let file: ConfigFile = toml::from_str(&text)?;
     file.database
         .into_iter()
+        .filter_map(|e| {
+            let Some(projects) = &e.projects else {
+                return Some(Ok(e));
+            };
+            if !yours {
+                return Some(Err(anyhow!(
+                    "{}: projects belongs in your own {}; this file is the project's",
+                    e.name,
+                    user_config_path().display()
+                )));
+            }
+            let mut folders = projects.iter().map(|p| expand_home(p));
+            if let Some(odd) = projects.iter().find(|p| !expand_home(p).is_absolute()) {
+                return Some(Err(anyhow!(
+                    "{}: projects lists project folders, as /home/me/shop or ~/shop, not {odd:?}",
+                    e.name
+                )));
+            }
+            folders.any(|f| same_folder(&f, root)).then_some(Ok(e))
+        })
         .map(|e| {
+            let e = e?;
             let url = e
                 .url
                 .as_deref()
@@ -1319,6 +1451,31 @@ fn configured(path: &Path, root: &Path, source: &str) -> anyhow::Result<Vec<Conn
                 }
                 None => Via::Host,
             };
+            let ssh = match (e.ssh, e.ssh_port, e.ssh_key) {
+                (Some(target), port, key) => {
+                    if matches!(via, Via::Container { .. }) {
+                        bail!("{}: ssh and container do not go together", e.name);
+                    }
+                    if kind == Kind::Sqlite {
+                        bail!(
+                            "{}: ssh is for MySQL, MariaDB and PostgreSQL; SQLite files are read here",
+                            e.name
+                        );
+                    }
+                    let ssh = Ssh {
+                        target,
+                        port,
+                        key: key.map(|k| expand_home(&k)),
+                    };
+                    ssh.check().map_err(|err| anyhow!("{}: {err}", e.name))?;
+                    Some(ssh)
+                }
+                (None, None, None) => None,
+                (None, ..) => bail!(
+                    "{}: ssh_port and ssh_key go with ssh = \"user@host\"",
+                    e.name
+                ),
+            };
             let sqlite_path = e.path.or_else(|| {
                 (kind == Kind::Sqlite)
                     .then(|| {
@@ -1344,16 +1501,21 @@ fn configured(path: &Path, root: &Path, source: &str) -> anyhow::Result<Vec<Conn
                         .and_then(|u| u.database.clone())
                 }),
                 path: sqlite_path.map(|p| if p.is_absolute() { p } else { root.join(p) }),
+                ssh,
             })
         })
         .collect()
 }
 
 /// The commented example added to a new `.devixar/databases.toml`.
-pub const CONFIG_TEMPLATE: &str = r#"# Database connections for the Databases tool window. Found by Devixar
-# without this file: DDEV, Laravel/Symfony .env, Compose database
-# containers, SQLite files. Keep passwords out of files you commit: use
-# password_env or password_command.
+pub const CONFIG_TEMPLATE: &str = r#"# Database connections for the Databases tool window, shared with everyone
+# who has the project: this file can be committed. Found by Devixar without
+# it: DDEV, Laravel/Symfony .env, Compose database containers, SQLite files.
+#
+# Keep passwords out of it: use password_env or password_command. A
+# connection only you should have (production, your own account) goes in
+# your own databases.toml instead, limited to this project: the plus
+# button's "Only for Me".
 #
 # [[database]]
 # name = "Staging"
@@ -1367,11 +1529,50 @@ pub const CONFIG_TEMPLATE: &str = r#"# Database connections for the Databases to
 # # url = "mysql://app@127.0.0.1:3306/app"   # instead of host, port, user, database
 # # container = "myapp-db-1"        # run the client inside this container
 # # engine = "podman"               # docker (default) or podman
+# # ssh = "deploy@staging.example.com"   # through an SSH tunnel; host is then
+# #                                      # as the SSH host sees it
 #
 # [[database]]
 # name = "Local data"
 # path = "var/data.db"              # SQLite, relative to the project
 "#;
+
+/// The head of a new user's databases.toml.
+const USER_CONFIG_HEAD: &str = r#"# Your database connections. This file is in no project, so it is never
+# committed. A connection with projects shows only in those projects;
+# without projects, in every project. The same keys as a project's
+# .devixar/databases.toml, and projects.
+"#;
+
+/// The commented example added to the user's databases.toml for a project.
+pub fn user_template(root: &Path, new_file: bool) -> String {
+    let name = root
+        .file_name()
+        .map_or("project".into(), |n| n.to_string_lossy().into_owned());
+    let mut text = String::new();
+    if new_file {
+        text.push_str(USER_CONFIG_HEAD);
+    }
+    text.push_str(&format!(
+        r#"
+# Only in {name}: remove the # signs and fill in.
+#
+# [[database]]
+# name = "{name} production"
+# projects = [{project}]
+# type = "mysql"                    # mysql, mariadb, postgres
+# host = "127.0.0.1"                # as the SSH host sees it
+# port = 3306
+# user = "app"
+# database = "app"
+# password_command = "secret-tool lookup service {name}-production"
+# ssh = "deploy@example.com"        # user@host, a Host of ~/.ssh/config, or ssh://user@host:port
+# # ssh_key = "~/.ssh/id_ed25519"   # else your SSH agent's keys
+"#,
+        project = project_entry(root),
+    ));
+    text
+}
 
 // --------------------------------------------------------------- results
 
@@ -1498,6 +1699,7 @@ mod tests {
             password: None,
             database: None,
             path: None,
+            ssh: None,
         };
         let table = Table {
             schema: None,
@@ -1656,7 +1858,7 @@ mod tests {
             "[[database]]\nname = \"Stage\"\nurl = \"postgres://app@10.0.0.5:5433/app\"\npassword_env = \"STAGE_PW\"\n\n[[database]]\nname = \"Data\"\npath = \"var/data.db\"\n",
         )
         .unwrap();
-        let found = configured(&file, Path::new("/p"), "databases.toml").unwrap();
+        let found = configured(&file, Path::new("/p"), "databases.toml", false).unwrap();
         assert_eq!(
             (found[0].kind, found[0].port, found[0].password.clone()),
             (
@@ -1670,7 +1872,108 @@ mod tests {
             (Kind::Sqlite, Some(PathBuf::from("/p/var/data.db")))
         );
         std::fs::write(&file, "[[database]]\nname = \"x\"\n").unwrap();
-        assert!(configured(&file, Path::new("/p"), "databases.toml").is_err());
+        assert!(configured(&file, Path::new("/p"), "databases.toml", false).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn client_warnings_do_not_hide_the_error() {
+        let conn = Connection {
+            id: "t".into(),
+            name: "t".into(),
+            source: "test".into(),
+            kind: Kind::MariaDb,
+            via: Via::Host,
+            host: None,
+            port: None,
+            user: None,
+            password: None,
+            database: None,
+            path: None,
+            ssh: None,
+        };
+        let stderr = "WARNING: option --ssl-verify-server-cert is disabled, because of an insecure passwordless login.\nERROR 2002 (HY000): Can't connect to server on '127.0.0.1' (115)\n";
+        assert_eq!(
+            clean_error(stderr, &conn),
+            "ERROR 2002 (HY000): Can't connect to server on '127.0.0.1' (115)"
+        );
+    }
+
+    #[test]
+    fn your_connections_can_be_limited_to_projects() {
+        let dir = std::env::temp_dir().join(format!("devixar-db-scope-{}", std::process::id()));
+        let (shop, blog) = (dir.join("shop"), dir.join("blog"));
+        std::fs::create_dir_all(&shop).unwrap();
+        std::fs::create_dir_all(&blog).unwrap();
+        let file = dir.join("databases.toml");
+        let write = |text: &str| std::fs::write(&file, text).unwrap();
+        write(&format!(
+            "[[database]]\nname = \"Everywhere\"\ntype = \"mysql\"\n\n\
+             [[database]]\nname = \"Shop production\"\ntype = \"mysql\"\nprojects = [{:?}]\n\
+             ssh = \"deploy@shop.example.com\"\nssh_key = \"~/.ssh/shop\"\n",
+            shop.display().to_string()
+        ));
+        let names = |root: &Path| {
+            configured(&file, root, "your databases.toml", true)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&shop), ["Everywhere", "Shop production"]);
+        assert_eq!(names(&blog), ["Everywhere"]);
+        let found = configured(&file, &shop, "your databases.toml", true).unwrap();
+        let ssh = found[1].ssh.clone().unwrap();
+        assert_eq!(ssh.target, "deploy@shop.example.com");
+        assert_eq!(ssh.key, Some(dirs::home_dir().unwrap().join(".ssh/shop")));
+        // As the SSH host sees it: its localhost, the usual port.
+        assert_eq!(
+            found[1].through_ssh().map(|(_, host, port)| (host, port)),
+            Some(("127.0.0.1", 3306))
+        );
+        // The project's own file is the project's already.
+        assert!(configured(&file, &shop, "databases.toml", false).is_err());
+
+        for wrong in [
+            "projects = [\"shop\"]\ntype = \"mysql\"",
+            "type = \"mysql\"\nssh = \"x\"\ncontainer = \"db\"",
+            "path = \"a.db\"\nssh = \"x\"",
+            "type = \"mysql\"\nssh_key = \"~/.ssh/k\"",
+            "type = \"mysql\"\nssh = \"-oProxyCommand=sh\"",
+        ] {
+            write(&format!("[[database]]\nname = \"x\"\n{wrong}\n"));
+            assert!(
+                configured(&file, &shop, "your databases.toml", true).is_err(),
+                "{wrong}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_example_for_a_project_works_once_uncommented() {
+        let dir = std::env::temp_dir().join(format!("devixar-db-example-{}", std::process::id()));
+        let root = dir.join("my shop");
+        std::fs::create_dir_all(&root).unwrap();
+        let text = user_template(&root, true);
+        assert!(names_project(&text, &root));
+        assert!(!names_project(&text, &dir.join("blog")));
+        let uncommented: String = text
+            .lines()
+            .skip_while(|l| !l.starts_with("# [[database]]"))
+            .map(|l| l.strip_prefix("# ").or(l.strip_prefix('#')).unwrap_or(l))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let file = dir.join("databases.toml");
+        std::fs::write(&file, uncommented).unwrap();
+        let found = configured(&file, &root, "your databases.toml", true).unwrap();
+        assert_eq!(found.len(), 1, "{text}");
+        assert!(found[0].ssh.is_some());
+        assert!(
+            configured(&file, &dir, "your databases.toml", true)
+                .unwrap()
+                .is_empty()
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1694,6 +1997,7 @@ mod tests {
             password: None,
             database: None,
             path: Some(path.clone()),
+            ssh: None,
         };
         std::fs::write(&path, b"").unwrap();
         assert_eq!(

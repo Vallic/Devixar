@@ -31,9 +31,33 @@ Devixar finds these without being told:
 A `.env` host that names one of the project's Compose services (Laravel
 Sail's `mysql`, a `db` service) is reached inside that service's container.
 
-The plus button opens `.devixar/databases.toml` for connections of your own,
-with a commented example the first time. Connections for every project go in
-`~/.config/devixar/databases.toml`.
+The plus button adds a connection of your own, in one of two places:
+
+- **For Everyone with the Project** opens `.devixar/databases.toml`, with a
+  commented example the first time. It is part of the project and can be
+  committed: everyone who opens the project gets these connections.
+- **Only for Me, in This Project** opens your own
+  `~/.config/devixar/databases.toml`, with a commented example for this
+  project. That file is in no project, so it is never committed: the place
+  for production, your own accounts, and anything else others should not
+  see.
+
+In your own `databases.toml`, `projects` lists the project folders a
+connection shows in; a connection without it shows in every project. It is
+read in restricted mode too: it is yours, not the project's.
+
+```toml
+[[database]]
+name = "Shop production"
+projects = ["~/Sites/shop"]          # only in this project
+type = "mysql"
+user = "app"
+database = "shop"
+password_command = "secret-tool lookup service shop-production"
+ssh = "deploy@shop.example.com"      # through SSH, see below
+```
+
+In a project's `.devixar/databases.toml`:
 
 ```toml
 [[database]]
@@ -54,11 +78,35 @@ name = "Local data"
 path = "var/data.db"                # SQLite, relative to the project
 ```
 
-`password = "…"` works too, but keep passwords out of files you commit:
+`password = "…"` works too, but keep passwords out of files you commit
+(in your own file it stays on your machine, readable by your account):
 `password_env` reads an environment variable, `password_command` runs a
 command (a keyring lookup, a password manager's CLI) when the connection is
 used. The list follows changes to `databases.toml` and the `.env` files; the
 refresh button looks again, for containers that started since.
+
+### Through SSH
+
+A database only a server can reach (one that listens on the server's
+localhost, or sits behind a bastion) is reached through an SSH tunnel:
+
+```toml
+ssh = "deploy@shop.example.com"     # or a Host of ~/.ssh/config, or ssh://user@host:2222
+# ssh_port = 2222
+# ssh_key = "~/.ssh/id_ed25519"     # else your SSH agent's keys and ~/.ssh/config's
+host = "127.0.0.1"                  # as the SSH server sees it (the default)
+port = 3306                         # the default for the type
+```
+
+Devixar opens the tunnel with your `ssh` the first time the connection is
+used, and keeps it open until it quits; a tunnel that dropped (the network
+changed, the laptop slept) opens again with the next statement. Your
+`~/.ssh/config` applies, ProxyJump included. Nothing is asked while it
+connects: sign in with a key in your SSH agent (`ssh-add`) or `ssh_key`,
+and accept a new server's host key once with `ssh` in a terminal; the error
+says which one is missing. The database's client runs on this machine, so
+it must be installed here. `ssh` works with MySQL, MariaDB and PostgreSQL
+on a host, not with `container` or SQLite files.
 
 ### How Devixar talks to databases
 
@@ -67,8 +115,9 @@ Devixar runs each database's own command-line client: `mysql` or `mariadb`,
 that container (`docker exec`, `podman exec`), where it always is, so
 nothing needs installing for DDEV or Compose databases. For a database on
 this machine or another host, the client must be installed here; the error
-says which package has it. Passwords go to the client through its
-environment, never its command line.
+says which package has it; through SSH, it connects to the tunnel's end
+on 127.0.0.1. Passwords go to the client through its environment, never
+its command line.
 
 ### Running SQL
 
