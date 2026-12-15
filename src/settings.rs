@@ -163,6 +163,11 @@ pub struct Settings {
     /// their models are listed too and run with `ollama run` pointed there
     /// (OLLAMA_HOST).
     pub ollama_hosts: Vec<String>,
+    /// Model services with an OpenAI-compatible API (Hetzner, OpenRouter,
+    /// vLLM, …) for Devixar's own agent in the Agent tool window: name,
+    /// base_url, the key in api_key_env or api_key_command, and model.
+    /// Ollama, local and in ollama_hosts, is offered without this.
+    pub ai_providers: Vec<crate::ai_providers::AiProvider>,
     /// Look for a new Devixar release at startup and twice a day.
     pub check_for_updates: bool,
 }
@@ -230,6 +235,7 @@ impl Default for Settings {
             claude_code_ide: true,
             gemini_cli_ide: true,
             ollama_hosts: Vec::new(),
+            ai_providers: Vec::new(),
             check_for_updates: true,
         }
     }
@@ -334,6 +340,25 @@ impl Settings {
         crate::safe_write::write(&path, out).map_err(|err| format!("{}: {err}", path.display()))
     }
 
+    /// Adds `[[ai_providers]]` to settings.toml, or replaces the one of
+    /// the same name.
+    pub fn put_ai_provider(provider: &crate::ai_providers::AiProvider) -> Result<(), String> {
+        let path = Self::ensure_file();
+        let text =
+            std::fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        let out = put_provider(&text, Some(provider), &provider.name)?;
+        crate::safe_write::write(&path, out).map_err(|err| format!("{}: {err}", path.display()))
+    }
+
+    /// Takes the provider `name` out of settings.toml.
+    pub fn remove_ai_provider(name: &str) -> Result<(), String> {
+        let path = Self::ensure_file();
+        let text =
+            std::fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        let out = put_provider(&text, None, name)?;
+        crate::safe_write::write(&path, out).map_err(|err| format!("{}: {err}", path.display()))
+    }
+
     /// Why the settings file cannot be read, if it cannot.
     pub fn file_error() -> Option<String> {
         let text = std::fs::read_to_string(settings_path()).ok()?;
@@ -341,6 +366,53 @@ impl Settings {
             .err()
             .map(|err| err.to_string())
     }
+}
+
+/// `text` with the provider `name` replaced by `provider`, or added, or
+/// (with None) removed.
+fn put_provider(
+    text: &str,
+    provider: Option<&crate::ai_providers::AiProvider>,
+    name: &str,
+) -> Result<String, String> {
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|err| format!("settings.toml: {err}"))?;
+    let mut list = match doc.remove("ai_providers") {
+        Some(toml_edit::Item::ArrayOfTables(list)) => list,
+        // `ai_providers = []` as a new settings file has it, or inline tables.
+        Some(toml_edit::Item::Value(toml_edit::Value::Array(array))) => array
+            .iter()
+            .filter_map(|v| v.as_inline_table().map(|t| t.clone().into_table()))
+            .collect(),
+        Some(_) => return Err("settings.toml: ai_providers is not a list of tables".into()),
+        None => toml_edit::ArrayOfTables::new(),
+    };
+    let at = list
+        .iter()
+        .position(|t| t.get("name").and_then(|v| v.as_str()) == Some(name));
+    match (provider, at) {
+        (Some(provider), at) => {
+            let item = toml::to_string(provider)
+                .map_err(|err| err.to_string())?
+                .parse::<toml_edit::DocumentMut>()
+                .map_err(|err| err.to_string())?
+                .as_table()
+                .clone();
+            match at {
+                Some(at) => *list.get_mut(at).expect("found") = item,
+                None => list.push(item),
+            }
+        }
+        (None, Some(at)) => {
+            list.remove(at);
+        }
+        (None, None) => {}
+    }
+    if !list.is_empty() {
+        doc.insert("ai_providers", toml_edit::Item::ArrayOfTables(list));
+    }
+    Ok(doc.to_string())
 }
 
 /// `text` with `key` (dotted for a table) set to `value`.
@@ -376,6 +448,40 @@ fn set_toml_path(text: &str, parts: &[&str], value: toml_edit::Value) -> Result<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn providers_are_added_replaced_and_removed() {
+        use super::{Settings, put_provider};
+        use crate::ai_providers::AiProvider;
+        let hetzner = AiProvider {
+            name: "Hetzner".into(),
+            base_url: "https://inference.hetzner.com/v1".into(),
+            ..Default::default()
+        };
+        let start = "theme = \"dark\"\nai_providers = []\ncheck_for_updates = true\n";
+        let text = put_provider(start, Some(&hetzner), "Hetzner").unwrap();
+        let other = AiProvider {
+            name: "Box".into(),
+            base_url: "http://box:8000/v1".into(),
+            model: "qwen".into(),
+            ..Default::default()
+        };
+        let text = put_provider(&text, Some(&other), "Box").unwrap();
+        let moved = AiProvider {
+            model: "glm-5.3".into(),
+            ..hetzner.clone()
+        };
+        let text = put_provider(&text, Some(&moved), "Hetzner").unwrap();
+        let settings: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(settings.ai_providers, [moved, other.clone()]);
+        assert_eq!(settings.theme, "dark", "{text}");
+        assert!(settings.check_for_updates);
+        let text = put_provider(&text, None, "Hetzner").unwrap();
+        let settings: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(settings.ai_providers, [other]);
+        let text = put_provider(&text, None, "Box").unwrap();
+        assert!(!text.contains("ai_providers"), "{text}");
+    }
+
     #[test]
     fn remembers_the_latest_place_of_each_file() {
         use super::{FilePlace, PLACES, remember_place};

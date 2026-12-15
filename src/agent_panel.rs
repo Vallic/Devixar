@@ -162,7 +162,7 @@ impl AgentPanel {
             cx.observe_global::<Settings>(|this, cx| this.refresh_agents(cx)),
         ];
         let settings = Settings::global(cx);
-        let agents = acp::agents(&settings.acp_agents);
+        let agents = acp::agents(settings);
         let selected = agents
             .iter()
             .position(|a| a.name == settings.acp_agent)
@@ -212,7 +212,7 @@ impl AgentPanel {
     }
 
     fn refresh_agents(&mut self, cx: &mut Context<Self>) {
-        let agents = acp::agents(&Settings::global(cx).acp_agents);
+        let agents = acp::agents(Settings::global(cx));
         if agents == self.agents {
             return;
         }
@@ -1646,7 +1646,7 @@ impl AgentPanel {
             State::Ready => return None,
             State::NoAgents => v_flex().gap_2().child(message(
                 "No agent that speaks the Agent Client Protocol was found. Install Antigravity CLI (agy), Gemini CLI, \
-                 OpenCode, Kimi Code, Mistral Vibe, or Claude Code or Codex with Node.js (npx runs their ACP adapters); \
+                 OpenCode, Kimi Code, Mistral Vibe, Lumo Code, or Claude Code or Codex with Node.js (npx runs their ACP adapters); \
                  or add your own to settings.toml under [acp_agents]."
                     .into(),
             )),

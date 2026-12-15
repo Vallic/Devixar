@@ -25,6 +25,8 @@ type MenuAction = Rc<dyn Fn(&mut Welcome, &mut Window, &mut Context<Welcome>)>;
 
 pub enum WelcomeEvent {
     Open(PathBuf),
+    /// Show the first-run setup again.
+    Setup,
 }
 
 struct Project {
@@ -576,6 +578,17 @@ impl Render for Welcome {
                     .child("Projects"),
             )
             .child(div().flex_1())
+            .child(
+                Button::new("welcome-setup")
+                    .icon(IconName::Star)
+                    .label("Set Up…")
+                    .ghost()
+                    .small()
+                    .w_full()
+                    .justify_start()
+                    .tooltip("Import, look, languages and AI, as on the first start")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WelcomeEvent::Setup))),
+            )
             .child(
                 Button::new("welcome-settings")
                     .icon(IconName::Settings)

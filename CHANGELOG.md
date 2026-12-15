@@ -7,6 +7,33 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
+## [Unreleased]
+
+### Added
+
+- A setup on the first start, in four steps that can each be skipped:
+  import from JetBrains IDEs and VS Code, theme, font size and keymap, the
+  languages you use (their language servers installed and their docs
+  downloaded from there), and the coding agents and AI models. Set Up… on
+  the start screen shows it again.
+- Devixar Agent: Devixar's own coding agent in the Agent tool window, for
+  models without an agent of their own. It works with Ollama, local and
+  remote, and with any service with an OpenAI-compatible API, such as
+  Hetzner's Inference API, OpenRouter, Mistral or vLLM: Settings → Coding
+  Agents → Add AI Provider…. It reads, searches and changes the project's
+  files through the editor and runs commands, asking first; the mode and
+  the model are chosen under the input box. API keys typed in are kept in
+  `secrets.toml`, readable only by you.
+- Lumo Code, Proton's coding agent: in the Agent tool window (`lumo acp`)
+  and in the terminal's agent menu (`lumo`).
+- The website's link previews use a social card of their own
+  (`docs/images/social-preview.png`), also the GitHub repository's.
+
+### Fixed
+
+- Downloading documentation asks DevDocs again when its first request goes
+  unanswered, as happens now and then, instead of failing after 30 seconds.
+
 ## [0.2.5] - 2026-12-12
 
 ### Added

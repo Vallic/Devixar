@@ -467,18 +467,26 @@ pub(crate) fn get(url: &str, limit: u64) -> Result<Vec<u8>> {
     // ureq has no timeouts by default: a server that stops answering would
     // hang the download for good. These end only a stall, never a slow but
     // steady download.
-    let mut response = ureq::get(url)
-        .config()
-        .timeout_connect(Some(std::time::Duration::from_secs(15)))
-        .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
-        .timeout_per_read(Some(std::time::Duration::from_secs(60)))
-        .build()
-        .header(
-            "User-Agent",
-            concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
-        )
-        .call()
-        .with_context(|| format!("GET {url}"))?;
+    let call = || {
+        ureq::get(url)
+            .config()
+            .timeout_connect(Some(std::time::Duration::from_secs(15)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
+            .timeout_per_read(Some(std::time::Duration::from_secs(60)))
+            .build()
+            .header(
+                "User-Agent",
+                concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
+            )
+            .call()
+    };
+    // documents.devdocs.io now and then leaves a first request unanswered;
+    // asked again, it answers at once.
+    let mut response = match call() {
+        Err(ureq::Error::Timeout(_)) => call(),
+        other => other,
+    }
+    .with_context(|| format!("GET {url}"))?;
     Ok(response
         .body_mut()
         .with_config()

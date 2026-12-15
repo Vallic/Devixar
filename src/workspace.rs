@@ -5211,6 +5211,17 @@ impl Workspace {
                 }
             }
             "git-add-remote" => self.on_add_remote(window, cx),
+            "setup" => {
+                // In a window of its own: this one keeps its project.
+                crate::setup::request();
+                let near = crate::app_root::bounds_of(window);
+                cx.defer(move |cx| {
+                    let bounds = crate::app_root::next_bounds(Some(near), cx);
+                    if let Err(err) = crate::app_root::open_window(None, bounds, cx) {
+                        log::warn!("could not open a window: {err:#}");
+                    }
+                });
+            }
             "git-open-remote" => self.open_remote_page(RemotePage::Repository, window, cx),
             "git-new-request" => self.open_remote_page(RemotePage::Request, window, cx),
             "git-open-file-remote" => {
@@ -7468,6 +7479,7 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("local-history", "Local History of Current File…", ""),
     ("git-file-history", "Git: History of Current File", ""),
     ("git-add-remote", "Git: Add Remote…", ""),
+    ("setup", "Set Up Devixar… (import, look, languages, AI)", ""),
     (
         "git-open-remote",
         "Git: Open Branch on GitHub, GitLab or Gitea",

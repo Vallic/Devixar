@@ -24,6 +24,7 @@ pub const KNOWN: &[(&str, &str, &str)] = &[
     ("Goose", "goose", "goose session"),
     ("Crush", "crush", "crush"),
     ("Mistral Vibe", "vibe", "vibe"),
+    ("Lumo Code", "lumo", "lumo"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,7 +163,7 @@ pub fn normalize_host(host: &str) -> String {
 }
 
 /// "gpu-box" from "http://gpu-box:11434", for menu entries.
-fn host_label(host: &str) -> String {
+pub(crate) fn host_label(host: &str) -> String {
     let rest = host.split_once("://").map_or(host, |(_, rest)| rest);
     rest.trim_end_matches(":11434").to_string()
 }
@@ -234,7 +235,7 @@ fn parse_ollama_list(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn is_embedding_model(name: &str) -> bool {
+pub(crate) fn is_embedding_model(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.contains("embed")
         || lower.starts_with("bge")
