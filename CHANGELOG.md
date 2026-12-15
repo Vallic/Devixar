@@ -7,7 +7,7 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
-## [Unreleased]
+## [0.2.6] - 2026-12-15
 
 ### Added
 
@@ -36,6 +36,17 @@ does the app when it offers the update (docs/releasing.md).
 
 ### Fixed
 
+- Switching to another project window no longer freezes Devixar for a
+  second or more: each language server that started asked for its
+  settings, and Devixar read and compiled SchemaStore's catalog (over 3,000
+  file patterns) every time. It is read once now, and again only when it
+  changes.
+- Opening a project, or restoring several at the start, no longer freezes
+  Devixar while it sets up watching the project's files: a large tree
+  (`node_modules`, `vendor`) took seconds, now spent in the background.
+- A window that goes idle in the background no longer freezes Devixar for
+  up to a second while it stops its language servers: their processes end
+  off the UI thread (a project closing or servers restarting did the same).
 - Downloading documentation asks DevDocs again when a request goes
   unanswered for 10 seconds, as happens now and then, instead of failing
   after 30 seconds.
@@ -836,7 +847,8 @@ The first release.
   app or the terminal, before tasks and git operations, and on closing a
   tab; it never overwrites a file changed on disk.
 
-[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.2.5...HEAD
+[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.2.6...HEAD
+[0.2.6]: https://github.com/Vallic/Devixar/releases/tag/v0.2.6
 [0.2.5]: https://github.com/Vallic/Devixar/releases/tag/v0.2.5
 [0.2.4]: https://github.com/Vallic/Devixar/releases/tag/v0.2.4
 [0.2.3]: https://github.com/Vallic/Devixar/releases/tag/v0.2.3

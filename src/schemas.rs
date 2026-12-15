@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use globset::{Glob, GlobMatcher};
@@ -93,20 +94,52 @@ impl Catalog {
             .max_by_key(|(len, _)| *len)
             .map(|(_, e)| e)
     }
-
-    /// Associations for vscode-json-language-server: entries for JSON files.
-    fn json_schemas(&self) -> Vec<Value> {
-        self.entries
-            .iter()
-            .filter(|(e, _)| e.file_match.iter().any(|p| p.contains(".json")))
-            .map(|(e, _)| json!({ "fileMatch": e.file_match, "url": e.url }))
-            .collect()
-    }
 }
 
-/// The cached catalog, if it was downloaded before.
+/// The cached catalog, if it was downloaded before. It compiles over 3,000
+/// patterns: call it off the UI thread.
 pub fn cached() -> Option<Catalog> {
     Catalog::parse(&std::fs::read(cache_path()).ok()?)
+}
+
+/// Associations for vscode-json-language-server: the catalog's entries for
+/// JSON files, without compiling its patterns.
+fn json_schemas(bytes: &[u8]) -> Option<Vec<Value>> {
+    let file: CatalogFile = serde_json::from_slice(bytes).ok()?;
+    Some(
+        file.schemas
+            .into_iter()
+            .filter(|e| e.file_match.iter().any(|p| p.contains(".json")))
+            .map(|e| json!({ "fileMatch": e.file_match, "url": e.url }))
+            .collect(),
+    )
+}
+
+/// The cached catalog's JSON associations, read again only when the file
+/// changes: language servers ask for their settings each time they start,
+/// on the UI thread, and the catalog has over 1,600 entries.
+fn cached_json_schemas() -> Arc<Vec<Value>> {
+    type Read = (Option<SystemTime>, u64, Arc<Vec<Value>>);
+    static LAST: Mutex<Option<Read>> = Mutex::new(None);
+    let path = cache_path();
+    let meta = std::fs::metadata(&path).ok();
+    let stamp = (
+        meta.as_ref().and_then(|m| m.modified().ok()),
+        meta.as_ref().map_or(0, |m| m.len()),
+    );
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((modified, len, schemas)) = last.as_ref()
+        && (*modified, *len) == stamp
+    {
+        return schemas.clone();
+    }
+    let schemas = Arc::new(
+        meta.and_then(|_| std::fs::read(&path).ok())
+            .and_then(|bytes| json_schemas(&bytes))
+            .unwrap_or_default(),
+    );
+    *last = Some((stamp.0, stamp.1, schemas.clone()));
+    schemas
 }
 
 /// Downloads the catalog when there is none or it is a week old. Call it off
@@ -120,7 +153,7 @@ pub fn refresh_if_old() -> bool {
         return false;
     }
     match crate::docs::get(CATALOG_URL, 16 * 1024 * 1024) {
-        Ok(bytes) if Catalog::parse(&bytes).is_some() => {
+        Ok(bytes) if serde_json::from_slice::<CatalogFile>(&bytes).is_ok() => {
             let _ = std::fs::create_dir_all(path.parent().unwrap_or(&path));
             std::fs::write(&path, bytes).is_ok()
         }
@@ -197,8 +230,8 @@ pub fn server_settings(
         .iter()
         .map(|(url, patterns)| json!({ "fileMatch": patterns, "url": url }))
         .collect();
-    if store && let Some(catalog) = cached() {
-        json_schemas.extend(catalog.json_schemas());
+    if store {
+        json_schemas.extend(cached_json_schemas().iter().cloned());
     }
     let json = json!({
         "schemas": json_schemas,
@@ -210,7 +243,7 @@ pub fn server_settings(
 
 #[cfg(test)]
 mod tests {
-    use super::Catalog;
+    use super::{Catalog, json_schemas};
 
     #[test]
     fn finds_drupal_and_symfony_schemas() {
@@ -237,6 +270,6 @@ mod tests {
         );
         assert_eq!(name("composer.json").as_deref(), Some("composer.json"));
         assert_eq!(name("src/lib.rs"), None);
-        assert_eq!(catalog.json_schemas().len(), 1);
+        assert_eq!(json_schemas(text.as_bytes()).unwrap().len(), 1);
     }
 }
