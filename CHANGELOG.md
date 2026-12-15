@@ -7,6 +7,53 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
+## [0.2.6] - 2026-12-15
+
+### Added
+
+- A setup on the first start, in four steps that can each be skipped:
+  import from JetBrains IDEs and VS Code, theme, font size and keymap, the
+  languages you use (their language servers installed and their docs
+  downloaded from there, one by one or with Install All), and the coding
+  agents and AI models. Set Up… on the start screen shows it again.
+- `devixar --install-script LANGUAGE…` (Linux and macOS), and Save Script
+  in the setup: a shell script that installs the languages' servers, and
+  first the tools they need (Node, Go, pipx, …) from brew, dnf, apt, pacman
+  or zypper.
+- VersionLock in Used by, on the website and in Settings → About.
+- Devixar Agent: Devixar's own coding agent in the Agent tool window, for
+  models without an agent of their own. It works with Ollama, local and
+  remote, and with any service with an OpenAI-compatible API, such as
+  Hetzner's Inference API, OpenRouter, Mistral or vLLM: Settings → Coding
+  Agents → Add AI Provider…. It reads, searches and changes the project's
+  files through the editor and runs commands, asking first; the mode and
+  the model are chosen under the input box. API keys typed in are kept in
+  `secrets.toml`, readable only by you.
+- Lumo Code, Proton's coding agent: in the Agent tool window (`lumo acp`)
+  and in the terminal's agent menu (`lumo`).
+- The website's link previews use a social card of their own
+  (`docs/images/social-preview.png`), also the GitHub repository's.
+
+### Fixed
+
+- Switching to another project window no longer freezes Devixar for a
+  second or more: each language server that started asked for its
+  settings, and Devixar read and compiled SchemaStore's catalog (over 3,000
+  file patterns) every time. It is read once now, and again only when it
+  changes.
+- Opening a project, or restoring several at the start, no longer freezes
+  Devixar while it sets up watching the project's files: a large tree
+  (`node_modules`, `vendor`) took seconds, now spent in the background.
+- A window that goes idle in the background no longer freezes Devixar for
+  up to a second while it stops its language servers: their processes end
+  off the UI thread (a project closing or servers restarting did the same).
+- Downloading documentation asks DevDocs again when a request goes
+  unanswered for 10 seconds, as happens now and then, instead of failing
+  after 30 seconds.
+- Devixar Agent: a command that runs past its time limit is stopped with
+  everything it started, and one that leaves something running in the
+  background (a server, `cmd &`) no longer holds up the agent.
+
 ## [0.2.5] - 2026-12-12
 
 ### Added
@@ -800,7 +847,8 @@ The first release.
   app or the terminal, before tasks and git operations, and on closing a
   tab; it never overwrites a file changed on disk.
 
-[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.2.5...HEAD
+[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.2.6...HEAD
+[0.2.6]: https://github.com/Vallic/Devixar/releases/tag/v0.2.6
 [0.2.5]: https://github.com/Vallic/Devixar/releases/tag/v0.2.5
 [0.2.4]: https://github.com/Vallic/Devixar/releases/tag/v0.2.4
 [0.2.3]: https://github.com/Vallic/Devixar/releases/tag/v0.2.3

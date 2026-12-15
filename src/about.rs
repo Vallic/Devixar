@@ -32,6 +32,11 @@ const USED_BY: &[(&str, &str, &str)] = &[
         "https://photos.sh",
         "Image tools for product photos in e-commerce.",
     ),
+    (
+        "VersionLock",
+        "https://versionlock.com",
+        "Dependency health for agencies: checks what every client site runs, from composer.lock to PHP and the database, against security advisories, new releases and end-of-life dates.",
+    ),
 ];
 
 fn link_button(id: &'static str, label: &'static str, url: String) -> Button {

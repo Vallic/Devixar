@@ -831,7 +831,7 @@ impl Workspace {
         if this.editor.read(cx).active_tab().is_some() {
             this.focus_editor(window, cx);
         }
-        this._watcher = this.start_watcher(window, cx);
+        this.start_watcher(window, cx);
         this.rescan_files(cx);
         this.reload_tasks(cx);
         this.active_changed(window, cx);
@@ -3538,25 +3538,34 @@ impl Workspace {
 
     // ------------------------------------------------------ file system
 
-    fn start_watcher(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<notify::RecommendedWatcher> {
+    fn start_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use notify::{RecursiveMode, Watcher as _};
         let (tx, rx) = smol::channel::unbounded::<notify::Event>();
-        let mut watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if let Ok(event) = event {
-                    let _ = tx.try_send(event);
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            if let Ok(event) = event {
+                let _ = tx.try_send(event);
+            }
+        })
+        .map_err(|err| log::warn!("file watcher: {err}"));
+        let Ok(mut watcher) = watcher else {
+            return;
+        };
+        // Watching a large tree (node_modules, vendor) takes seconds: it is
+        // set up off the UI thread, and the window keeps the watcher after.
+        let root = self.root.clone();
+        let setup = cx.background_spawn(async move {
+            match watcher.watch(&root, RecursiveMode::Recursive) {
+                Ok(()) => Some(watcher),
+                Err(err) => {
+                    log::warn!("watching {}: {err}", root.display());
+                    None
                 }
-            })
-            .map_err(|err| log::warn!("file watcher: {err}"))
-            .ok()?;
-        if let Err(err) = watcher.watch(&self.root, RecursiveMode::Recursive) {
-            log::warn!("watching {}: {err}", self.root.display());
-            return None;
-        }
+            }
+        });
+        self._background.push(cx.spawn(async move |this, cx| {
+            let watcher = setup.await;
+            _ = this.update(cx, |this, _| this._watcher = watcher);
+        }));
         let task = cx.spawn_in(window, async move |this, cx| {
             while let Ok(first) = rx.recv().await {
                 let mut events = vec![first];
@@ -3575,7 +3584,6 @@ impl Workspace {
             }
         });
         self._background.push(task);
-        Some(watcher)
     }
 
     fn on_fs_events(
@@ -5211,6 +5219,17 @@ impl Workspace {
                 }
             }
             "git-add-remote" => self.on_add_remote(window, cx),
+            "setup" => {
+                // In a window of its own: this one keeps its project.
+                crate::setup::request();
+                let near = crate::app_root::bounds_of(window);
+                cx.defer(move |cx| {
+                    let bounds = crate::app_root::next_bounds(Some(near), cx);
+                    if let Err(err) = crate::app_root::open_window(None, bounds, cx) {
+                        log::warn!("could not open a window: {err:#}");
+                    }
+                });
+            }
             "git-open-remote" => self.open_remote_page(RemotePage::Repository, window, cx),
             "git-new-request" => self.open_remote_page(RemotePage::Request, window, cx),
             "git-open-file-remote" => {
@@ -7468,6 +7487,7 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("local-history", "Local History of Current File…", ""),
     ("git-file-history", "Git: History of Current File", ""),
     ("git-add-remote", "Git: Add Remote…", ""),
+    ("setup", "Set Up Devixar… (import, look, languages, AI)", ""),
     (
         "git-open-remote",
         "Git: Open Branch on GitHub, GitLab or Gitea",

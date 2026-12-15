@@ -47,6 +47,7 @@ install folders):
 | Goose | `goose session` |
 | Crush | `crush` |
 | Mistral Vibe | `vibe` |
+| Lumo Code | `lumo` |
 
 Settings → Coding Agents shows which of them were found, and where.
 
@@ -132,6 +133,18 @@ your own. Picking one starts it, and the window starts it again next time.
 | OpenCode | `opencode acp` |
 | Kimi Code | `kimi acp` |
 | Mistral Vibe | `vibe-acp` |
+| Lumo Code | `lumo acp` |
+
+Lumo Code is Proton's coding agent. With Lumo itself (its default) it needs
+a Proton plan that includes the Lumo API; when the account has none, the
+Agent window says so in Lumo's words. Lumo Code also runs a local or other
+model through its own providers (`lumo providers` lists them), still signed
+in to Proton:
+
+```toml
+[acp_agents]
+"Lumo (Ollama)" = "lumo --provider ollama --model qwen3.5:4b acp"
+```
 
 Claude Code and Codex do not speak ACP themselves. Where Claude Code or
 Codex is installed and its adapter is not, Devixar runs the adapter with
@@ -173,6 +186,63 @@ takes its place:
 [acp_agents]
 "Gemini (Flash)" = "gemini --acp -m gemini-2.5-flash"
 ```
+
+## Devixar Agent: your own models
+
+Devixar has an agent of its own for the Agent tool window, for models that
+come without one: Ollama's, and those of any service with an
+OpenAI-compatible API, such as [Hetzner's Inference
+API](https://docs.hetzner.com/ai/inference-api/), OpenRouter, Mistral,
+DeepSeek, or a vLLM or LM Studio server of your own. It is listed as
+**Devixar Agent (Ollama)** where Ollama is installed (also one for each
+server in `ollama_hosts`), and as **Devixar Agent (NAME)** for each provider
+you add.
+
+To add one: Settings → Coding Agents → Devixar Agent → **Add AI
+Provider…** (also on the first-run setup's AI step). Its buttons fill in
+Hetzner, OpenRouter, Mistral, OpenAI or DeepSeek; give the API key and,
+if you like, the model to start with. Adding it asks the service for its
+models at once and says how many there are.
+
+- **What it can do:** read, list and search the project's files, change
+  them (`edit_file` replaces text found once, `write_file` creates a file)
+  and run shell commands in the project folder. Files outside the project
+  folder are refused.
+- **It asks first,** as the other agents do: a change shows as a diff over
+  the editor with **Accept** and **Reject**, a command with Allow, Always
+  Allow and Reject. Rejecting ends its turn, so you can say what you want
+  instead. Files are read and written through the editor, unsaved edits
+  included.
+- **Under the input box:** the mode (Ask: edits and commands ask;
+  Accept edits: commands ask; Plan: read-only) and the model, from the
+  service's list. With `context_window` set, the share of it in use shows
+  next to Send.
+- It reads the project's `AGENTS.md` (or `CLAUDE.md`, or
+  `.github/copilot-instructions.md`) as its instructions.
+
+The model must support tool calls (function calling): most current ones do,
+the smallest local ones often don't, and the service then says so.
+
+In `settings.toml`:
+
+```toml
+[[ai_providers]]
+name = "Hetzner"
+base_url = "https://inference.hetzner.com/v1"  # /chat/completions and /models are added
+api_key_env = "HETZNER_INFERENCE_TOKEN"         # or api_key_command, or the key in secrets.toml
+# model = "…"                                   # the one to start with; else the first listed
+# context_window = 128000                       # optional, for the share in use
+```
+
+The key can come from three places, in this order: `api_key_command` (the
+output of a command, such as `secret-tool lookup service hetzner`),
+`api_key_env` (an environment variable), or the key typed into Add AI
+Provider…, which is kept in `secrets.toml` next to `settings.toml`,
+readable only by you, so `settings.toml` stays free of it. `api_key` in
+`settings.toml` works too, but is best left out of a file people share.
+
+Devixar Agent is `devixar --acp-agent NAME`: any other editor that speaks
+ACP, such as Zed, can start it too.
 
 ## Agent sessions
 

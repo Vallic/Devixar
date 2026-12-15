@@ -55,6 +55,7 @@ ollama_models_in_menu = true
 claude_code_ide = true    # Claude Code's edits as diffs in the editor, see ai-agents.md
 gemini_cli_ide = true     # Gemini CLI's edits as diffs in the editor, see ai-agents.md
 ollama_hosts = []         # Ollama on other computers, see ai-agents.md
+ai_providers = []         # model services for Devixar Agent, see ai-agents.md
 
 [agents]                  # your own coding agents, see ai-agents.md
 "Aider (local)" = "aider --model ollama_chat/qwen3"

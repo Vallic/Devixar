@@ -57,6 +57,7 @@ pub const KNOWN: &[(&str, &str, &str)] = &[
     ("OpenCode", "opencode", "opencode acp"),
     ("Kimi Code", "kimi", "kimi acp"),
     ("Mistral Vibe", "vibe-acp", "vibe-acp"),
+    ("Lumo Code", "lumo", "lumo acp"),
 ];
 
 /// An agent Devixar can start.
@@ -66,16 +67,33 @@ pub struct AgentDef {
     pub command: String,
 }
 
-/// The agents to offer: the known ones found on this computer, then those
-/// from settings.toml's `[acp_agents]` (one there with a known agent's name
-/// takes its place).
-pub fn agents(custom: &BTreeMap<String, String>) -> Vec<AgentDef> {
-    agents_with(custom, |executable| {
+/// The agents to offer: the known ones found on this computer, Devixar's
+/// own for each AI provider ([`crate::builtin_agent`]), then those from
+/// settings.toml's `[acp_agents]` (one there with another's name takes its
+/// place).
+pub fn agents(settings: &crate::settings::Settings) -> Vec<AgentDef> {
+    let providers: Vec<String> = crate::ai_providers::providers(settings)
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    agents_with(&settings.acp_agents, &providers, |executable| {
         crate::languages::which(executable).is_some()
     })
 }
 
-fn agents_with(custom: &BTreeMap<String, String>, found: impl Fn(&str) -> bool) -> Vec<AgentDef> {
+/// The command that starts Devixar's own agent for `provider`.
+fn builtin_command(provider: &str) -> String {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| crate::APP_NAME.to_string());
+    format!("\"{exe}\" {} \"{provider}\"", crate::builtin_agent::ARG)
+}
+
+fn agents_with(
+    custom: &BTreeMap<String, String>,
+    providers: &[String],
+    found: impl Fn(&str) -> bool,
+) -> Vec<AgentDef> {
     let mut list: Vec<AgentDef> = Vec::new();
     for (name, executable, command) in KNOWN {
         if custom.contains_key(*name) || list.iter().any(|a| a.name == *name) {
@@ -91,6 +109,15 @@ fn agents_with(custom: &BTreeMap<String, String>, found: impl Fn(&str) -> bool) 
             list.push(AgentDef {
                 name: name.to_string(),
                 command: command.to_string(),
+            });
+        }
+    }
+    for provider in providers {
+        let name = crate::builtin_agent::agent_name(provider);
+        if !custom.contains_key(&name) && !list.iter().any(|a| a.name == name) {
+            list.push(AgentDef {
+                name,
+                command: builtin_command(provider),
             });
         }
     }
@@ -934,7 +961,7 @@ mod tests {
             ("Empty".to_string(), " ".to_string()),
         ]);
         let found = |exe: &str| matches!(exe, "agy" | "gemini" | "claude-code-acp" | "codex");
-        let list = agents_with(&custom, found);
+        let list = agents_with(&custom, &[], found);
         let names: Vec<(&str, &str)> = list
             .iter()
             .map(|a| (a.name.as_str(), a.command.as_str()))
@@ -954,7 +981,7 @@ mod tests {
     #[test]
     fn runs_an_adapter_with_npx_where_it_is_not_installed() {
         let found = |exe: &str| matches!(exe, "claude" | "claude-agent-acp" | "codex" | "npx");
-        let list = agents_with(&BTreeMap::new(), found);
+        let list = agents_with(&BTreeMap::new(), &[], found);
         let names: Vec<(&str, &str)> = list
             .iter()
             .map(|a| (a.name.as_str(), a.command.as_str()))

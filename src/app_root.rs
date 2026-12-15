@@ -13,11 +13,14 @@ use gpui_kit::*;
 
 use crate::instance::Target;
 use crate::settings::{Session, Settings};
+use crate::setup::{Setup, SetupEvent};
 use crate::welcome::{Welcome, WelcomeEvent};
 use crate::workspace::{Workspace, WorkspaceEvent};
 
 enum Screen {
     Welcome(Entity<Welcome>),
+    /// The first-run setup, in place of the start screen.
+    Setup(Entity<Setup>),
     Project(Entity<Workspace>),
 }
 
@@ -69,12 +72,26 @@ impl AppRoot {
 
     fn welcome(window: &mut Window, cx: &mut Context<Self>) -> (Screen, Subscription) {
         set_window_project(window.window_handle(), None, cx);
+        if crate::setup::take_pending() {
+            let setup = cx.new(|cx| Setup::new(window, cx));
+            let subscription =
+                cx.subscribe_in(&setup, window, |this, _, event: &SetupEvent, window, cx| {
+                    match event {
+                        SetupEvent::Done => this.show_welcome(window, cx),
+                    }
+                });
+            return (Screen::Setup(setup), subscription);
+        }
         let welcome = cx.new(|cx| Welcome::new(window, cx));
         let subscription = cx.subscribe_in(
             &welcome,
             window,
             |this, _, event: &WelcomeEvent, window, cx| match event {
                 WelcomeEvent::Open(root) => this.open_project(root.clone(), window, cx),
+                WelcomeEvent::Setup => {
+                    crate::setup::request();
+                    this.show_welcome(window, cx);
+                }
             },
         );
         (Screen::Welcome(welcome), subscription)
@@ -97,7 +114,7 @@ impl AppRoot {
     pub fn workspace(&self) -> Option<Entity<Workspace>> {
         match &self.screen {
             Screen::Project(workspace) => Some(workspace.clone()),
-            Screen::Welcome(_) => None,
+            Screen::Welcome(_) | Screen::Setup(_) => None,
         }
     }
 }
@@ -106,6 +123,7 @@ impl Render for AppRoot {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         match &self.screen {
             Screen::Welcome(welcome) => div().size_full().child(welcome.clone()),
+            Screen::Setup(setup) => div().size_full().child(setup.clone()),
             Screen::Project(workspace) => div().size_full().child(workspace.clone()),
         }
     }

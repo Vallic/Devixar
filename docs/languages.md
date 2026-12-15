@@ -54,6 +54,22 @@ see [where files are kept](settings.md#where-files-are-kept)). When no
 command can run here, the notice and Settings show how to install the
 server by hand, without a button.
 
+On Linux and macOS, one script installs the servers of several languages
+at once, with the tools they need first (Node, Go, pipx, Ruby, Composer,
+rustup) from your package manager (brew, dnf, apt, pacman or zypper):
+
+```sh
+devixar --install-script php javascript python > install.sh
+sh install.sh
+```
+
+Without languages it covers all of them. It skips servers that are
+already installed, asks for your password only for system packages, puts
+npm's global packages in `~/.local` when the system's Node keeps them where
+only root writes, and lists at the end what failed and what to install by
+hand. The setup's **Save Script** writes the same script for the languages
+picked there.
+
 Install the ones you need; the editor finds them on `PATH`, in Devixar's
 own servers folder, and in `~/.cargo/bin`, `~/go/bin`, `~/.local/bin`,
 npm/Composer global folders, bun, deno and nvm. Find Action → "Language

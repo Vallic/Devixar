@@ -142,6 +142,29 @@ a window with the start screen. Close Project closes the window when other windo
 last window it goes back to the start screen. Closing the last window quits
 Devixar.
 
+## The first start
+
+The first time Devixar starts, it offers a short setup in place of the start
+screen, in four steps; each can be passed over, and **Skip Setup** leaves
+at once:
+
+1. **Import** the projects, settings, code style and shortcuts of the
+   JetBrains IDEs and VS Code found here ([more](import.md)).
+2. **Look & Keymap:** light, dark or the desktop's mode, the editor's font
+   size, and the JetBrains keymap alone or with VS Code's shortcuts.
+3. **Languages:** pick the ones you use; each shows whether its language
+   server is there, with **Install** where Devixar knows how, and
+   **Download Docs** for its offline documentation. **Install All** does
+   all of them one after another; on Linux and macOS, **Save Script**
+   writes a [script](languages.md) that also installs the tools the
+   servers need (Node, Go, pipx, …), to run in a terminal.
+4. **AI:** the coding agents found, the Ollama models, and **Add AI
+   Provider…** for [Devixar Agent](ai-agents.md#devixar-agent-your-own-models)
+   with a model service such as Hetzner's Inference API.
+
+All of it is in Settings later. **Set Up…** on the start screen, or Find
+Action → Set Up Devixar…, shows it again.
+
 ## The start screen
 
 The start screen lists your projects, grouped by language or by folder, or

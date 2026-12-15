@@ -14,9 +14,11 @@ mod agent_ide;
 mod agent_panel;
 mod agent_sessions;
 mod agents;
+mod ai_providers;
 mod app_root;
 mod assets;
 mod blame_view;
+mod builtin_agent;
 mod clipboard_history;
 mod code_style;
 mod containers;
@@ -40,6 +42,7 @@ mod grammars;
 mod grid;
 mod hooks;
 mod import;
+mod install_script;
 mod instance;
 mod keymap;
 mod languages;
@@ -67,6 +70,7 @@ mod search;
 mod server_download;
 mod settings;
 mod settings_view;
+mod setup;
 mod shortcuts;
 mod signature;
 mod snippet;
@@ -156,6 +160,15 @@ fn main() {
             println!(
                 "       {APP_NAME} --install-server NAME download a language server, such as marksman"
             );
+            if !cfg!(windows) {
+                println!(
+                    "       {APP_NAME} --install-script [LANGUAGE]...  print a script that installs their language servers (all without one)"
+                );
+            }
+            println!(
+                "       {APP_NAME} {} PROVIDER  run Devixar's own agent over ACP on stdin/stdout",
+                builtin_agent::ARG
+            );
             if cfg!(target_os = "linux") {
                 println!(
                     "       {APP_NAME} --install-desktop     add {APP_TITLE} to your app launcher"
@@ -166,6 +179,32 @@ fn main() {
         }
         Some("--version" | "-V") => {
             println!("{APP_TITLE} {VERSION}");
+            return;
+        }
+        Some(builtin_agent::ARG) => {
+            let Some(name) = std::env::args().nth(2) else {
+                eprintln!("Usage: {APP_NAME} {} PROVIDER", builtin_agent::ARG);
+                std::process::exit(2);
+            };
+            if let Err(err) = builtin_agent::run(&name) {
+                eprintln!("{APP_NAME}: {err:#}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("--install-script") => {
+            let wanted: Vec<String> = std::env::args().skip(2).collect();
+            let all = languages::Languages::builtin();
+            match install_script::pick(all.all(), &wanted) {
+                Ok(picked) => {
+                    let exe = std::env::current_exe().unwrap_or_else(|_| APP_NAME.into());
+                    print!("{}", install_script::script(picked, &exe));
+                }
+                Err(err) => {
+                    eprintln!("{APP_NAME}: {err}");
+                    std::process::exit(2);
+                }
+            }
             return;
         }
         Some("--install-server") => {
@@ -238,6 +277,8 @@ fn main() {
     platform::load_login_environment();
     terminal::forget_parent_terminal();
 
+    // Before anything writes settings.toml: a first start shows the setup.
+    setup::check_first_run();
     // The projects that were open, when the settings say to reopen them.
     let reopen = if targets.is_empty() && settings::Settings::load().reopen_last_project {
         app_root::projects_to_reopen(&settings::Session::load())

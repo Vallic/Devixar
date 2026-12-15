@@ -1,0 +1,1935 @@
+//! Devixar's own coding agent: `devixar --acp-agent NAME` speaks the Agent
+//! Client Protocol on its input and output, as the agents of
+//! [`crate::acp`] do, and works with a model of the provider NAME
+//! ([`crate::ai_providers`]): Hetzner's Inference API, OpenRouter, Ollama,
+//! any service with an OpenAI-compatible API. The Agent tool window starts
+//! it like any other agent, so asking before it acts, diffs over the editor,
+//! the model and mode under the input box and the context in use all work
+//! as they do there; any other editor that speaks ACP can start it too.
+//!
+//! The agent's tools: read_file, list_files and search to look; edit_file
+//! and write_file to change files, through the editor, which shows the
+//! change and asks first; run_command to run a shell command in the project
+//! folder, after asking. Files outside the project folder are refused.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, Read as _, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow};
+use serde_json::{Value, json};
+
+use crate::ai_providers::{self, AiProvider, Delta, ToolRequest};
+
+/// The argument that starts Devixar as this agent.
+pub const ARG: &str = "--acp-agent";
+
+/// How many model calls one prompt may take.
+const MAX_STEPS: usize = 60;
+/// The most of a file read_file returns at once.
+const READ_LINES: usize = 2000;
+const READ_BYTES: usize = 256 * 1024;
+/// The most of a command's output the model is given.
+const OUTPUT_CHARS: usize = 30_000;
+const LIST_ENTRIES: usize = 400;
+const SEARCH_MATCHES: usize = 200;
+/// From this share of the context window on, old tool output is dropped.
+const TRIM_AT: f64 = 0.75;
+/// Tool results kept whole when the context is trimmed.
+const KEEP_TOOL_RESULTS: usize = 6;
+
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+const INTERNAL_ERROR: i64 = -32603;
+
+/// The agent's name in the Agent tool window, for a provider.
+pub fn agent_name(provider: &str) -> String {
+    format!("Devixar Agent ({provider})")
+}
+
+/// Runs the agent for the provider `name` until its input closes.
+pub fn run(name: &str) -> Result<()> {
+    let settings = crate::settings::Settings::load();
+    let provider = ai_providers::providers(&settings)
+        .into_iter()
+        .find(|p| p.name == name)
+        .ok_or_else(|| {
+            anyhow!("no AI provider named {name:?}: add it to settings.toml under [[ai_providers]]")
+        })?;
+    serve(
+        provider,
+        std::io::stdin().lock(),
+        Box::new(std::io::stdout()),
+    );
+    Ok(())
+}
+
+/// Speaks ACP over `input` and `output` until `input` ends.
+pub fn serve(provider: AiProvider, input: impl BufRead, output: Box<dyn Write + Send>) {
+    let agent = Arc::new(Agent {
+        provider,
+        out: Mutex::new(output),
+        next_id: AtomicI64::new(1),
+        pending: Mutex::default(),
+        sessions: Mutex::default(),
+        fs: Mutex::default(),
+        next_session: AtomicU64::new(1),
+    });
+    for line in input.lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(&line) {
+            Ok(message) => agent.receive(message),
+            Err(err) => log::warn!("not JSON from the client: {err}"),
+        }
+    }
+    // Requests still waiting for the client get an error.
+    agent.pending.lock().unwrap().clear();
+}
+
+/// The client's answer to a request: its result, or its error's code and
+/// message.
+type Answered = Result<Value, (i64, String)>;
+
+/// What the client lets the agent do with files.
+#[derive(Clone, Copy, Default)]
+struct ClientFs {
+    read: bool,
+    write: bool,
+}
+
+struct Agent {
+    provider: AiProvider,
+    out: Mutex<Box<dyn Write + Send>>,
+    next_id: AtomicI64,
+    pending: Mutex<HashMap<i64, mpsc::Sender<Answered>>>,
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    fs: Mutex<ClientFs>,
+    next_session: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Ask,
+    AutoEdit,
+    Plan,
+}
+
+impl Mode {
+    const ALL: [(Mode, &'static str, &'static str, &'static str); 3] = [
+        (
+            Mode::Ask,
+            "ask",
+            "Ask",
+            "Reads run freely; edits and commands ask",
+        ),
+        (
+            Mode::AutoEdit,
+            "auto-edit",
+            "Accept edits",
+            "Reads and edits run freely; commands ask",
+        ),
+        (
+            Mode::Plan,
+            "plan",
+            "Plan",
+            "Read-only: edits and commands are refused",
+        ),
+    ];
+
+    fn id(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|m| m.0 == self)
+            .map_or("ask", |m| m.1)
+    }
+
+    fn from_id(id: &str) -> Option<Mode> {
+        Self::ALL.iter().find(|m| m.1 == id).map(|m| m.0)
+    }
+}
+
+struct Session {
+    id: String,
+    root: PathBuf,
+    cancelled: AtomicBool,
+    busy: AtomicBool,
+    next_tool: AtomicU64,
+    state: Mutex<State>,
+}
+
+struct State {
+    messages: Vec<Value>,
+    model: String,
+    models: Vec<String>,
+    mode: Mode,
+    /// "Always Allow" for edits.
+    edits_allowed: bool,
+    /// "Always Allow" for these commands.
+    commands_allowed: HashSet<String>,
+    /// Tokens of the last prompt, to know when to trim.
+    last_prompt_tokens: u64,
+}
+
+/// What a tool gives back to the model, and whether the turn ends there.
+struct Outcome {
+    text: String,
+    stop: Option<&'static str>,
+}
+
+impl Outcome {
+    fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            stop: None,
+        }
+    }
+}
+
+impl Agent {
+    // ------------------------------------------------------- transport
+
+    fn send(&self, message: &Value) {
+        let mut line = message.to_string();
+        line.push('\n');
+        let mut out = self.out.lock().unwrap();
+        _ = out.write_all(line.as_bytes());
+        _ = out.flush();
+    }
+
+    fn respond(&self, id: &Value, result: Value) {
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+    }
+
+    fn respond_error(&self, id: &Value, code: i64, message: impl Into<String>) {
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message.into() },
+        }));
+    }
+
+    fn notify(&self, method: &str, params: Value) {
+        self.send(&json!({ "jsonrpc": "2.0", "method": method, "params": params }));
+    }
+
+    fn update(&self, session: &str, update: Value) {
+        self.notify(
+            "session/update",
+            json!({ "sessionId": session, "update": update }),
+        );
+    }
+
+    /// Asks the client and waits for its answer.
+    fn request(&self, method: &str, params: Value) -> Answered {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        rx.recv()
+            .unwrap_or_else(|_| Err((INTERNAL_ERROR, "the editor went away".into())))
+    }
+
+    fn receive(self: &Arc<Self>, message: Value) {
+        let id = message.get("id").cloned();
+        let Some(method) = message.get("method").and_then(Value::as_str) else {
+            // An answer to one of ours.
+            let Some(id) = id.as_ref().and_then(Value::as_i64) else {
+                return;
+            };
+            let Some(tx) = self.pending.lock().unwrap().remove(&id) else {
+                return;
+            };
+            let answer = match message.get("error") {
+                Some(error) => Err((
+                    error.get("code").and_then(Value::as_i64).unwrap_or(0),
+                    error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                )),
+                None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+            };
+            _ = tx.send(answer);
+            return;
+        };
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let method = method.to_string();
+        let Some(id) = id else {
+            if method == "session/cancel"
+                && let Some(session) = self.session(&params)
+            {
+                session.cancelled.store(true, Ordering::SeqCst);
+            }
+            return;
+        };
+        match method.as_str() {
+            "initialize" => self.initialize(&id, &params),
+            "authenticate" => self.respond(&id, json!({})),
+            "session/new" => {
+                let agent = self.clone();
+                std::thread::spawn(move || agent.new_session(&id, &params));
+            }
+            "session/set_config_option" => self.set_config_option(&id, &params),
+            "session/set_mode" => {
+                let mode = params.get("modeId").and_then(Value::as_str).unwrap_or("");
+                match (self.session(&params), Mode::from_id(mode)) {
+                    (Some(session), Some(mode)) => {
+                        session.state.lock().unwrap().mode = mode;
+                        self.respond(&id, json!({}));
+                    }
+                    _ => self.respond_error(&id, INVALID_PARAMS, "no such session or mode"),
+                }
+            }
+            "session/prompt" => {
+                let Some(session) = self.session(&params) else {
+                    self.respond_error(&id, INVALID_PARAMS, "no such session");
+                    return;
+                };
+                if session.busy.swap(true, Ordering::SeqCst) {
+                    self.respond_error(&id, INVALID_PARAMS, "a prompt is running already");
+                    return;
+                }
+                let agent = self.clone();
+                std::thread::spawn(move || {
+                    let prompt = params
+                        .get("prompt")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let result = agent.turn(&session, &prompt);
+                    session.busy.store(false, Ordering::SeqCst);
+                    match result {
+                        Ok(stop) => agent.respond(&id, json!({ "stopReason": stop })),
+                        Err(err) => agent.respond_error(&id, INTERNAL_ERROR, format!("{err:#}")),
+                    }
+                });
+            }
+            _ => self.respond_error(&id, METHOD_NOT_FOUND, format!("{method} is not supported")),
+        }
+    }
+
+    fn session(&self, params: &Value) -> Option<Arc<Session>> {
+        let id = params.get("sessionId").and_then(Value::as_str)?;
+        self.sessions.lock().unwrap().get(id).cloned()
+    }
+
+    // ------------------------------------------------------- protocol
+
+    fn initialize(&self, id: &Value, params: &Value) {
+        let fs = &params["clientCapabilities"]["fs"];
+        *self.fs.lock().unwrap() = ClientFs {
+            read: fs["readTextFile"].as_bool().unwrap_or(false),
+            write: fs["writeTextFile"].as_bool().unwrap_or(false),
+        };
+        self.respond(
+            id,
+            json!({
+                "protocolVersion": crate::acp::PROTOCOL_VERSION,
+                "agentCapabilities": {
+                    "loadSession": false,
+                    "promptCapabilities": { "image": false, "audio": false, "embeddedContext": true },
+                },
+                "agentInfo": {
+                    "name": "devixar-agent",
+                    "title": agent_name(&self.provider.name),
+                    "version": crate::VERSION,
+                },
+                "authMethods": [],
+            }),
+        );
+    }
+
+    fn new_session(&self, id: &Value, params: &Value) {
+        let Some(root) = params.get("cwd").and_then(Value::as_str).map(PathBuf::from) else {
+            self.respond_error(id, INVALID_PARAMS, "session/new needs cwd");
+            return;
+        };
+        let models = match self.provider.list_models() {
+            Ok(models) => models,
+            Err(_) if !self.provider.model.is_empty() => Vec::new(),
+            Err(err) => {
+                self.respond_error(
+                    id,
+                    INTERNAL_ERROR,
+                    format!(
+                        "{err:#}. Set `model` for {} in settings.toml to skip the list.",
+                        self.provider.name
+                    ),
+                );
+                return;
+            }
+        };
+        let (model, models) = pick_model(&self.provider.model, models);
+        if model.is_empty() {
+            self.respond_error(
+                id,
+                INTERNAL_ERROR,
+                format!("{} lists no chat models.", self.provider.name),
+            );
+            return;
+        }
+        let number = self.next_session.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("devixar-{}-{number}", std::process::id());
+        let state = State {
+            messages: vec![json!({ "role": "system", "content": system_prompt(&root) })],
+            model,
+            models,
+            mode: Mode::Ask,
+            edits_allowed: false,
+            commands_allowed: HashSet::new(),
+            last_prompt_tokens: 0,
+        };
+        let options = config_options(&state);
+        let session = Arc::new(Session {
+            id: session_id.clone(),
+            root,
+            cancelled: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
+            next_tool: AtomicU64::new(1),
+            state: Mutex::new(state),
+        });
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(session_id.clone(), session);
+        self.respond(
+            id,
+            json!({ "sessionId": session_id, "configOptions": options }),
+        );
+    }
+
+    fn set_config_option(&self, id: &Value, params: &Value) {
+        let Some(session) = self.session(params) else {
+            self.respond_error(id, INVALID_PARAMS, "no such session");
+            return;
+        };
+        let option = params.get("configId").and_then(Value::as_str).unwrap_or("");
+        let value = params.get("value").and_then(Value::as_str).unwrap_or("");
+        let mut state = session.state.lock().unwrap();
+        match option {
+            "mode" => match Mode::from_id(value) {
+                Some(mode) => state.mode = mode,
+                None => return self.respond_error(id, INVALID_PARAMS, format!("no mode {value}")),
+            },
+            "model" if state.models.iter().any(|m| m == value) => state.model = value.to_string(),
+            _ => {
+                return self.respond_error(
+                    id,
+                    INVALID_PARAMS,
+                    format!("no option {option} = {value}"),
+                );
+            }
+        }
+        let options = config_options(&state);
+        drop(state);
+        self.respond(id, json!({ "configOptions": options }));
+    }
+
+    // ------------------------------------------------------- the model
+
+    /// One prompt: the model answers, runs tools, answers again, until it
+    /// answers without tools. Gives the ACP stop reason.
+    fn turn(&self, session: &Session, prompt: &[Value]) -> Result<&'static str> {
+        session.cancelled.store(false, Ordering::SeqCst);
+        let key = self.provider.key()?;
+        session
+            .state
+            .lock()
+            .unwrap()
+            .messages
+            .push(json!({ "role": "user", "content": prompt_text(prompt) }));
+        let tools = tool_schemas();
+        for _ in 0..MAX_STEPS {
+            if session.cancelled.load(Ordering::SeqCst) {
+                return Ok("cancelled");
+            }
+            let (model, messages) = {
+                let mut state = self.lock_trimmed(session);
+                (state.model.clone(), std::mem::take(&mut state.messages))
+            };
+            let body = ai_providers::request_body(&model, &messages, &tools);
+            session.state.lock().unwrap().messages = messages;
+            let id = session.id.clone();
+            let completion = self.provider.complete(
+                &key,
+                &body,
+                &|| session.cancelled.load(Ordering::SeqCst),
+                &mut |delta| {
+                    let (kind, text) = match delta {
+                        Delta::Text(text) => ("agent_message_chunk", text),
+                        Delta::Thought(text) => ("agent_thought_chunk", text),
+                    };
+                    self.update(
+                        &id,
+                        json!({ "sessionUpdate": kind, "content": { "type": "text", "text": text } }),
+                    );
+                },
+            )?;
+            if completion.prompt_tokens > 0 {
+                session.state.lock().unwrap().last_prompt_tokens = completion.prompt_tokens;
+                if self.provider.context_window > 0 {
+                    self.update(
+                        &session.id,
+                        json!({
+                            "sessionUpdate": "usage_update",
+                            "used": completion.prompt_tokens + completion.answer_tokens,
+                            "size": self.provider.context_window,
+                        }),
+                    );
+                }
+            }
+            let cancelled = session.cancelled.load(Ordering::SeqCst);
+            let tools: Vec<ToolRequest> = if cancelled {
+                Vec::new()
+            } else {
+                completion
+                    .tools
+                    .iter()
+                    .enumerate()
+                    .map(|(n, tool)| ToolRequest {
+                        id: if tool.id.is_empty() {
+                            format!("call_{}_{n}", session.next_tool.load(Ordering::Relaxed))
+                        } else {
+                            tool.id.clone()
+                        },
+                        ..tool.clone()
+                    })
+                    .collect()
+            };
+            let mut message = json!({ "role": "assistant", "content": completion.text });
+            if !tools.is_empty() {
+                message["tool_calls"] = tools
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "id": t.id,
+                            "type": "function",
+                            "function": { "name": t.name, "arguments": t.arguments },
+                        })
+                    })
+                    .collect();
+            }
+            session.state.lock().unwrap().messages.push(message);
+            if cancelled {
+                return Ok("cancelled");
+            }
+            if tools.is_empty() {
+                return Ok(if completion.finish == "length" {
+                    "max_tokens"
+                } else {
+                    "end_turn"
+                });
+            }
+            let mut stop = None;
+            for tool in &tools {
+                let outcome = if stop.is_some() || session.cancelled.load(Ordering::SeqCst) {
+                    Outcome::text("Not run: the user stopped the turn.")
+                } else {
+                    self.tool(session, tool)
+                };
+                stop = stop.or(outcome.stop);
+                session.state.lock().unwrap().messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tool.id,
+                    "content": outcome.text,
+                }));
+            }
+            if session.cancelled.load(Ordering::SeqCst) {
+                return Ok("cancelled");
+            }
+            if let Some(stop) = stop {
+                return Ok(stop);
+            }
+        }
+        Ok("max_turn_requests")
+    }
+
+    /// The session's state, with old tool output dropped when the last
+    /// prompt filled most of the context window.
+    fn lock_trimmed<'a>(&self, session: &'a Session) -> std::sync::MutexGuard<'a, State> {
+        let mut state = session.state.lock().unwrap();
+        let window = self.provider.context_window;
+        if window > 0 && state.last_prompt_tokens as f64 > window as f64 * TRIM_AT {
+            trim_tool_results(&mut state.messages, KEEP_TOOL_RESULTS);
+        }
+        state
+    }
+
+    // ------------------------------------------------------- tools
+
+    fn tool(&self, session: &Session, request: &ToolRequest) -> Outcome {
+        let call = format!("t{}", session.next_tool.fetch_add(1, Ordering::Relaxed));
+        let args: Value = if request.arguments.trim().is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_str(&request.arguments) {
+                Ok(args) => args,
+                Err(err) => {
+                    return Outcome::text(format!(
+                        "Error: the arguments are not valid JSON ({err}). Call {} again.",
+                        request.name
+                    ));
+                }
+            }
+        };
+        let text = |key: &str| {
+            args.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        match request.name.as_str() {
+            "read_file" => self.read_file(session, &call, &args),
+            "list_files" => {
+                let path = text("path");
+                self.look(
+                    session,
+                    &call,
+                    "search",
+                    &format!("List {}", shown(&path)),
+                    &args,
+                    |root| list_files(root, &path),
+                )
+            }
+            "search" => {
+                let pattern = text("pattern");
+                let path = text("path");
+                let glob = text("glob");
+                self.look(
+                    session,
+                    &call,
+                    "search",
+                    &format!("Search {pattern}"),
+                    &args,
+                    |root| search(root, &pattern, &path, &glob),
+                )
+            }
+            "edit_file" => self.edit_file(session, &call, &args),
+            "write_file" => {
+                let path = text("path");
+                let content = text("content");
+                self.change(session, &call, &path, &args, |_| Ok(content))
+            }
+            "run_command" => self.run_command(session, &call, &args),
+            other => Outcome::text(format!("Error: there is no tool {other}.")),
+        }
+    }
+
+    /// A tool that only looks: shown, run, done.
+    fn look(
+        &self,
+        session: &Session,
+        call: &str,
+        kind: &str,
+        title: &str,
+        args: &Value,
+        run: impl FnOnce(&Path) -> Result<String, String>,
+    ) -> Outcome {
+        self.update(
+            &session.id,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": call,
+                "title": title,
+                "kind": kind,
+                "status": "in_progress",
+                "rawInput": args,
+            }),
+        );
+        let result = run(&session.root);
+        self.finish(session, call, result.is_ok(), None);
+        Outcome::text(result.unwrap_or_else(|err| format!("Error: {err}")))
+    }
+
+    fn finish(&self, session: &Session, call: &str, ok: bool, content: Option<Value>) {
+        let mut update = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": call,
+            "status": if ok { "completed" } else { "failed" },
+        });
+        if let Some(content) = content {
+            update["content"] = content;
+        }
+        self.update(&session.id, update);
+    }
+
+    /// A file's text, through the editor (unsaved edits included) when it
+    /// can; None when there is no such file.
+    fn read(&self, session: &Session, path: &Path) -> Result<Option<String>, String> {
+        if self.fs.lock().unwrap().read {
+            return match self.request(
+                "fs/read_text_file",
+                json!({ "sessionId": session.id, "path": path }),
+            ) {
+                Ok(value) => Ok(Some(
+                    value
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                )),
+                Err(_) if !path.exists() => Ok(None),
+                Err((_, message)) => Err(message),
+            };
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    fn write(&self, session: &Session, path: &Path, content: &str) -> Result<(), String> {
+        if self.fs.lock().unwrap().write {
+            return self
+                .request(
+                    "fs/write_text_file",
+                    json!({ "sessionId": session.id, "path": path, "content": content }),
+                )
+                .map(|_| ())
+                .map_err(|(_, message)| message);
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(path, content).map_err(|e| e.to_string())
+    }
+
+    fn read_file(&self, session: &Session, call: &str, args: &Value) -> Outcome {
+        let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+        let offset = args
+            .get("offset")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1) as usize;
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map_or(READ_LINES, |l| (l as usize).clamp(1, READ_LINES));
+        let full = resolve(&session.root, path);
+        let mut update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": call,
+            "title": format!("Read {}", shown(path)),
+            "kind": "read",
+            "status": "in_progress",
+            "rawInput": args,
+        });
+        if let Ok(full) = &full {
+            update["locations"] = json!([{ "path": full, "line": offset }]);
+        }
+        self.update(&session.id, update);
+        let result = full.and_then(|full| match self.read(session, &full)? {
+            Some(text) => Ok(lines_of(&text, offset, limit)),
+            None if full.is_dir() => Err(format!("{path} is a folder; use list_files")),
+            None => Err(format!("there is no file {path}")),
+        });
+        self.finish(session, call, result.is_ok(), None);
+        Outcome::text(result.unwrap_or_else(|err| format!("Error: {err}")))
+    }
+
+    fn edit_file(&self, session: &Session, call: &str, args: &Value) -> Outcome {
+        let text = |key: &str| {
+            args.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let path = text("path");
+        let old = text("old_text");
+        let new = text("new_text");
+        let all = args
+            .get("replace_all")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.change(session, call, &path, args, |current| {
+            replace(current, &old, &new, all)
+        })
+    }
+
+    /// Changes a file: works out the new text from the current one, shows
+    /// the change, asks where the mode says to, writes it.
+    fn change(
+        &self,
+        session: &Session,
+        call: &str,
+        path: &str,
+        args: &Value,
+        new_text: impl FnOnce(Option<&str>) -> Result<String, String>,
+    ) -> Outcome {
+        let title = format!("Edit {}", shown(path));
+        let start = |status: &str, content: Value, locations: Value| {
+            self.update(
+                &session.id,
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": call,
+                    "title": title,
+                    "kind": "edit",
+                    "status": status,
+                    "rawInput": args,
+                    "content": content,
+                    "locations": locations,
+                }),
+            );
+        };
+        let prepared = resolve(&session.root, path).and_then(|full| {
+            let old = self.read(session, &full)?;
+            let new = new_text(old.as_deref())?;
+            Ok((full, old, new))
+        });
+        let (full, old, new) = match prepared {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                start("in_progress", json!([]), json!([]));
+                self.finish(session, call, false, None);
+                return Outcome::text(format!("Error: {err}"));
+            }
+        };
+        let diff = json!([{ "type": "diff", "path": full, "oldText": old, "newText": new }]);
+        let locations = json!([{ "path": full, "line": first_changed_line(old.as_deref(), &new) }]);
+        let mode = session.state.lock().unwrap().mode;
+        if mode == Mode::Plan {
+            start("in_progress", diff, locations);
+            self.finish(session, call, false, None);
+            return Outcome::text(
+                "Refused: the session is in Plan mode, which is read-only. Describe the change instead.",
+            );
+        }
+        let allowed = mode == Mode::AutoEdit || session.state.lock().unwrap().edits_allowed;
+        start(
+            if allowed { "in_progress" } else { "pending" },
+            diff.clone(),
+            locations,
+        );
+        if !allowed {
+            match self.ask(session, call, &title, "edit", diff) {
+                Answer::Allow => {}
+                Answer::Always => session.state.lock().unwrap().edits_allowed = true,
+                Answer::Reject => {
+                    self.finish(session, call, false, None);
+                    return Outcome {
+                        text:
+                            "The user rejected this change. Stop and wait for their instructions."
+                                .into(),
+                        stop: Some("end_turn"),
+                    };
+                }
+                Answer::Cancelled => {
+                    self.finish(session, call, false, None);
+                    return Outcome {
+                        text: "Cancelled.".into(),
+                        stop: Some("cancelled"),
+                    };
+                }
+            }
+        }
+        match self.write(session, &full, &new) {
+            Ok(()) => {
+                self.finish(session, call, true, None);
+                Outcome::text(if old.is_some() {
+                    format!("Changed {path}.")
+                } else {
+                    format!("Created {path}.")
+                })
+            }
+            Err(err) => {
+                self.finish(session, call, false, None);
+                Outcome::text(format!("Error writing {path}: {err}"))
+            }
+        }
+    }
+
+    fn run_command(&self, session: &Session, call: &str, args: &Value) -> Outcome {
+        let command = args
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let timeout = args
+            .get("timeout_seconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(120)
+            .clamp(1, 1800);
+        let start = |status: &str| {
+            self.update(
+                &session.id,
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": call,
+                    "title": command,
+                    "kind": "execute",
+                    "status": status,
+                    "rawInput": args,
+                }),
+            );
+        };
+        if command.is_empty() {
+            start("in_progress");
+            self.finish(session, call, false, None);
+            return Outcome::text("Error: the command is empty.");
+        }
+        let (mode, allowed) = {
+            let state = session.state.lock().unwrap();
+            (state.mode, state.commands_allowed.contains(&command))
+        };
+        if mode == Mode::Plan {
+            start("in_progress");
+            self.finish(session, call, false, None);
+            return Outcome::text("Refused: the session is in Plan mode, which runs no commands.");
+        }
+        start(if allowed { "in_progress" } else { "pending" });
+        if !allowed {
+            // The title is the command; the window shows tool text as it is.
+            let content = json!([]);
+            match self.ask(session, call, &command, "execute", content) {
+                Answer::Allow => {}
+                Answer::Always => {
+                    session
+                        .state
+                        .lock()
+                        .unwrap()
+                        .commands_allowed
+                        .insert(command.clone());
+                }
+                Answer::Reject => {
+                    self.finish(session, call, false, None);
+                    return Outcome {
+                        text:
+                            "The user rejected this command. Stop and wait for their instructions."
+                                .into(),
+                        stop: Some("end_turn"),
+                    };
+                }
+                Answer::Cancelled => {
+                    self.finish(session, call, false, None);
+                    return Outcome {
+                        text: "Cancelled.".into(),
+                        stop: Some("cancelled"),
+                    };
+                }
+            }
+            self.update(
+                &session.id,
+                json!({ "sessionUpdate": "tool_call_update", "toolCallId": call, "status": "in_progress" }),
+            );
+        }
+        let result = shell(
+            &command,
+            &session.root,
+            Duration::from_secs(timeout),
+            &session.cancelled,
+        );
+        let (ok, text) = match result {
+            Ok((code, output)) => (
+                code == Some(0),
+                match code {
+                    Some(code) => format!("Exit code {code}\n{output}"),
+                    None => format!("Stopped (timed out after {timeout} s or cancelled)\n{output}"),
+                },
+            ),
+            Err(err) => (false, format!("Error: {err:#}")),
+        };
+        let shown = clip(&text, 8_000);
+        self.finish(
+            session,
+            call,
+            ok,
+            Some(json!([{ "type": "content", "content": { "type": "text", "text": shown } }])),
+        );
+        Outcome::text(text)
+    }
+
+    fn ask(
+        &self,
+        session: &Session,
+        call: &str,
+        title: &str,
+        kind: &str,
+        content: Value,
+    ) -> Answer {
+        let answer = self.request(
+            "session/request_permission",
+            json!({
+                "sessionId": session.id,
+                "toolCall": {
+                    "toolCallId": call,
+                    "title": title,
+                    "kind": kind,
+                    "status": "pending",
+                    "content": content,
+                },
+                "options": [
+                    { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                    { "optionId": "always", "name": "Always Allow", "kind": "allow_always" },
+                    { "optionId": "reject", "name": "Reject", "kind": "reject_once" },
+                ],
+            }),
+        );
+        let Ok(answer) = answer else {
+            return Answer::Cancelled;
+        };
+        let outcome = &answer["outcome"];
+        if outcome["outcome"].as_str() != Some("selected") {
+            return Answer::Cancelled;
+        }
+        match outcome["optionId"].as_str() {
+            Some("allow") => Answer::Allow,
+            Some("always") => Answer::Always,
+            _ => Answer::Reject,
+        }
+    }
+}
+
+enum Answer {
+    Allow,
+    Always,
+    Reject,
+    Cancelled,
+}
+
+/// The model to start with, and the list to offer: the one in settings
+/// stays first choice even when the API does not list it.
+fn pick_model(wanted: &str, mut models: Vec<String>) -> (String, Vec<String>) {
+    if !wanted.is_empty() {
+        if !models.iter().any(|m| m == wanted) {
+            models.insert(0, wanted.to_string());
+        }
+        return (wanted.to_string(), models);
+    }
+    (models.first().cloned().unwrap_or_default(), models)
+}
+
+fn config_options(state: &State) -> Value {
+    json!([
+        {
+            "id": "mode",
+            "name": "Mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": state.mode.id(),
+            "options": Mode::ALL.iter().map(|(_, id, name, description)| json!({
+                "value": id, "name": name, "description": description,
+            })).collect::<Vec<_>>(),
+        },
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": state.model,
+            "options": state.models.iter().map(|m| json!({ "value": m, "name": m })).collect::<Vec<_>>(),
+        },
+    ])
+}
+
+/// What the user sent, as one message: text, and files the editor attached.
+fn prompt_text(blocks: &[Value]) -> String {
+    let mut text = String::new();
+    for block in blocks {
+        let str_of =
+            |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => text.push_str(&str_of(block, "text")),
+            Some("resource") => {
+                let resource = &block["resource"];
+                let uri = str_of(resource, "uri");
+                let body = str_of(resource, "text");
+                text.push_str(&format!("\n\n<file uri=\"{uri}\">\n{body}\n</file>\n"));
+            }
+            Some("resource_link") => {
+                text.push_str(&format!(" {} ", str_of(block, "uri")));
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
+/// Replaces the text of the oldest tool results, keeping the last `keep`.
+fn trim_tool_results(messages: &mut [Value], keep: usize) {
+    let tool_results: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["role"] == "tool")
+        .map(|(n, _)| n)
+        .collect();
+    let drop = tool_results.len().saturating_sub(keep);
+    for &n in &tool_results[..drop] {
+        messages[n]["content"] =
+            json!("[Output removed to save room. Run the tool again if it is needed.]");
+    }
+}
+
+fn system_prompt(root: &Path) -> String {
+    let os = std::env::consts::OS;
+    let mut prompt = format!(
+        "You are Devixar Agent, a coding agent inside the Devixar code editor. \
+You work on the project in {root} on {os}.\n\n\
+Look at the code before you change it: list_files, search and read_file. \
+Change files with edit_file: old_text must be the file's text exactly, found once; \
+take a few lines around the change so it is unique. Create files with write_file. \
+Paths are relative to the project folder. run_command runs a shell command there, \
+to build, test or use git. The user sees each change and command, and may be asked \
+to allow it; when they reject one, stop and wait for them.\n\n\
+Keep replies short. Use Markdown. When the task is done, say in a sentence or two what you changed.",
+        root = root.display()
+    );
+    let entries = list_files(root, "").unwrap_or_default();
+    let top: Vec<&str> = entries
+        .lines()
+        .filter(|l| !l.trim_end_matches('/').contains('/'))
+        .take(60)
+        .collect();
+    if !top.is_empty() {
+        prompt.push_str("\n\nThe project folder holds:\n");
+        prompt.push_str(&top.join("\n"));
+    }
+    for name in ["AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md"] {
+        if let Ok(text) = std::fs::read_to_string(root.join(name)) {
+            prompt.push_str(&format!(
+                "\n\nThe project's instructions, from {name}:\n\n{}",
+                clip(&text, 16_000)
+            ));
+            break;
+        }
+    }
+    prompt
+}
+
+/// A path for a tool's title.
+fn shown(path: &str) -> String {
+    let path = path.trim();
+    if path.is_empty() || path == "." {
+        "the project".into()
+    } else {
+        path.to_string()
+    }
+}
+
+/// A path the model gave, inside the project folder.
+fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
+    let path = path.trim();
+    let given = Path::new(path);
+    let joined = if given.is_absolute() {
+        given.to_path_buf()
+    } else {
+        root.join(given)
+    };
+    let mut normal = PathBuf::new();
+    for part in joined.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normal.pop();
+            }
+            other => normal.push(other),
+        }
+    }
+    if normal.starts_with(root) {
+        Ok(normal)
+    } else {
+        Err(format!("{path} is outside the project folder"))
+    }
+}
+
+/// Lines `offset..offset+limit` (from 1) of `text`, saying where they are.
+fn lines_of(text: &str, offset: usize, limit: usize) -> String {
+    let total = text.lines().count();
+    if total == 0 {
+        return "(empty file)".into();
+    }
+    if offset > total {
+        return format!("(the file has {total} lines)");
+    }
+    let mut out = String::new();
+    let mut last = offset - 1;
+    for line in text.lines().skip(offset - 1).take(limit) {
+        if out.len() + line.len() > READ_BYTES {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+        last += 1;
+    }
+    if offset > 1 || last < total {
+        out.push_str(&format!(
+            "\n(lines {offset}-{last} of {total}; pass offset and limit for more)"
+        ));
+    }
+    out
+}
+
+/// The new text for edit_file.
+fn replace(current: Option<&str>, old: &str, new: &str, all: bool) -> Result<String, String> {
+    let Some(current) = current else {
+        if old.is_empty() {
+            return Ok(new.to_string());
+        }
+        return Err("there is no such file; use write_file to create it".into());
+    };
+    if old.is_empty() {
+        return Err("old_text is empty: give the text to replace".into());
+    }
+    let found = current.matches(old).count();
+    match (found, all) {
+        (0, _) => Err(
+            "old_text was not found. It must match the file exactly, spaces and line ends included: read the file again".into(),
+        ),
+        (1, _) | (_, true) => Ok(current.replace(old, new)),
+        (n, false) => Err(format!(
+            "old_text is found {n} times: take more lines around it, or pass replace_all"
+        )),
+    }
+}
+
+/// Where a change starts, from 1, to point the editor at.
+fn first_changed_line(old: Option<&str>, new: &str) -> usize {
+    let Some(old) = old else { return 1 };
+    old.lines()
+        .zip(new.lines())
+        .position(|(a, b)| a != b)
+        .unwrap_or_else(|| old.lines().count().min(new.lines().count()))
+        + 1
+}
+
+fn walker(root: &Path, under: &str) -> Result<(PathBuf, ignore::WalkBuilder), String> {
+    let start = resolve(root, if under.is_empty() { "." } else { under })?;
+    if !start.exists() {
+        return Err(format!("there is no {under}"));
+    }
+    let mut builder = ignore::WalkBuilder::new(&start);
+    builder
+        .hidden(false)
+        .filter_entry(|e| e.file_name() != ".git")
+        .sort_by_file_path(|a, b| a.cmp(b));
+    Ok((start, builder))
+}
+
+fn relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// The files and folders under `under`, three levels deep.
+fn list_files(root: &Path, under: &str) -> Result<String, String> {
+    let (start, mut builder) = walker(root, under)?;
+    builder.max_depth(Some(3));
+    let mut out = Vec::new();
+    let mut more = false;
+    for entry in builder.build().flatten() {
+        if entry.path() == start {
+            continue;
+        }
+        if out.len() == LIST_ENTRIES {
+            more = true;
+            break;
+        }
+        let mut name = relative(root, entry.path());
+        if entry.file_type().is_some_and(|t| t.is_dir()) {
+            name.push('/');
+        }
+        out.push(name);
+    }
+    if out.is_empty() {
+        return Ok("(empty)".into());
+    }
+    let mut text = out.join("\n");
+    if more {
+        text.push_str(&format!("\n(first {LIST_ENTRIES}; list a folder for more)"));
+    }
+    Ok(text)
+}
+
+/// Lines matching the regular expression `pattern`, as `path:line: text`.
+fn search(root: &Path, pattern: &str, under: &str, glob: &str) -> Result<String, String> {
+    if pattern.is_empty() {
+        return Err("the pattern is empty".into());
+    }
+    let regex = regex::Regex::new(pattern).map_err(|e| format!("not a regular expression: {e}"))?;
+    let (_, mut builder) = walker(root, under)?;
+    if !glob.trim().is_empty() {
+        let mut overrides = ignore::overrides::OverrideBuilder::new(root);
+        overrides.add(glob.trim()).map_err(|e| e.to_string())?;
+        builder.overrides(overrides.build().map_err(|e| e.to_string())?);
+    }
+    let mut out = Vec::new();
+    'files: for entry in builder.build().flatten() {
+        if !entry.file_type().is_some_and(|t| t.is_file())
+            || entry.metadata().is_ok_and(|m| m.len() > 2 * 1024 * 1024)
+        {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        for (n, line) in text.lines().enumerate() {
+            if regex.is_match(line) {
+                if out.len() == SEARCH_MATCHES {
+                    out.push(format!("(first {SEARCH_MATCHES} matches)"));
+                    break 'files;
+                }
+                out.push(format!(
+                    "{}:{}: {}",
+                    relative(root, entry.path()),
+                    n + 1,
+                    clip(line.trim(), 200)
+                ));
+            }
+        }
+    }
+    Ok(if out.is_empty() {
+        "No matches.".into()
+    } else {
+        out.join("\n")
+    })
+}
+
+/// At most `max` characters of `text`: its start and end.
+fn clip(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max / 2).collect();
+    let tail: String = text.chars().skip(count - max / 2).collect();
+    format!("{head}\n… ({} characters left out) …\n{tail}", count - max)
+}
+
+/// Runs `command` in the system's shell in `dir`: its exit code (None when
+/// stopped) and its output, both streams together.
+fn shell(
+    command: &str,
+    dir: &Path,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<(Option<i32>, String)> {
+    let mut child = if cfg!(windows) {
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-Command", command]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    child
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("NO_COLOR", "1")
+        .env("TERM", "dumb");
+    crate::platform::no_console_window(&mut child);
+    // Its own process group, so a timeout stops what it started too.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut child, 0);
+    let mut child = child
+        .spawn()
+        .with_context(|| format!("starting {command}"))?;
+    let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (finished, readers_done) = mpsc::channel::<()>();
+    let mut readers = Vec::new();
+    let streams: Vec<Box<dyn std::io::Read + Send>> = vec![
+        Box::new(child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?),
+        Box::new(child.stderr.take().ok_or_else(|| anyhow!("no stderr"))?),
+    ];
+    for mut stream in streams {
+        let output = output.clone();
+        let finished = finished.clone();
+        readers.push(std::thread::spawn(move || {
+            let mut buffer = [0u8; 8192];
+            while let Ok(n) = stream.read(&mut buffer) {
+                if n == 0 {
+                    break;
+                }
+                let mut output = output.lock().unwrap();
+                // Keep the first 4 MB; the model is given less anyway.
+                if output.len() < 4 * 1024 * 1024 {
+                    output.extend_from_slice(&buffer[..n]);
+                }
+            }
+            _ = finished.send(());
+        }));
+    }
+    drop(finished);
+    let started = Instant::now();
+    let code = loop {
+        if let Some(status) = child.try_wait()? {
+            break status.code();
+        }
+        if started.elapsed() > timeout || cancelled.load(Ordering::SeqCst) {
+            stop_tree(&mut child);
+            _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // Whatever the command left running in the background (a server,
+    // `cmd &`) may keep the output open: wait a moment for it, not longer.
+    let grace = Instant::now() + Duration::from_secs(2);
+    for _ in &readers {
+        let left = grace.saturating_duration_since(Instant::now());
+        if readers_done.recv_timeout(left).is_err() {
+            break;
+        }
+    }
+    let output = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+    Ok((code, clip(&output, OUTPUT_CHARS)))
+}
+
+/// Stops a command and the processes it started.
+fn stop_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(group) = i32::try_from(child.id()) {
+        // SAFETY: kill(2) on the child's own process group.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+    #[cfg(windows)]
+    {
+        let mut taskkill = Command::new("taskkill");
+        taskkill
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        crate::platform::no_console_window(&mut taskkill);
+        _ = taskkill.status();
+    }
+    _ = child.kill();
+}
+
+/// The tools, as the model is told about them.
+fn tool_schemas() -> Value {
+    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
+        json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": { "type": "object", "properties": properties, "required": required },
+            },
+        })
+    };
+    json!([
+        tool(
+            "read_file",
+            "Read a text file of the project. Long files come in parts: pass offset and limit for the rest.",
+            json!({
+                "path": { "type": "string", "description": "Relative to the project folder" },
+                "offset": { "type": "integer", "description": "First line, from 1" },
+                "limit": { "type": "integer", "description": "How many lines (at most 2000)" },
+            }),
+            &["path"],
+        ),
+        tool(
+            "list_files",
+            "List the files and folders of a folder, three levels deep, without what .gitignore leaves out.",
+            json!({ "path": { "type": "string", "description": "A folder relative to the project folder; empty for the whole project" } }),
+            &[],
+        ),
+        tool(
+            "search",
+            "Find lines matching a regular expression (Rust regex syntax; (?i) for any case) in the project's files.",
+            json!({
+                "pattern": { "type": "string" },
+                "path": { "type": "string", "description": "A folder to search in; empty for the whole project" },
+                "glob": { "type": "string", "description": "Only files matching this, such as *.rs" },
+            }),
+            &["pattern"],
+        ),
+        tool(
+            "edit_file",
+            "Replace text in a file. old_text must match the file exactly (spaces and line ends included) and be found once, unless replace_all. To create a file, use write_file.",
+            json!({
+                "path": { "type": "string" },
+                "old_text": { "type": "string" },
+                "new_text": { "type": "string" },
+                "replace_all": { "type": "boolean" },
+            }),
+            &["path", "old_text", "new_text"],
+        ),
+        tool(
+            "write_file",
+            "Create a file, or replace all of a file's text.",
+            json!({
+                "path": { "type": "string" },
+                "content": { "type": "string" },
+            }),
+            &["path", "content"],
+        ),
+        tool(
+            "run_command",
+            "Run a shell command in the project folder, without a terminal (nothing can be typed into it), and get its exit code and output.",
+            json!({
+                "command": { "type": "string" },
+                "timeout_seconds": { "type": "integer", "description": "Default 120" },
+            }),
+            &["command"],
+        ),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::io::BufReader;
+    #[cfg(unix)]
+    use std::net::TcpListener;
+
+    #[test]
+    fn paths_stay_in_the_project() {
+        let root = Path::new("/work/shop");
+        assert_eq!(
+            resolve(root, "src/a.rs").unwrap(),
+            Path::new("/work/shop/src/a.rs")
+        );
+        assert_eq!(
+            resolve(root, "./src/../b.rs").unwrap(),
+            Path::new("/work/shop/b.rs")
+        );
+        assert_eq!(
+            resolve(root, "/work/shop/c.rs").unwrap(),
+            Path::new("/work/shop/c.rs")
+        );
+        assert!(resolve(root, "../other/x").is_err());
+        assert!(resolve(root, "/etc/passwd").is_err());
+        assert!(resolve(root, "src/../../shop2/x").is_err());
+    }
+
+    #[test]
+    fn edits_replace_text_found_once() {
+        assert_eq!(replace(Some("a b a"), "b", "c", false).unwrap(), "a c a");
+        assert!(
+            replace(Some("a b a"), "a", "c", false)
+                .unwrap_err()
+                .contains("2 times")
+        );
+        assert_eq!(replace(Some("a b a"), "a", "c", true).unwrap(), "c b c");
+        assert!(
+            replace(Some("a"), "x", "y", false)
+                .unwrap_err()
+                .contains("not found")
+        );
+        assert_eq!(replace(None, "", "new", false).unwrap(), "new");
+        assert!(replace(None, "x", "y", false).is_err());
+        assert!(replace(Some("a"), "", "y", false).is_err());
+    }
+
+    #[test]
+    fn reads_files_in_parts() {
+        let text = "one\ntwo\nthree\n";
+        assert_eq!(lines_of(text, 1, 2000), "one\ntwo\nthree\n");
+        assert_eq!(
+            lines_of(text, 2, 1),
+            "two\n\n(lines 2-2 of 3; pass offset and limit for more)"
+        );
+        assert_eq!(lines_of(text, 9, 1), "(the file has 3 lines)");
+        assert_eq!(lines_of("", 1, 5), "(empty file)");
+    }
+
+    #[test]
+    fn trims_old_tool_output_only() {
+        let mut messages: Vec<Value> = (0..5)
+            .flat_map(|n| {
+                [
+                    json!({ "role": "assistant", "content": format!("a{n}") }),
+                    json!({ "role": "tool", "content": format!("out{n}") }),
+                ]
+            })
+            .collect();
+        trim_tool_results(&mut messages, 2);
+        let tools: Vec<&str> = messages
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert!(tools[0].starts_with("[Output removed"));
+        assert!(tools[2].starts_with("[Output removed"));
+        assert_eq!(&tools[3..], ["out3", "out4"]);
+        assert_eq!(messages[0]["content"], "a0");
+    }
+
+    #[test]
+    fn the_model_in_settings_comes_first() {
+        let listed = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(
+            pick_model("b", listed.clone()),
+            ("b".into(), listed.clone())
+        );
+        assert_eq!(
+            pick_model("z", listed.clone()),
+            ("z".into(), vec!["z".into(), "a".into(), "b".into()])
+        );
+        assert_eq!(pick_model("", listed.clone()), ("a".into(), listed));
+        assert_eq!(pick_model("", vec![]).0, "");
+    }
+
+    #[test]
+    fn prompts_carry_attached_files() {
+        let text = prompt_text(&[
+            json!({ "type": "text", "text": "Fix this" }),
+            json!({ "type": "resource", "resource": { "uri": "file:///p/a.rs", "text": "fn a() {}" } }),
+        ]);
+        assert_eq!(
+            text,
+            "Fix this\n\n<file uri=\"file:///p/a.rs\">\nfn a() {}\n</file>\n"
+        );
+    }
+
+    #[test]
+    fn lists_and_searches_without_ignored_files() {
+        let dir = std::env::temp_dir().join(format!("devixar-agent-tools-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join(".gitignore"), "target/\n").unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {\n    run();\n}\n").unwrap();
+        std::fs::write(dir.join("target/out.rs"), "fn run() {}\n").unwrap();
+        // ignore reads .gitignore only in a git repository, or with this.
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let list = list_files(&dir, "").unwrap();
+        // Without .gitignore itself: a global gitignore may leave it out.
+        let listed: Vec<&str> = list.lines().filter(|l| *l != ".gitignore").collect();
+        assert_eq!(listed, ["src/", "src/main.rs"]);
+        assert_eq!(
+            search(&dir, r"run\(", "", "").unwrap(),
+            "src/main.rs:2: run();"
+        );
+        assert_eq!(search(&dir, "main", "", "*.toml").unwrap(), "No matches.");
+        assert!(search(&dir, "(", "", "").is_err());
+        assert!(list_files(&dir, "../").is_err());
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runs_commands_with_exit_code_and_timeout() {
+        let never = AtomicBool::new(false);
+        let (code, out) = shell(
+            "echo hi; echo err >&2; exit 3",
+            Path::new("/"),
+            Duration::from_secs(10),
+            &never,
+        )
+        .unwrap();
+        assert_eq!(code, Some(3));
+        assert!(out.contains("hi") && out.contains("err"), "{out}");
+        // Not the last command, so no shell runs `sleep` in its own place:
+        // what the shell started is stopped too.
+        let started = Instant::now();
+        let (code, out) = shell(
+            "sleep 5; echo late",
+            Path::new("/"),
+            Duration::from_millis(200),
+            &never,
+        )
+        .unwrap();
+        assert_eq!(code, None);
+        assert!(!out.contains("late"));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // A command left running in the background does not hold the answer.
+        let started = Instant::now();
+        let (code, out) = shell(
+            "sleep 8 & echo started",
+            Path::new("/"),
+            Duration::from_secs(10),
+            &never,
+        )
+        .unwrap();
+        assert_eq!(code, Some(0));
+        assert!(out.contains("started"), "{out}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    /// A model server that answers each request with the next of `answers`
+    /// (server-sent events), and keeps the bodies it was sent.
+    fn fake_model(answers: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        std::thread::spawn(move || {
+            let mut answers = answers.into_iter();
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                if first.starts_with("GET") {
+                    let models = r#"{"data":[{"id":"fake-1"},{"id":"fake-2"}]}"#;
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{models}", models.len()).unwrap();
+                    continue;
+                }
+                seen.lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(&body).unwrap());
+                let answer = answers.next().unwrap_or_default();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).unwrap();
+            }
+        });
+        (url, bodies)
+    }
+
+    #[cfg(unix)]
+    fn sse(chunks: &[Value]) -> String {
+        let mut out: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+        out.push_str("data: [DONE]\n\n");
+        out
+    }
+
+    /// The client's side: sends `messages`, answers the agent's requests
+    /// with `answer`, and gives back all the agent wrote.
+    #[cfg(unix)]
+    struct Client {
+        to_agent: std::os::unix::net::UnixStream,
+        from_agent: BufReader<std::os::unix::net::UnixStream>,
+    }
+
+    #[cfg(unix)]
+    impl Client {
+        fn start(provider: AiProvider) -> Self {
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let reader = BufReader::new(theirs.try_clone().unwrap());
+            std::thread::spawn(move || serve(provider, reader, Box::new(theirs)));
+            Self {
+                to_agent: ours.try_clone().unwrap(),
+                from_agent: BufReader::new(ours),
+            }
+        }
+
+        fn send(&mut self, message: Value) {
+            writeln!(self.to_agent, "{message}").unwrap();
+        }
+
+        /// Reads until the answer to `id`, answering the agent's requests
+        /// with `answer`; gives everything read.
+        fn until(&mut self, id: i64, answer: &dyn Fn(&Value) -> Value) -> Vec<Value> {
+            let mut seen = Vec::new();
+            loop {
+                let mut line = String::new();
+                assert!(
+                    self.from_agent.read_line(&mut line).unwrap() > 0,
+                    "the agent ended"
+                );
+                let message: Value = serde_json::from_str(&line).unwrap();
+                if message.get("method").is_some() && message.get("id").is_some() {
+                    let reply = json!({ "jsonrpc": "2.0", "id": message["id"], "result": answer(&message) });
+                    self.send(reply);
+                } else if message["id"] == id {
+                    seen.push(message);
+                    return seen;
+                }
+                seen.push(message);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_reads_asks_edits_and_answers() {
+        let dir = std::env::temp_dir().join(format!("devixar-agent-turn-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello world\n").unwrap();
+        let call = |id: &str, name: &str, args: Value| json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": id, "function": { "name": name, "arguments": args.to_string() } }] } }] });
+        let (url, bodies) = fake_model(vec![
+            sse(&[
+                json!({ "choices": [{ "delta": { "reasoning_content": "Read it first." } }] }),
+                call("c1", "read_file", json!({ "path": "a.txt" })),
+            ]),
+            sse(&[call(
+                "c2",
+                "edit_file",
+                json!({ "path": "a.txt", "old_text": "world", "new_text": "there" }),
+            )]),
+            sse(&[
+                json!({ "choices": [{ "delta": { "content": "Changed it." }, "finish_reason": "stop" }] }),
+                json!({ "choices": [], "usage": { "prompt_tokens": 900, "completion_tokens": 10 } }),
+            ]),
+        ]);
+        let mut client = Client::start(AiProvider {
+            name: "Fake".into(),
+            base_url: url,
+            context_window: 1000,
+            ..Default::default()
+        });
+        client.send(
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": { "fs": { "readTextFile": true, "writeTextFile": true } },
+        } }),
+        );
+        let init = client.until(1, &|_| json!(null));
+        assert_eq!(
+            init[0]["result"]["agentInfo"]["title"],
+            "Devixar Agent (Fake)"
+        );
+        client.send(json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": { "cwd": dir, "mcpServers": [] } }));
+        let new = client.until(2, &|_| json!(null));
+        let result = &new[0]["result"];
+        let session = result["sessionId"].as_str().unwrap().to_string();
+        assert_eq!(result["configOptions"][1]["currentValue"], "fake-1");
+        assert_eq!(result["configOptions"][1]["options"][1]["value"], "fake-2");
+
+        client.send(
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "session/set_config_option", "params": {
+            "sessionId": session, "configId": "model", "value": "fake-2",
+        } }),
+        );
+        assert_eq!(
+            client.until(3, &|_| json!(null))[0]["result"]["configOptions"][1]["currentValue"],
+            "fake-2"
+        );
+
+        // The editor holds the file with an unsaved change; it is written
+        // through the editor too.
+        let written = Arc::new(Mutex::new(None::<Value>));
+        let write_seen = written.clone();
+        client.send(
+            json!({ "jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": {
+            "sessionId": session, "prompt": [{ "type": "text", "text": "Greet there" }],
+        } }),
+        );
+        let seen = client.until(
+            4,
+            &move |request| match request["method"].as_str().unwrap() {
+                "fs/read_text_file" => json!({ "content": "hello world (unsaved)\n" }),
+                "session/request_permission" => {
+                    assert_eq!(
+                        request["params"]["toolCall"]["content"][0]["newText"],
+                        "hello there (unsaved)\n"
+                    );
+                    json!({ "outcome": { "outcome": "selected", "optionId": "allow" } })
+                }
+                "fs/write_text_file" => {
+                    *write_seen.lock().unwrap() = Some(request["params"].clone());
+                    json!(null)
+                }
+                other => panic!("unexpected {other}"),
+            },
+        );
+        assert_eq!(seen.last().unwrap()["result"]["stopReason"], "end_turn");
+        let written = written.lock().unwrap().clone().unwrap();
+        assert_eq!(written["content"], "hello there (unsaved)\n");
+        let updates: Vec<&str> = seen
+            .iter()
+            .filter_map(|m| m["params"]["update"]["sessionUpdate"].as_str())
+            .collect();
+        assert!(updates.contains(&"agent_thought_chunk"), "{updates:?}");
+        assert!(updates.contains(&"agent_message_chunk"));
+        assert!(updates.contains(&"usage_update"));
+        // The file on disk is the editor's business.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "hello world\n"
+        );
+
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(bodies[0]["model"], "fake-2");
+        let last = bodies[2]["messages"].as_array().unwrap();
+        assert_eq!(last[0]["role"], "system");
+        assert_eq!(last[1]["content"], "Greet there");
+        assert_eq!(last[2]["tool_calls"][0]["id"], "c1");
+        assert_eq!(last[3]["role"], "tool");
+        assert_eq!(last[3]["content"], "hello world (unsaved)\n");
+        assert_eq!(last[5]["content"], "Changed a.txt.");
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rejected_command_ends_the_turn_and_plan_mode_refuses() {
+        let call = |id: &str, args: Value| {
+            sse(&[
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": id, "function": { "name": "run_command", "arguments": args.to_string() } }] } }] }),
+            ])
+        };
+        let (url, bodies) = fake_model(vec![
+            call("c1", json!({ "command": "touch should-not-exist" })),
+            call("c2", json!({ "command": "touch should-not-exist" })),
+            sse(&[json!({ "choices": [{ "delta": { "content": "OK" } }] })]),
+        ]);
+        let dir = std::env::temp_dir().join(format!("devixar-agent-reject-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut client = Client::start(AiProvider {
+            name: "Fake".into(),
+            base_url: url,
+            model: "m".into(),
+            ..Default::default()
+        });
+        client.send(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": 1 } }));
+        client.until(1, &|_| json!(null));
+        client.send(
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": { "cwd": dir } }),
+        );
+        let session = client.until(2, &|_| json!(null))[0]["result"]["sessionId"].clone();
+        client.send(
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {
+            "sessionId": session, "prompt": [{ "type": "text", "text": "go" }],
+        } }),
+        );
+        let seen = client.until(
+            3,
+            &|_| json!({ "outcome": { "outcome": "selected", "optionId": "reject" } }),
+        );
+        assert_eq!(seen.last().unwrap()["result"]["stopReason"], "end_turn");
+
+        client.send(
+            json!({ "jsonrpc": "2.0", "id": 4, "method": "session/set_config_option", "params": {
+            "sessionId": session, "configId": "mode", "value": "plan",
+        } }),
+        );
+        client.until(4, &|_| json!(null));
+        client.send(
+            json!({ "jsonrpc": "2.0", "id": 5, "method": "session/prompt", "params": {
+            "sessionId": session, "prompt": [{ "type": "text", "text": "again" }],
+        } }),
+        );
+        let seen = client.until(5, &|request| panic!("asked {request}"));
+        assert_eq!(seen.last().unwrap()["result"]["stopReason"], "end_turn");
+        assert!(!dir.join("should-not-exist").exists());
+        let bodies = bodies.lock().unwrap();
+        let messages = bodies[2]["messages"].as_array().unwrap();
+        assert!(
+            messages[3]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("The user rejected")
+        );
+        assert!(
+            messages[6]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("Refused")
+        );
+        _ = std::fs::remove_dir_all(&dir);
+    }
+}

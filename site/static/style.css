@@ -349,7 +349,7 @@ a.eyebrow:hover { color: var(--fg); text-decoration: none; border-color: var(--p
 /* ------------------------------------------------------------------ used by, sponsor */
 
 .used-by { padding-bottom: 72px; }
-.logos { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+.logos { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
 .logo-card {
   display: flex; flex-direction: column; gap: 14px;
   padding: 26px 24px;
@@ -366,6 +366,7 @@ a.eyebrow:hover { color: var(--fg); text-decoration: none; border-color: var(--p
 .logo-morphgate img { height: 30px; }
 .logo-photos { gap: 12px; color: var(--fg); font-size: 24px; font-weight: 700; letter-spacing: -0.02em; }
 .logo-photos img { height: 36px; border-radius: 8px; }
+.logo-versionlock img { height: 30px; }
 
 .sponsor { border-top: 1px solid var(--border); background: var(--bg-soft); }
 .sponsor-inner { display: flex; flex-direction: column; align-items: center; gap: 14px; padding-top: 56px; padding-bottom: 60px; text-align: center; }

@@ -244,7 +244,8 @@ pub struct Server {
     queued: Mutex<Vec<Value>>,
     pub utf16: AtomicBool,
     capabilities: Mutex<Option<lsp::ServerCapabilities>>,
-    child: Mutex<Child>,
+    /// Taken when the server stops.
+    child: Mutex<Option<Child>>,
     /// Set by [`Self::stop`]: an editor tab may hold the server for longer.
     stopped: AtomicBool,
     stderr_tail: Arc<Mutex<Vec<String>>>,
@@ -339,9 +340,20 @@ impl Server {
         // (TypeScript's `tsc` on Windows) leaves that one behind when it is
         // killed, and the real server ends when its input does.
         let _ = self.outgoing.send(Vec::new());
-        if let Ok(mut child) = self.child.lock() {
+        let child = self.child.lock().ok().and_then(|mut child| child.take());
+        if let Some(mut child) = child {
             let _ = child.kill();
-            let _ = child.wait();
+            // Waited for off the UI thread: a server that holds gigabytes
+            // takes a good part of a second to exit, and a window going idle
+            // stops all of its servers at once (a 0.8 s freeze with nine).
+            let reaper = std::thread::Builder::new()
+                .name("lsp-reap".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+            if let Err(err) = reaper {
+                log::warn!("waiting for {} to end: {err}", self.name);
+            }
         }
     }
 
@@ -432,7 +444,7 @@ impl Server {
                 queued: Mutex::default(),
                 utf16: AtomicBool::new(true),
                 capabilities: Mutex::default(),
-                child: Mutex::new(child),
+                child: Mutex::new(Some(child)),
                 stopped: AtomicBool::new(false),
                 stderr_tail,
                 wait_for_index: def.wait_for_index,
@@ -444,7 +456,7 @@ impl Server {
     }
 
     fn pid(&self) -> Option<u32> {
-        self.child.lock().ok().map(|child| child.id())
+        self.child.lock().ok()?.as_ref().map(Child::id)
     }
 
     /// Asks the server to start work on `root`. One that refuses is ended:
@@ -4358,7 +4370,7 @@ mod tests {
             Server::spawn(&def, std::path::Path::new("sh"), &std::env::temp_dir()).unwrap();
         let error = smol::block_on(server.initialize(&std::env::temp_dir())).unwrap_err();
         assert!(format!("{error:#}").contains("no TypeScript"), "{error:#}");
-        assert!(server.child.lock().unwrap().try_wait().unwrap().is_some());
+        assert!(server.child.lock().unwrap().is_none());
         // The store hears that it ended, as for a server that crashes.
         assert!(matches!(
             smol::block_on(incoming.recv()),
@@ -4685,9 +4697,15 @@ mod tests {
         let (server, _incoming) =
             Server::spawn(&def, std::path::Path::new("cat"), &std::env::temp_dir()).unwrap();
         let held_elsewhere = server.clone();
-        assert!(server.child.lock().unwrap().try_wait().unwrap().is_none());
+        let pid = server.pid().unwrap();
         server.stop();
-        assert!(server.child.lock().unwrap().try_wait().unwrap().is_some());
+        assert_eq!(server.pid(), None);
+        // Gone, and waited for (a zombie would still answer).
+        let ended = std::time::Instant::now() + Duration::from_secs(5);
+        while unsafe { libc::kill(pid as i32, 0) } == 0 {
+            assert!(std::time::Instant::now() < ended, "{pid} still there");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // Stopping twice, as dropping the last holder does, is harmless.
         drop(server);
         drop(held_elsewhere);

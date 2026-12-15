@@ -886,6 +886,7 @@ fn agents_page(
                 ),
             ),
         )
+        .group(section("Devixar Agent").item(ai_providers_item()))
         .group(
             section("Ollama")
                 .item(
@@ -902,6 +903,191 @@ fn agents_page(
                 .item(ollama_hosts_item(ollama)),
         )
         .group(section("Found on this computer").items(found))
+}
+
+/// Devixar's own agent: the model services it can use, with Remove, and
+/// Add AI Provider….
+fn ai_providers_item() -> SettingItem {
+    SettingItem::new(
+        "AI providers",
+        SettingField::render(move |_, _, cx| {
+            let theme = cx.theme().clone();
+            let mut list = gpui_kit::component::v_flex().gap_1().w(px(520.));
+            for provider in Settings::global(cx).ai_providers.clone() {
+                let remove = provider.name.clone();
+                let detail = if provider.model.is_empty() {
+                    provider.base_url.clone()
+                } else {
+                    format!("{} · {}", provider.base_url, provider.model)
+                };
+                list = list.child(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(div().w(px(120.)).overflow_hidden().child(provider.name.clone()))
+                        .child(div().flex_1().overflow_hidden().font_family(theme.mono_font_family.clone()).child(detail))
+                        .child(
+                            Button::new(SharedString::from(format!("ai-provider-remove-{remove}")))
+                                .icon(IconName::Close)
+                                .ghost()
+                                .xsmall()
+                                .tooltip("Remove, with its stored key")
+                                .on_click(move |_, window, cx| {
+                                    if let Err(err) = Settings::remove_ai_provider(&remove) {
+                                        window.push_notification(err, cx);
+                                        return;
+                                    }
+                                    if let Err(err) = crate::ai_providers::store_key(&remove, "") {
+                                        log::warn!("{err:#}");
+                                    }
+                                    cx.set_global(Settings::load());
+                                }),
+                        ),
+                );
+            }
+            list.child(
+                h_flex().child(
+                    Button::new("ai-provider-add")
+                        .label("Add AI Provider…")
+                        .outline()
+                        .small()
+                        .on_click(|_, window, cx| add_ai_provider_dialog(window, cx)),
+                ),
+            )
+        }),
+    )
+    .layout(Axis::Vertical)
+    .description(
+        "Devixar's own agent works in the Agent tool window with a model of any service with an OpenAI-compatible API: \
+         Hetzner's Inference API, OpenRouter, Mistral, vLLM, LM Studio. It reads and searches the project, changes files \
+         through the editor and runs commands, asking first. Ollama, local and the servers below, is offered without this.",
+    )
+}
+
+/// The Add AI Provider dialog: a service with an OpenAI-compatible API for
+/// Devixar's own agent. The key goes to secrets.toml, not settings.toml.
+pub(crate) fn add_ai_provider_dialog(window: &mut Window, cx: &mut App) {
+    let name = cx.new(|cx| InputState::new(window, cx).placeholder("Hetzner"));
+    let url =
+        cx.new(|cx| InputState::new(window, cx).placeholder("https://inference.hetzner.com/v1"));
+    let key = cx.new(|cx| {
+        InputState::new(window, cx)
+            .masked(true)
+            .placeholder("Empty for a service that needs none")
+    });
+    let model =
+        cx.new(|cx| InputState::new(window, cx).placeholder("Empty: the first the service lists"));
+    let submit = {
+        let (name, url, key, model) = (name.clone(), url.clone(), key.clone(), model.clone());
+        move |window: &mut Window, cx: &mut App| -> bool {
+            let provider = crate::ai_providers::AiProvider {
+                name: name.read(cx).value().trim().to_string(),
+                base_url: url
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_string(),
+                model: model.read(cx).value().trim().to_string(),
+                ..Default::default()
+            };
+            let secret = key.read(cx).value().trim().to_string();
+            let problem = if provider.name.is_empty() {
+                Some("Give the provider a name, as the Agent tool window will list it.")
+            } else if !(provider.base_url.starts_with("http://")
+                || provider.base_url.starts_with("https://"))
+            {
+                Some(
+                    "Give the API's address, starting with https:// and ending with its version, such as /v1.",
+                )
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                window.push_notification(problem, cx);
+                return false;
+            }
+            if let Err(err) = crate::ai_providers::store_key(&provider.name, &secret) {
+                window.push_notification(format!("Storing the key: {err:#}"), cx);
+                return false;
+            }
+            if let Err(err) = Settings::put_ai_provider(&provider) {
+                window.push_notification(err, cx);
+                return false;
+            }
+            cx.set_global(Settings::load());
+            // Tell at once whether the service answers, and with what.
+            let task = cx.background_spawn(async move {
+                let models = provider.list_models();
+                (provider.name, models)
+            });
+            window
+                .spawn(cx, async move |cx| {
+                    let (name, models) = task.await;
+                    let message = match models {
+                        Ok(models) if models.is_empty() => format!(
+                            "{name} answers, but lists no models: set one in settings.toml."
+                        ),
+                        Ok(models) => format!(
+                            "{name}: {} model{}. Pick “{}” in the Agent tool window.",
+                            models.len(),
+                            if models.len() == 1 { "" } else { "s" },
+                            crate::builtin_agent::agent_name(&name)
+                        ),
+                        Err(err) => format!("{err:#}"),
+                    };
+                    _ = cx.update(|window, cx| window.push_notification(message, cx));
+                })
+                .detach();
+            true
+        }
+    };
+    let focus = name.clone();
+    // An alert, for its Add and Cancel buttons: a plain dialog has none.
+    window.open_alert_dialog(cx, move |dialog, _, cx| {
+        let submit = submit.clone();
+        let muted = cx.theme().muted_foreground;
+        let mut presets = h_flex().gap_1().flex_wrap();
+        for (preset, address) in crate::ai_providers::PRESETS {
+            let (name, url) = (name.clone(), url.clone());
+            presets = presets.child(
+                Button::new(SharedString::from(format!("ai-preset-{preset}")))
+                    .label(*preset)
+                    .outline()
+                    .xsmall()
+                    .on_click(move |_, window, cx| {
+                        name.update(cx, |state, cx| state.set_value(*preset, window, cx));
+                        url.update(cx, |state, cx| state.set_value(*address, window, cx));
+                    }),
+            );
+        }
+        let label = |text: &'static str| div().text_sm().text_color(muted).child(text);
+        dialog
+            .title("Add AI Provider")
+            .width(px(540.))
+            .child(
+                gpui_kit::component::v_flex()
+                    .gap_2()
+                    .child(presets)
+                    .child(label("Name"))
+                    .child(Input::new(&name))
+                    .child(label("API address (base URL)"))
+                    .child(Input::new(&url))
+                    .child(label("API key"))
+                    .child(Input::new(&key))
+                    .child(label("Model"))
+                    .child(Input::new(&model))
+                    .child(div().text_xs().text_color(muted).child(format!(
+                        "The key is kept in {}, which only you can read; settings.toml gets the rest. \
+                         To keep it elsewhere, set api_key_env or api_key_command in settings.toml instead.",
+                        crate::projects::tilde(&crate::ai_providers::secrets_path())
+                    ))),
+            )
+            .confirm()
+            .ok_text("Add")
+            .on_ok(move |_, window, cx| submit(window, cx))
+    });
+    focus.update(cx, |state, cx| state.focus(window, cx));
 }
 
 /// Ollama on other computers: a list with Remove, and an input to add one.
@@ -1684,7 +1870,11 @@ pub(crate) fn import_projects(window: &mut Window, cx: &mut App) {
 
 /// Shows what an import holds, part by part with a checkbox each, and
 /// carries out the checked parts.
-fn import_dialog(mut imported: crate::import::Imported, window: &mut Window, cx: &mut App) {
+pub(crate) fn import_dialog(
+    mut imported: crate::import::Imported,
+    window: &mut Window,
+    cx: &mut App,
+) {
     use std::cell::RefCell;
     use std::rc::Rc;
 
