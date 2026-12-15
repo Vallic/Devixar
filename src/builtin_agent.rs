@@ -1332,10 +1332,14 @@ fn shell(
         .env("NO_COLOR", "1")
         .env("TERM", "dumb");
     crate::platform::no_console_window(&mut child);
+    // Its own process group, so a timeout stops what it started too.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut child, 0);
     let mut child = child
         .spawn()
         .with_context(|| format!("starting {command}"))?;
     let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (finished, readers_done) = mpsc::channel::<()>();
     let mut readers = Vec::new();
     let streams: Vec<Box<dyn std::io::Read + Send>> = vec![
         Box::new(child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?),
@@ -1343,6 +1347,7 @@ fn shell(
     ];
     for mut stream in streams {
         let output = output.clone();
+        let finished = finished.clone();
         readers.push(std::thread::spawn(move || {
             let mut buffer = [0u8; 8192];
             while let Ok(n) = stream.read(&mut buffer) {
@@ -1355,25 +1360,53 @@ fn shell(
                     output.extend_from_slice(&buffer[..n]);
                 }
             }
+            _ = finished.send(());
         }));
     }
+    drop(finished);
     let started = Instant::now();
     let code = loop {
         if let Some(status) = child.try_wait()? {
             break status.code();
         }
         if started.elapsed() > timeout || cancelled.load(Ordering::SeqCst) {
-            _ = child.kill();
+            stop_tree(&mut child);
             _ = child.wait();
             break None;
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    for reader in readers {
-        _ = reader.join();
+    // Whatever the command left running in the background (a server,
+    // `cmd &`) may keep the output open: wait a moment for it, not longer.
+    let grace = Instant::now() + Duration::from_secs(2);
+    for _ in &readers {
+        let left = grace.saturating_duration_since(Instant::now());
+        if readers_done.recv_timeout(left).is_err() {
+            break;
+        }
     }
     let output = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
     Ok((code, clip(&output, OUTPUT_CHARS)))
+}
+
+/// Stops a command and the processes it started.
+fn stop_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(group) = i32::try_from(child.id()) {
+        // SAFETY: kill(2) on the child's own process group.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+    #[cfg(windows)]
+    {
+        let mut taskkill = Command::new("taskkill");
+        taskkill
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        crate::platform::no_console_window(&mut taskkill);
+        _ = taskkill.status();
+    }
+    _ = child.kill();
 }
 
 /// The tools, as the model is told about them.
@@ -1450,7 +1483,9 @@ fn tool_schemas() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::io::BufReader;
+    #[cfg(unix)]
     use std::net::TcpListener;
 
     #[test]
@@ -1591,18 +1626,34 @@ mod tests {
         .unwrap();
         assert_eq!(code, Some(3));
         assert!(out.contains("hi") && out.contains("err"), "{out}");
+        // Not the last command, so no shell runs `sleep` in its own place:
+        // what the shell started is stopped too.
         let started = Instant::now();
-        let (code, _) = shell(
-            "sleep 5",
+        let (code, out) = shell(
+            "sleep 5; echo late",
             Path::new("/"),
             Duration::from_millis(200),
             &never,
         )
         .unwrap();
         assert_eq!(code, None);
+        assert!(!out.contains("late"));
         assert!(started.elapsed() < Duration::from_secs(3));
+        // A command left running in the background does not hold the answer.
+        let started = Instant::now();
+        let (code, out) = shell(
+            "sleep 8 & echo started",
+            Path::new("/"),
+            Duration::from_secs(10),
+            &never,
+        )
+        .unwrap();
+        assert_eq!(code, Some(0));
+        assert!(out.contains("started"), "{out}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
+    #[cfg(unix)]
     /// A model server that answers each request with the next of `answers`
     /// (server-sent events), and keeps the bodies it was sent.
     fn fake_model(answers: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
@@ -1645,6 +1696,7 @@ mod tests {
         (url, bodies)
     }
 
+    #[cfg(unix)]
     fn sse(chunks: &[Value]) -> String {
         let mut out: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
         out.push_str("data: [DONE]\n\n");
@@ -1653,6 +1705,7 @@ mod tests {
 
     /// The client's side: sends `messages`, answers the agent's requests
     /// with `answer`, and gives back all the agent wrote.
+    #[cfg(unix)]
     struct Client {
         to_agent: std::os::unix::net::UnixStream,
         from_agent: BufReader<std::os::unix::net::UnixStream>,

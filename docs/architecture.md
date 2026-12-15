@@ -16,6 +16,7 @@ Highlighting uses tree-sitter; the terminal uses alacritty's terminal engine.
 | `src/project_panel.rs` | Project tree |
 | `src/terminal/` | Terminal emulator view, PTY backend, tabs; keys as xterm and kitty keyboard protocol codes (`keys.rs`); links in the output and what they open (`links.rs`); find in the output (`find.rs`) |
 | `src/lsp.rs` | Language server client: completion, hover, definition, usages, rename, code actions, workspace edits |
+| `src/install_script.rs` | `devixar --install-script`: a shell script that installs language servers and the tools they need |
 | `src/server_download.rs` | `devixar --install-server`: downloads single-binary language servers into Devixar's own folder |
 | `src/notifications.rs` | The Notifications tool window |
 | `src/agent_panel.rs` | The Agent tool window: a conversation with an ACP agent, its tool calls, plan and permission questions |

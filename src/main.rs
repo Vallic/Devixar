@@ -42,6 +42,7 @@ mod grammars;
 mod grid;
 mod hooks;
 mod import;
+mod install_script;
 mod instance;
 mod keymap;
 mod languages;
@@ -159,6 +160,11 @@ fn main() {
             println!(
                 "       {APP_NAME} --install-server NAME download a language server, such as marksman"
             );
+            if !cfg!(windows) {
+                println!(
+                    "       {APP_NAME} --install-script [LANGUAGE]...  print a script that installs their language servers (all without one)"
+                );
+            }
             println!(
                 "       {APP_NAME} {} PROVIDER  run Devixar's own agent over ACP on stdin/stdout",
                 builtin_agent::ARG
@@ -183,6 +189,21 @@ fn main() {
             if let Err(err) = builtin_agent::run(&name) {
                 eprintln!("{APP_NAME}: {err:#}");
                 std::process::exit(1);
+            }
+            return;
+        }
+        Some("--install-script") => {
+            let wanted: Vec<String> = std::env::args().skip(2).collect();
+            let all = languages::Languages::builtin();
+            match install_script::pick(all.all(), &wanted) {
+                Ok(picked) => {
+                    let exe = std::env::current_exe().unwrap_or_else(|_| APP_NAME.into());
+                    print!("{}", install_script::script(picked, &exe));
+                }
+                Err(err) => {
+                    eprintln!("{APP_NAME}: {err}");
+                    std::process::exit(2);
+                }
             }
             return;
         }

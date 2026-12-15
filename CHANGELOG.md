@@ -14,8 +14,13 @@ does the app when it offers the update (docs/releasing.md).
 - A setup on the first start, in four steps that can each be skipped:
   import from JetBrains IDEs and VS Code, theme, font size and keymap, the
   languages you use (their language servers installed and their docs
-  downloaded from there), and the coding agents and AI models. Set Up… on
-  the start screen shows it again.
+  downloaded from there, one by one or with Install All), and the coding
+  agents and AI models. Set Up… on the start screen shows it again.
+- `devixar --install-script LANGUAGE…` (Linux and macOS), and Save Script
+  in the setup: a shell script that installs the languages' servers, and
+  first the tools they need (Node, Go, pipx, …) from brew, dnf, apt, pacman
+  or zypper.
+- VersionLock in Used by, on the website and in Settings → About.
 - Devixar Agent: Devixar's own coding agent in the Agent tool window, for
   models without an agent of their own. It works with Ollama, local and
   remote, and with any service with an OpenAI-compatible API, such as
@@ -31,8 +36,12 @@ does the app when it offers the update (docs/releasing.md).
 
 ### Fixed
 
-- Downloading documentation asks DevDocs again when its first request goes
-  unanswered, as happens now and then, instead of failing after 30 seconds.
+- Downloading documentation asks DevDocs again when a request goes
+  unanswered for 10 seconds, as happens now and then, instead of failing
+  after 30 seconds.
+- Devixar Agent: a command that runs past its time limit is stopped with
+  everything it started, and one that leaves something running in the
+  background (a server, `cmd &`) no longer holds up the agent.
 
 ## [0.2.5] - 2026-12-12
 

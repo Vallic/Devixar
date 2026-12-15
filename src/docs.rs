@@ -471,7 +471,9 @@ pub(crate) fn get(url: &str, limit: u64) -> Result<Vec<u8>> {
         ureq::get(url)
             .config()
             .timeout_connect(Some(std::time::Duration::from_secs(15)))
-            .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
+            // DevDocs answers within a second; a stall is cut short and
+            // asked again below.
+            .timeout_recv_response(Some(std::time::Duration::from_secs(10)))
             .timeout_per_read(Some(std::time::Duration::from_secs(60)))
             .build()
             .header(
@@ -482,11 +484,14 @@ pub(crate) fn get(url: &str, limit: u64) -> Result<Vec<u8>> {
     };
     // documents.devdocs.io now and then leaves a first request unanswered;
     // asked again, it answers at once.
-    let mut response = match call() {
-        Err(ureq::Error::Timeout(_)) => call(),
-        other => other,
+    let mut response = call();
+    for _ in 0..2 {
+        if !matches!(response, Err(ureq::Error::Timeout(_))) {
+            break;
+        }
+        response = call();
     }
-    .with_context(|| format!("GET {url}"))?;
+    let mut response = response.with_context(|| format!("GET {url}"))?;
     Ok(response
         .body_mut()
         .with_config()

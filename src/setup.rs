@@ -6,14 +6,14 @@
 //! models there are. Find Action → Set Up Devixar… shows it again.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -78,6 +78,8 @@ struct Language {
 }
 
 enum Job {
+    /// Waiting for Install All to get to it.
+    Queued,
     Running,
     Done,
     Failed(String),
@@ -92,6 +94,10 @@ pub struct Setup {
     installs: HashMap<String, Job>,
     docs: HashMap<String, Job>,
     docs_installed: Vec<String>,
+    /// Install All is going through the chosen languages.
+    installing_all: bool,
+    /// The install script, once saved: where, or why not.
+    script: Option<Result<PathBuf, String>>,
     agents: Vec<(&'static str, PathBuf)>,
     acp_agents: Vec<String>,
     /// The local Ollama's models, once asked; None while asking.
@@ -134,6 +140,8 @@ impl Setup {
             installs: HashMap::new(),
             docs: HashMap::new(),
             docs_installed: Vec::new(),
+            installing_all: false,
+            script: None,
             agents: Vec::new(),
             acp_agents: Vec::new(),
             ollama: if ollama_installed {
@@ -224,15 +232,11 @@ impl Setup {
     fn install_server(&mut self, id: String, command: String, cx: &mut Context<Self>) {
         self.installs.insert(id.clone(), Job::Running);
         cx.notify();
-        let task = cx.background_spawn(async move { run_shell(&command) });
+        let task = cx.background_spawn(async move { run_shell(&user_npm(&command)) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             _ = this.update(cx, |this, cx| {
-                let job = match result {
-                    Ok(()) => Job::Done,
-                    Err(err) => Job::Failed(err),
-                };
-                this.installs.insert(id, job);
+                this.installs.insert(id, Job::from(result));
                 this.look_around(cx);
                 cx.notify();
             });
@@ -244,33 +248,127 @@ impl Setup {
         self.docs.insert(id.clone(), Job::Running);
         cx.notify();
         let settings = Settings::global(cx).docs.clone();
-        let task = cx.background_spawn(async move {
-            let mut catalog = crate::docs::cached_catalog();
-            if catalog.is_empty() {
-                catalog = crate::docs::fetch_catalog(&settings.catalog_url)
-                    .map_err(|e| format!("{e:#}"))?;
-            }
-            for name in &docsets {
-                let entry = crate::docs::resolve(&catalog, name)
-                    .ok_or_else(|| format!("DevDocs has no {name}"))?;
-                crate::docs::install(entry, &settings.documents_url)
-                    .map_err(|e| format!("{name}: {e:#}"))?;
-            }
-            Ok::<(), String>(())
-        });
+        let task = cx.background_spawn(async move { fetch_docs(&settings, &docsets) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             _ = this.update(cx, |this, cx| {
-                let job = match result {
-                    Ok(()) => Job::Done,
-                    Err(err) => Job::Failed(err),
-                };
-                this.docs.insert(id, job);
+                this.docs.insert(id, Job::from(result));
                 this.look_around(cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// The chosen languages' servers that Install All installs: those with
+    /// a command that needs no password.
+    fn servers_to_install(&self) -> Vec<(String, String)> {
+        self.languages
+            .iter()
+            .filter(|l| self.chosen.contains(&l.id) && l.installed.is_none())
+            .filter(|l| !matches!(self.installs.get(&l.id), Some(Job::Running | Job::Queued)))
+            .filter_map(|l| {
+                let (_, command) = l.installer.as_ref()?;
+                (!command.starts_with("sudo ")).then(|| (l.id.clone(), command.clone()))
+            })
+            .collect()
+    }
+
+    /// The chosen languages' docs that are not downloaded yet.
+    fn docs_to_download(&self) -> Vec<(String, Vec<String>)> {
+        self.languages
+            .iter()
+            .filter(|l| self.chosen.contains(&l.id))
+            .filter(|l| !matches!(self.docs.get(&l.id), Some(Job::Running | Job::Queued)))
+            .filter_map(|l| {
+                let wanted: Vec<String> = l
+                    .docsets
+                    .iter()
+                    .filter(|d| !self.docset_installed(d))
+                    .cloned()
+                    .collect();
+                (!wanted.is_empty()).then(|| (l.id.clone(), wanted))
+            })
+            .collect()
+    }
+
+    /// Installs the chosen languages' servers and docs, one after another.
+    fn install_all(&mut self, cx: &mut Context<Self>) {
+        let servers = self.servers_to_install();
+        let docs = self.docs_to_download();
+        for (id, _) in &servers {
+            self.installs.insert(id.clone(), Job::Queued);
+        }
+        for (id, _) in &docs {
+            self.docs.insert(id.clone(), Job::Queued);
+        }
+        self.installing_all = true;
+        cx.notify();
+        let settings = Settings::global(cx).docs.clone();
+        cx.spawn(async move |this, cx| {
+            for (id, command) in servers {
+                let started = this.update(cx, |this, cx| {
+                    this.installs.insert(id.clone(), Job::Running);
+                    cx.notify();
+                });
+                if started.is_err() {
+                    return;
+                }
+                let result = cx
+                    .background_spawn(async move { run_shell(&user_npm(&command)) })
+                    .await;
+                _ = this.update(cx, |this, cx| {
+                    this.installs.insert(id, Job::from(result));
+                    this.look_around(cx);
+                    cx.notify();
+                });
+            }
+            for (id, docsets) in docs {
+                let started = this.update(cx, |this, cx| {
+                    this.docs.insert(id.clone(), Job::Running);
+                    cx.notify();
+                });
+                if started.is_err() {
+                    return;
+                }
+                let settings = settings.clone();
+                let result = cx
+                    .background_spawn(async move { fetch_docs(&settings, &docsets) })
+                    .await;
+                _ = this.update(cx, |this, cx| {
+                    this.docs.insert(id, Job::from(result));
+                    this.look_around(cx);
+                    cx.notify();
+                });
+            }
+            _ = this.update(cx, |this, cx| {
+                this.installing_all = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Saves the install script of the chosen languages, and copies the
+    /// command that runs it.
+    fn save_script(&mut self, cx: &mut Context<Self>) {
+        let all = crate::languages::Languages::global(cx);
+        let picked: Vec<_> = self
+            .languages
+            .iter()
+            .filter(|l| self.chosen.contains(&l.id))
+            .filter_map(|l| all.get(&l.id))
+            .collect();
+        let exe = std::env::current_exe().unwrap_or_else(|_| crate::APP_NAME.into());
+        let text = crate::install_script::script(picked.iter().map(|l| l.as_ref()), &exe);
+        let path = crate::settings::data_dir().join("install-language-servers.sh");
+        let saved = write_script(&path, &text).map(|()| path);
+        if let Ok(path) = &saved {
+            let command = format!("sh '{}'", path.to_string_lossy().replace('\'', r"'\''"));
+            cx.write_to_clipboard(ClipboardItem::new_string(command));
+        }
+        self.script = Some(saved);
+        cx.notify();
     }
 
     // ------------------------------------------------------------ steps
@@ -283,7 +381,7 @@ impl Setup {
             muted,
         ));
         if self.import_sources.is_empty() {
-            return body.child(div().text_sm().text_color(muted).child(
+            return body.child(div().text_base().text_color(muted).child(
                 "No JetBrains IDE or VS Code settings were found on this computer. Next is fine.",
             ));
         }
@@ -295,7 +393,6 @@ impl Setup {
                 Button::new(("setup-import", ix))
                     .label("Import…")
                     .outline()
-                    .small()
                     .on_click(move |_, window, cx| {
                         let imported = if jetbrains {
                             crate::import::from_jetbrains(&dir2)
@@ -314,7 +411,6 @@ impl Setup {
             Button::new("setup-import-projects")
                 .label("Import…")
                 .outline()
-                .small()
                 .on_click(|_, window, cx| crate::settings_view::import_projects(window, cx))
                 .into_any_element(),
             cx,
@@ -327,7 +423,7 @@ impl Setup {
         let theme = settings.theme.clone();
         let size = settings.editor_font_size;
         let choice = |id: &'static str, label: &'static str, on: bool| {
-            let button = Button::new(id).label(label).small();
+            let button = Button::new(id).label(label);
             if on {
                 button.primary()
             } else {
@@ -355,7 +451,6 @@ impl Setup {
             .children([12.0_f32, 13.0, 14.0, 16.0].map(|value| {
                 Button::new(SharedString::from(format!("setup-size-{value}")))
                     .label(format!("{value}"))
-                    .small()
                     .map(|b| {
                         if (size - value).abs() < 0.1 {
                             b.primary()
@@ -409,14 +504,14 @@ impl Setup {
 
     fn render_languages(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme().clone();
-        let mut chips = h_flex().gap_1().flex_wrap();
+        let mut chips = h_flex().gap_2().flex_wrap();
         for language in &self.languages {
             let id = language.id.clone();
             let on = self.chosen.contains(&language.id);
             chips = chips.child(
                 Button::new(SharedString::from(format!("setup-lang-{}", language.id)))
                     .label(language.name.clone())
-                    .xsmall()
+                    .large()
                     .map(|b| if on { b.primary() } else { b.outline() })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.chosen.remove(&id) {
@@ -434,6 +529,9 @@ impl Setup {
                 theme.muted_foreground,
             ))
             .child(chips);
+        if !self.chosen.is_empty() {
+            body = body.child(self.render_all_at_once(cx));
+        }
         for language in self
             .languages
             .iter()
@@ -443,18 +541,22 @@ impl Setup {
             let mut detail: String;
             match (&language.installed, self.installs.get(&language.id)) {
                 (Some(server), _) => {
-                    actions = actions.child(Tag::success().outline().small().child("Server ready"));
+                    actions = actions.child(Tag::success().outline().child("Server ready"));
                     detail = format!("{server} starts when you open a file");
                 }
+                (None, Some(Job::Queued)) => {
+                    actions = actions.child(Tag::secondary().outline().child("Waiting"));
+                    detail = "Installs after the ones before it".into();
+                }
                 (None, Some(Job::Running)) => {
-                    actions = actions.child(Spinner::new().small());
+                    actions = actions.child(Spinner::new());
                     detail = format!(
                         "Installing {}…",
                         language.installer.as_ref().map_or("", |(s, _)| s.as_str())
                     );
                 }
                 (None, Some(Job::Failed(err))) => {
-                    actions = actions.child(Tag::danger().outline().small().child("Failed"));
+                    actions = actions.child(Tag::danger().outline().child("Failed"));
                     detail = err.clone();
                 }
                 (None, _) => match &language.installer {
@@ -467,7 +569,6 @@ impl Setup {
                             )))
                             .label("Install")
                             .outline()
-                            .small()
                             .tooltip(command.clone())
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
@@ -478,8 +579,7 @@ impl Setup {
                         detail = format!("Installs {server}: {command}");
                     }
                     None => {
-                        actions = actions
-                            .child(Tag::secondary().outline().small().child("Not installed"));
+                        actions = actions.child(Tag::secondary().outline().child("Not installed"));
                         detail = language.help.clone();
                     }
                 },
@@ -491,8 +591,11 @@ impl Setup {
                 .cloned()
                 .collect();
             match self.docs.get(&language.id) {
+                Some(Job::Queued) => {
+                    actions = actions.child(Tag::secondary().outline().child("Docs next"));
+                }
                 Some(Job::Running) => {
-                    actions = actions.child(Spinner::new().small());
+                    actions = actions.child(Spinner::new());
                 }
                 Some(Job::Failed(err)) => {
                     let id = language.id.clone();
@@ -500,7 +603,6 @@ impl Setup {
                         Button::new(SharedString::from(format!("setup-docs-{}", language.id)))
                             .label("Retry Docs")
                             .ghost()
-                            .small()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.download_docs(id.clone(), wanted.clone(), cx)
                             })),
@@ -509,7 +611,7 @@ impl Setup {
                 }
                 _ if language.docsets.is_empty() => {}
                 _ if wanted.is_empty() => {
-                    actions = actions.child(Tag::success().outline().small().child("Docs offline"));
+                    actions = actions.child(Tag::success().outline().child("Docs offline"));
                 }
                 _ => {
                     let id = language.id.clone();
@@ -518,7 +620,6 @@ impl Setup {
                         Button::new(SharedString::from(format!("setup-docs-{}", language.id)))
                             .label("Download Docs")
                             .ghost()
-                            .small()
                             .tooltip(format!("From DevDocs: {names}"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.download_docs(id.clone(), wanted.clone(), cx)
@@ -534,6 +635,99 @@ impl Setup {
             ));
         }
         body
+    }
+
+    /// Install All and the install script, for all the chosen languages.
+    fn render_all_at_once(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme().clone();
+        let servers = self.servers_to_install().len();
+        let docs = self.docs_to_download().len();
+        let mut actions = h_flex().gap_2().items_center();
+        if self.installing_all {
+            actions = actions.child(Spinner::new()).child("Installing…");
+        } else {
+            actions = actions.child(
+                Button::new("setup-install-all")
+                    .label("Install All")
+                    .primary()
+                    .disabled(servers + docs == 0)
+                    .on_click(cx.listener(|this, _, _, cx| this.install_all(cx))),
+            );
+        }
+        if !cfg!(windows) {
+            actions = actions.child(
+                Button::new("setup-save-script")
+                    .label("Save Script")
+                    .outline()
+                    .tooltip("A shell script that installs the servers and the tools they need (Node, Go, pipx, …) with your package manager")
+                    .on_click(cx.listener(|this, _, _, cx| this.save_script(cx))),
+            );
+        }
+        let mut detail = if self.installing_all {
+            "Installing the servers and docs of the languages you picked, one after another; each line below shows how far."
+                .to_string()
+        } else if servers + docs == 0 {
+            "What Devixar can install here for the languages you picked is installed.".to_string()
+        } else {
+            format!(
+                "Installs {servers} server{} and {docs} set{} of docs for the languages you picked, one after another.",
+                if servers == 1 { "" } else { "s" },
+                if docs == 1 { "" } else { "s" },
+            )
+        };
+        if !cfg!(windows) {
+            detail.push_str(
+                " For servers that need Node, Go, pipx or a system package first: Save Script, and run it in a terminal.",
+            );
+        }
+        let mut column = v_flex()
+            .gap_2()
+            .p_4()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(
+                h_flex()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("All at once"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child(detail),
+                            ),
+                    )
+                    .child(div().flex_none().child(actions)),
+            );
+        match &self.script {
+            Some(Ok(path)) => {
+                column = column.child(div().text_sm().child(format!(
+                    "Saved. Run it in a terminal (the command is copied): sh {}",
+                    crate::projects::tilde(path)
+                )));
+            }
+            Some(Err(err)) => {
+                column = column.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child(format!("Not saved: {err}")),
+                );
+            }
+            None => {}
+        }
+        column
     }
 
     fn render_ai(&self, cx: &mut Context<Self>) -> Div {
@@ -617,7 +811,6 @@ impl Setup {
                 Button::new("setup-ai-provider")
                     .label("Add AI Provider…")
                     .outline()
-                    .small()
                     .on_click(|_, window, cx| crate::settings_view::add_ai_provider_dialog(window, cx))
                     .into_any_element(),
                 cx,
@@ -636,6 +829,75 @@ fn set_and_apply(key: &str, value: impl Into<toml_edit::Value>, window: &mut Win
         }
         Err(err) => window.push_notification(err, cx),
     }
+}
+
+impl From<Result<(), String>> for Job {
+    fn from(result: Result<(), String>) -> Self {
+        match result {
+            Ok(()) => Job::Done,
+            Err(err) => Job::Failed(err),
+        }
+    }
+}
+
+/// Downloads DevDocs docsets.
+fn fetch_docs(settings: &crate::settings::DocsSettings, docsets: &[String]) -> Result<(), String> {
+    let mut catalog = crate::docs::cached_catalog();
+    if catalog.is_empty() {
+        catalog =
+            crate::docs::fetch_catalog(&settings.catalog_url).map_err(|e| format!("{e:#}"))?;
+    }
+    for name in docsets {
+        let entry =
+            crate::docs::resolve(&catalog, name).ok_or_else(|| format!("DevDocs has no {name}"))?;
+        crate::docs::install(entry, &settings.documents_url)
+            .map_err(|e| format!("{name}: {e:#}"))?;
+    }
+    Ok(())
+}
+
+fn write_script(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(())
+}
+
+/// `npm install -g` into ~/.local when npm's own folder is the system's,
+/// where only root writes (Node from dnf or apt). Devixar looks for servers
+/// in ~/.local/bin.
+fn user_npm(command: &str) -> String {
+    #[cfg(unix)]
+    if command.starts_with("npm install -g ") {
+        use std::os::unix::ffi::OsStrExt as _;
+        let writable = |path: &Path| {
+            std::ffi::CString::new(path.as_os_str().as_bytes())
+                // SAFETY: access(2) on a NUL-terminated path.
+                .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0)
+        };
+        let prefix = std::process::Command::new("npm")
+            .args(["config", "get", "prefix"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let prefix = Path::new(&prefix);
+        if !prefix.as_os_str().is_empty()
+            && !writable(&prefix.join("lib/node_modules"))
+            && !writable(prefix)
+            && let Some(home) = dirs::home_dir()
+        {
+            let local = home.join(".local").to_string_lossy().replace('\'', r"'\''");
+            return format!("{command} --prefix '{local}'");
+        }
+    }
+    command.to_string()
 }
 
 /// Runs an install command in the system's shell; its last lines on failure.
@@ -675,7 +937,7 @@ fn run_shell(command: &str) -> Result<(), String> {
 }
 
 fn lead(text: &'static str, color: Hsla) -> Div {
-    div().text_sm().text_color(color).child(text)
+    div().text_base().text_color(color).child(text)
 }
 
 /// A line of a step: title and detail on the left, controls on the right.
@@ -683,7 +945,7 @@ fn row(title: String, detail: String, control: AnyElement, cx: &App) -> Div {
     let theme = cx.theme();
     h_flex()
         .gap_4()
-        .py_2()
+        .py_3()
         .border_b_1()
         .border_color(theme.border)
         .child(
@@ -693,13 +955,13 @@ fn row(title: String, detail: String, control: AnyElement, cx: &App) -> Div {
                 .gap_0p5()
                 .child(
                     div()
-                        .text_sm()
+                        .text_base()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(title),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(theme.muted_foreground)
                         .child(detail),
                 ),
@@ -725,7 +987,7 @@ impl Render for Setup {
             steps = steps.child(
                 div()
                     .id(("setup-step", n))
-                    .text_sm()
+                    .text_base()
                     .cursor_pointer()
                     .when(n == self.step, |d| {
                         d.font_weight(FontWeight::BOLD).text_color(theme.foreground)
@@ -746,27 +1008,21 @@ impl Render for Setup {
                 Button::new("setup-skip")
                     .label("Skip Setup")
                     .ghost()
-                    .small()
                     .on_click(cx.listener(|this, _, _, cx| this.finish(cx))),
             )
             .child(div().flex_1())
             .when(self.step > 0, |footer| {
-                footer.child(
-                    Button::new("setup-back")
-                        .label("Back")
-                        .outline()
-                        .small()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.step -= 1;
-                            cx.notify();
-                        })),
-                )
+                footer.child(Button::new("setup-back").label("Back").outline().on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.step -= 1;
+                        cx.notify();
+                    }),
+                ))
             })
             .child(
                 Button::new("setup-next")
                     .label(if last { "Finish" } else { "Next" })
                     .primary()
-                    .small()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if last {
                             this.finish(cx);
@@ -800,24 +1056,28 @@ impl Render for Setup {
                         v_flex()
                             .mx_auto()
                             .w_full()
-                            .max_w(px(760.))
+                            .max_w(px(880.))
                             .px_8()
-                            .py_8()
-                            .gap_4()
+                            .py_10()
+                            .gap_5()
                             .child(
-                                h_flex()
+                                v_flex()
+                                    .items_center()
                                     .gap_3()
-                                    .child(img(crate::assets::LOGO).size(px(40.)).flex_none())
+                                    .pb_2()
+                                    .child(img(crate::assets::LOGO).size(px(96.)).flex_none())
                                     .child(
-                                        v_flex()
-                                            .child(div().text_xl().font_weight(FontWeight::BOLD).child(format!("Welcome to {}", crate::APP_TITLE)))
-                                            .child(div().text_sm().text_color(theme.muted_foreground).child(
-                                                "A few choices to start with. Skip any of them: all are in Settings later.",
-                                            )),
-                                    ),
+                                        div()
+                                            .text_size(px(34.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(format!("Welcome to {}", crate::APP_TITLE)),
+                                    )
+                                    .child(div().text_base().text_color(theme.muted_foreground).child(
+                                        "A few choices to start with. Skip any of them: all are in Settings later.",
+                                    )),
                             )
-                            .child(steps)
-                            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
+                            .child(steps.justify_center())
+                            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child(title))
                             .child(body)
                             .child(footer),
                     ),

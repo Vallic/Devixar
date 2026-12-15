@@ -154,7 +154,10 @@ at once:
    size, and the JetBrains keymap alone or with VS Code's shortcuts.
 3. **Languages:** pick the ones you use; each shows whether its language
    server is there, with **Install** where Devixar knows how, and
-   **Download Docs** for its offline documentation.
+   **Download Docs** for its offline documentation. **Install All** does
+   all of them one after another; on Linux and macOS, **Save Script**
+   writes a [script](languages.md) that also installs the tools the
+   servers need (Node, Go, pipx, …), to run in a terminal.
 4. **AI:** the coding agents found, the Ollama models, and **Add AI
    Provider…** for [Devixar Agent](ai-agents.md#devixar-agent-your-own-models)
    with a model service such as Hetzner's Inference API.
