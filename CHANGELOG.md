@@ -38,14 +38,43 @@ does the app when it offers the update (docs/releasing.md).
   `allow_session_sockets`. It can stand in for asking; leaving it asks.
   `denied_commands` are never run, sandbox or not, wherever they appear in
   the command line (`ssh`, `git push`).
-  Settings → Coding Agents → Sandbox, and `[sandbox]` in settings.toml.
+  Settings → Coding Agents → Sandbox (Writable folders, Hidden files,
+  Protected files and Excluded commands too), and
+  `[sandbox]` in settings.toml; a
+  change applies from the next prompt, also to conversations open.
 
 ### Fixed
 
 - The start screen's shortcuts no longer spill over the title bar when the
   editor area is short.
+- Agent tool window: a long model name (OpenCode's) no longer runs under
+  Send; it is cut, and its tooltip has it whole. Devixar Agent's searches
+  show what they found, and a command the sandbox stopped says so in a
+  line, not in the note meant for the model.
 - Stopping Devixar Agent takes effect at once, also while the model is
   still reading a long prompt.
+- Always Allow for a command in the sandbox no longer lets Devixar Agent
+  run the same command outside it without asking.
+- A resumed Devixar Agent conversation shows each tool call with its own
+  result, also when the model's server reuses call ids in every turn.
+- The terminal chat no longer shows a command refused in Plan mode as one
+  in `denied_commands`; the Agent window now says why a command was not
+  run in Plan mode or outside the sandbox.
+- In the Linux sandbox without network (or with `allowed_domains`),
+  commands can no longer look names up through systemd-resolved, the
+  system bus, nscd or avahi, which carried queries, and data in them, out
+  of it.
+- In the Linux sandbox, a protected path not there yet (`.devixar` in a
+  project without one) can no longer be made by a command, such as a
+  `.devixar/tasks.toml` that Devixar would run later.
+- Devixar Agent's search leaves out the files of the sandbox's
+  `deny_read`, as read_file did; before, it showed their matching lines.
+- In the Linux sandbox, a file in `allow_write` is writable (only folders
+  were), and a cache folder not made yet (`~/.npm/` before the first
+  `npm install`) is made, so the first install no longer fails.
+- Starting Devixar just as another one quits makes the new one the one that
+  runs, so later starts hand their files to it; before, it ran on its own
+  after a five-second wait.
 
 ## [0.2.6] - 2026-12-15
 

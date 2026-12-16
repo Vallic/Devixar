@@ -138,6 +138,11 @@ fn claim_in(dir: &Path, targets: &[Target]) -> Claim {
                 match forward(dir, targets) {
                     Ok(()) => return Claim::Forwarded,
                     Err(_) if std::time::Instant::now() < deadline => {
+                        // Or it was quitting, or a process starting just
+                        // then had the lock a moment: then this one runs.
+                        if let Lock::Held(held) = lock(dir) {
+                            return listen(dir, Some(held));
+                        }
                         std::thread::sleep(Duration::from_millis(100));
                     }
                     Err(err) => {

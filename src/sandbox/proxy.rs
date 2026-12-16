@@ -13,13 +13,17 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+#[cfg(unix)]
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The port the proxy has inside a Linux sandbox, which has a network of
 /// its own where any port is free.
+#[cfg(unix)]
 pub const PORT: u16 = 3128;
 
 /// The longest request head taken.

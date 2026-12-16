@@ -99,6 +99,7 @@ pub fn run(name: &str) -> Result<()> {
     serve(
         provider,
         Some(crate::settings::Settings::load().sandbox),
+        Some(settings_sandbox()),
         Some(store::dir()),
         std::io::stdin().lock(),
         Box::new(std::io::stdout()),
@@ -120,6 +121,7 @@ pub fn chat(name: &str, auto: bool, resume: Option<Resume>) -> Result<()> {
         root,
         settings.mcp_servers,
         Some(settings.sandbox),
+        Some(settings_sandbox()),
         Some(store::dir()),
         resume,
         Box::new(std::io::BufReader::new(std::io::stdin())),
@@ -130,10 +132,19 @@ pub fn chat(name: &str, auto: bool, resume: Option<Resume>) -> Result<()> {
     )
 }
 
+/// Where an agent reads `[sandbox]` again: see [`Agent::reload_sandbox`].
+pub(crate) type SandboxSource = Arc<dyn Fn() -> crate::sandbox::SandboxSettings + Send + Sync>;
+
+/// `[sandbox]` of settings.toml, as it is when asked.
+fn settings_sandbox() -> SandboxSource {
+    Arc::new(|| crate::settings::Settings::load().sandbox)
+}
+
 /// Speaks ACP over `input` and `output` until `input` ends.
 pub fn serve(
     provider: AiProvider,
     sandbox: Option<crate::sandbox::SandboxSettings>,
+    reload_sandbox: Option<SandboxSource>,
     store: Option<PathBuf>,
     input: impl BufRead,
     output: Box<dyn Write + Send>,
@@ -141,6 +152,7 @@ pub fn serve(
     let agent = Arc::new(Agent {
         provider,
         sandbox,
+        reload_sandbox,
         out: Mutex::new(output),
         next_id: AtomicI64::new(1),
         pending: Mutex::default(),
@@ -191,6 +203,10 @@ struct Agent {
     /// `[sandbox]` of settings.toml: each session makes the sandbox for
     /// its folder. None: no sandbox (tests).
     sandbox: Option<crate::sandbox::SandboxSettings>,
+    /// Where `[sandbox]` is read again for each new session and before
+    /// each prompt (settings.toml), so a change in Settings applies to the
+    /// conversations open too. None: `sandbox` stays.
+    reload_sandbox: Option<SandboxSource>,
     /// The terminal chat front (`--chat`): updates are drawn there, and
     /// permission questions answered there. None over ACP.
     chat: Option<chat::ChatFront>,
@@ -275,7 +291,22 @@ struct Session {
     /// (chat or ACP) sees. Another session may have started them already.
     mcp: Arc<crate::mcp::Pool>,
     /// The sandbox for its folder, when settings.toml has one on.
-    sandbox: Option<crate::sandbox::Sandbox>,
+    sandbox: Mutex<Option<crate::sandbox::Sandbox>>,
+    /// The `[sandbox]` it was made of, and its system prompt: when
+    /// settings.toml's differs, both are made again.
+    sandbox_settings: Mutex<Option<crate::sandbox::SandboxSettings>>,
+}
+
+impl Session {
+    /// What keeps the agent's own reads and edits away from Hidden and
+    /// Protected files: the sandbox, or with it off, its lists alone.
+    fn lists(&self) -> Option<crate::sandbox::Sandbox> {
+        if let Some(sandbox) = self.sandbox.lock().unwrap().clone() {
+            return Some(sandbox);
+        }
+        let settings = self.sandbox_settings.lock().unwrap().clone()?;
+        Some(crate::sandbox::Sandbox::new(&settings, &self.root))
+    }
 }
 
 struct State {
@@ -290,7 +321,9 @@ struct State {
     /// "Always Allow" for edits.
     edits_allowed: bool,
     /// "Always Allow" for these commands.
-    commands_allowed: HashSet<String>,
+    /// Commands answered with Always Allow, and whether they ran in the
+    /// sandbox then: that answer does not cover the command outside it.
+    commands_allowed: HashSet<(String, bool)>,
     /// Tokens of the last prompt, to know when to trim.
     last_prompt_tokens: u64,
 }
@@ -588,11 +621,6 @@ impl Agent {
     /// A saved conversation's messages, sent as the updates they were:
     /// prompts, answers, and each tool call with its result.
     fn replay(&self, session: &str, messages: &[Value]) {
-        let results: HashMap<&str, &str> = messages
-            .iter()
-            .filter(|m| m["role"] == "tool")
-            .filter_map(|m| Some((m["tool_call_id"].as_str()?, m["content"].as_str()?)))
-            .collect();
         let chunk = |kind: &str, text: &str| {
             self.update(
                 session,
@@ -620,10 +648,14 @@ impl Agent {
                             .unwrap_or(json!({}));
                         let result = call["id"]
                             .as_str()
-                            .and_then(|id| results.get(id))
-                            .copied()
+                            .and_then(|id| call_result(messages, n, id))
                             .unwrap_or("");
                         let (kind, title) = replay_title(name, &args);
+                        let shown = if kind == "execute" {
+                            for_user(result)
+                        } else {
+                            result.to_string()
+                        };
                         let failed = result.starts_with("Error")
                             || result.starts_with("Not run")
                             || (kind == "execute" && !result.starts_with("Exit code 0"));
@@ -639,7 +671,7 @@ impl Agent {
                                 "kind": kind,
                                 "status": if failed { "failed" } else { "completed" },
                                 "rawInput": args,
-                                "content": [{ "type": "content", "content": { "type": "text", "text": clip(result, 8_000) } }],
+                                "content": [{ "type": "content", "content": { "type": "text", "text": clip(&shown, 8_000) } }],
                             }),
                         );
                         if let Some(front) = &self.chat {
@@ -724,26 +756,12 @@ impl Agent {
             None => store::new_id(),
         };
         let mcp = self.mcp(mcp, &root);
-        let sandbox = self
-            .sandbox
+        let settings = self.sandbox_settings();
+        let sandbox = settings
             .as_ref()
             .filter(|s| s.enabled)
             .map(|s| crate::sandbox::Sandbox::new(s, &root));
-        let mut prompt = system_prompt(&root, mcp.tools(), sandbox.as_ref());
-        let denied: Vec<&str> = self
-            .sandbox
-            .iter()
-            .flat_map(|s| &s.denied_commands)
-            .map(|c| c.trim())
-            .filter(|c| !c.is_empty())
-            .collect();
-        if !denied.is_empty() {
-            prompt.push_str(&format!(
-                "\n\nThe user does not allow these commands, in any form: {}. Do not run them, \
-                 nor anything that does the same for them.",
-                denied.join(", ")
-            ));
-        }
+        let prompt = full_prompt(&root, mcp.tools(), sandbox.as_ref(), settings.as_ref());
         let mut messages = vec![json!({
             "role": "system",
             "content": prompt,
@@ -779,7 +797,8 @@ impl Agent {
             next_tool: AtomicU64::new(1),
             state: Mutex::new(state),
             mcp,
-            sandbox,
+            sandbox: Mutex::new(sandbox),
+            sandbox_settings: Mutex::new(settings),
         });
         self.sessions
             .lock()
@@ -826,8 +845,44 @@ impl Agent {
         stop
     }
 
+    /// `[sandbox]` as settings.toml has it now, or as the agent was given.
+    fn sandbox_settings(&self) -> Option<crate::sandbox::SandboxSettings> {
+        match &self.reload_sandbox {
+            Some(source) => Some(source()),
+            None => self.sandbox.clone(),
+        }
+    }
+
+    /// Makes `session`'s sandbox and system prompt again when `[sandbox]`
+    /// changed since: the next command runs as Settings now say.
+    fn apply_sandbox(&self, session: &Session, settings: Option<crate::sandbox::SandboxSettings>) {
+        let mut seen = session.sandbox_settings.lock().unwrap();
+        if *seen == settings {
+            return;
+        }
+        let sandbox = settings
+            .as_ref()
+            .filter(|s| s.enabled)
+            .map(|s| crate::sandbox::Sandbox::new(s, &session.root));
+        let prompt = full_prompt(
+            &session.root,
+            session.mcp.tools(),
+            sandbox.as_ref(),
+            settings.as_ref(),
+        );
+        *session.sandbox.lock().unwrap() = sandbox;
+        *seen = settings;
+        let mut state = session.state.lock().unwrap();
+        if let Some(system) = state.messages.first_mut().filter(|m| m["role"] == "system") {
+            system["content"] = prompt.into();
+        }
+    }
+
     fn turn_steps(&self, session: &Session, prompt: &[Value]) -> Result<&'static str> {
         session.cancelled.store(false, Ordering::SeqCst);
+        if self.reload_sandbox.is_some() {
+            self.apply_sandbox(session, self.sandbox_settings());
+        }
         let key = self.provider.key()?;
         {
             let text = prompt_text(prompt);
@@ -843,6 +898,8 @@ impl Agent {
             session.mcp.tools(),
             session
                 .sandbox
+                .lock()
+                .unwrap()
                 .as_ref()
                 .is_some_and(|s| s.active() && s.settings.allow_unsandboxed),
         );
@@ -1007,13 +1064,17 @@ impl Agent {
                 let pattern = text("pattern");
                 let path = text("path");
                 let glob = text("glob");
+                // deny_read holds here as for read_file: those files are
+                // not searched.
+                let lists = session.lists();
+                let denied = |path: &Path| lists.as_ref().is_some_and(|s| s.read_denied(path));
                 self.look(
                     session,
                     &call,
                     "search",
                     &format!("Search {pattern}"),
                     &args,
-                    |root| search(root, &pattern, &path, &glob),
+                    |root| search(root, &pattern, &path, &glob, &denied),
                 )
             }
             "edit_file" => self.edit_file(session, &call, &args),
@@ -1078,8 +1139,16 @@ impl Agent {
             }),
         );
         let result = run(&session.root);
-        self.finish(session, call, result.is_ok(), None);
-        Outcome::text(result.unwrap_or_else(|err| format!("Error: {err}")))
+        let ok = result.is_ok();
+        let text = result.unwrap_or_else(|err| format!("Error: {err}"));
+        // What it found, as a resumed conversation shows it too.
+        self.finish(
+            session,
+            call,
+            ok,
+            Some(json!([{ "type": "content", "content": { "type": "text", "text": clip(&text, 8_000) } }])),
+        );
+        Outcome::text(text)
     }
 
     fn finish(&self, session: &Session, call: &str, ok: bool, content: Option<Value>) {
@@ -1148,13 +1217,10 @@ impl Agent {
             .and_then(Value::as_u64)
             .map_or(READ_LINES, |l| (l as usize).clamp(1, READ_LINES));
         let full = resolve(&session.root, path).and_then(|full| {
-            if session
-                .sandbox
-                .as_ref()
-                .is_some_and(|s| s.read_denied(&full))
+            if session.lists().is_some_and(|s| s.read_denied(&full))
             {
                 Err(format!(
-                    "{path} may not be read (settings.toml: sandbox.deny_read)"
+                    "{path} may not be read (Settings → Coding Agents → Sandbox → Hidden files, sandbox.deny_read)"
                 ))
             } else {
                 Ok(full)
@@ -1227,14 +1293,10 @@ impl Agent {
             );
         };
         let prepared = resolve(&session.root, path).and_then(|full| {
-            if session
-                .sandbox
-                .as_ref()
-                .is_some_and(|s| s.write_denied(&full))
-            {
+            if session.lists().is_some_and(|s| s.write_denied(&full)) {
                 return Err(format!(
-                    "{path} is protected (settings.toml: sandbox.deny_write); \
-                     the user can change it themselves"
+                    "{path} is protected (Settings → Coding Agents → Sandbox → \
+                     Protected files, sandbox.deny_write); the user can change it themselves"
                 ));
             }
             let old = self.read(session, &full)?;
@@ -1317,7 +1379,8 @@ impl Agent {
             .clamp(1, 1800);
         // In the sandbox, unless the model asks to leave it (which always
         // asks the user) or settings.toml excludes the program.
-        let sandbox = session.sandbox.as_ref().filter(|s| s.active());
+        let sandbox = session.sandbox.lock().unwrap().clone();
+        let sandbox = sandbox.as_ref().filter(|s| s.active());
         let unsandboxed = args
             .get("unsandboxed")
             .and_then(Value::as_bool)
@@ -1343,17 +1406,20 @@ impl Agent {
             return Outcome::text("Error: the command is empty.");
         }
         // Never run, sandbox or not.
-        if let Some(entry) = self
-            .sandbox
+        let denied = session
+            .sandbox_settings
+            .lock()
+            .unwrap()
             .as_ref()
             .and_then(|s| crate::sandbox::denied(&s.denied_commands, &command))
-        {
+            .map(str::to_string);
+        if let Some(entry) = denied {
             start("in_progress");
             self.finish(
                 session,
                 call,
                 false,
-                Some(json!([{ "type": "content", "content": { "type": "text", "text": format!("Denied: {entry}") } }])),
+                Some(json!([{ "type": "content", "content": { "type": "text", "text": format!("Denied: {entry} is in [sandbox] denied_commands") } }])),
             );
             return Outcome::text(format!(
                 "{DENIED_NOTE}`{entry}` is in [sandbox] denied_commands of the user's settings. Do not \
@@ -1363,16 +1429,35 @@ impl Agent {
         }
         let (mode, allowed) = {
             let state = session.state.lock().unwrap();
-            (state.mode, state.commands_allowed.contains(&command))
+            // One allowed outside the sandbox may run in it: it can do less.
+            let allowed = |in_sandbox| {
+                state
+                    .commands_allowed
+                    .contains(&(command.clone(), in_sandbox))
+            };
+            (state.mode, allowed(sandboxed.is_some()) || allowed(false))
+        };
+        let why = |text: &str| {
+            Some(json!([{ "type": "content", "content": { "type": "text", "text": text } }]))
         };
         if mode == Mode::Plan {
             start("in_progress");
-            self.finish(session, call, false, None);
+            self.finish(
+                session,
+                call,
+                false,
+                why("Not run: Plan mode runs no commands"),
+            );
             return Outcome::text("Refused: the session is in Plan mode, which runs no commands.");
         }
         if unsandboxed && sandbox.is_some_and(|s| !s.settings.allow_unsandboxed) {
             start("in_progress");
-            self.finish(session, call, false, None);
+            self.finish(
+                session,
+                call,
+                false,
+                why("Not run: commands stay in the sandbox ([sandbox] allow_unsandboxed is off)"),
+            );
             return Outcome::text(
                 "Refused: commands run in the sandbox here (settings.toml: \
                  sandbox.allow_unsandboxed = false). Find another way, or ask the user to run it.",
@@ -1382,12 +1467,29 @@ impl Agent {
         let allowed = allowed || sandboxed.is_some_and(|s| s.settings.auto_allow);
         start(if allowed { "in_progress" } else { "pending" });
         if !allowed {
-            // The title is the command; the window shows tool text as it is.
-            let content = json!([]);
-            let title = if sandbox.is_some() && sandboxed.is_none() {
-                format!("{OUTSIDE_SANDBOX}{command}")
+            // The title is the command; the window shows tool text as it
+            // is. Outside the sandbox it also says so, and why, in full: a
+            // title that long is cut.
+            let excluded = sandbox.is_some_and(|s| s.excluded(&command));
+            let (title, note) = if excluded {
+                (
+                    format!("{OUTSIDE_EXCLUDED}{command}"),
+                    Some(
+                        "Its program is in excluded_commands: it runs outside the sandbox, with your full access.",
+                    ),
+                )
+            } else if sandbox.is_some() && sandboxed.is_none() {
+                (
+                    format!("{OUTSIDE_SANDBOX}{command}"),
+                    Some("It runs outside the sandbox, with your full access."),
+                )
             } else {
-                command.clone()
+                (command.clone(), None)
+            };
+            let content = match note {
+                Some(note) => json!([{ "type": "content", "content": {
+                    "type": "text", "text": format!("{note}\n\n$ {command}") } }]),
+                None => json!([]),
             };
             match self.ask(session, call, &title, "execute", content) {
                 Answer::Allow => {}
@@ -1397,7 +1499,7 @@ impl Agent {
                         .lock()
                         .unwrap()
                         .commands_allowed
-                        .insert(command.clone());
+                        .insert((command.clone(), sandboxed.is_some()));
                 }
                 Answer::Reject => {
                     self.finish(session, call, false, None);
@@ -1465,7 +1567,7 @@ impl Agent {
                 text.push(')');
             }
         }
-        let shown = clip(&text, 8_000);
+        let shown = clip(&for_user(&text), 8_000);
         self.finish(
             session,
             call,
@@ -1590,6 +1692,18 @@ fn canonical(root: &Path) -> PathBuf {
 }
 
 /// A saved tool call's kind and title, as the tool gave them when it ran.
+/// The result of call `id` of the assistant message at `n`: among the tool
+/// messages right after it, as ids need not be unique in a conversation
+/// (some servers count from call_0 in every turn).
+fn call_result<'a>(messages: &'a [Value], n: usize, id: &str) -> Option<&'a str> {
+    messages
+        .get(n + 1..)?
+        .iter()
+        .take_while(|m| m["role"] == "tool")
+        .find(|m| m["tool_call_id"] == id)
+        .and_then(|m| m["content"].as_str())
+}
+
 fn replay_title(name: &str, args: &Value) -> (&'static str, String) {
     let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
     match name {
@@ -1615,6 +1729,30 @@ fn trim_tool_results(messages: &mut [Value], keep: usize) {
         messages[n]["content"] =
             json!("[Output removed to save room. Run the tool again if it is needed.]");
     }
+}
+
+/// The system prompt, with what `[sandbox]` does not allow.
+fn full_prompt(
+    root: &Path,
+    tools: &[crate::mcp::Tool],
+    sandbox: Option<&crate::sandbox::Sandbox>,
+    settings: Option<&crate::sandbox::SandboxSettings>,
+) -> String {
+    let mut prompt = system_prompt(root, tools, sandbox);
+    let denied: Vec<&str> = settings
+        .iter()
+        .flat_map(|s| &s.denied_commands)
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .collect();
+    if !denied.is_empty() {
+        prompt.push_str(&format!(
+            "\n\nThe user does not allow these commands, in any form: {}. Do not run them, \
+             nor anything that does the same for them.",
+            denied.join(", ")
+        ));
+    }
+    prompt
 }
 
 fn system_prompt(
@@ -1833,7 +1971,15 @@ fn list_files(root: &Path, under: &str) -> Result<String, String> {
 }
 
 /// Lines matching the regular expression `pattern`, as `path:line: text`.
-fn search(root: &Path, pattern: &str, under: &str, glob: &str) -> Result<String, String> {
+/// `pattern` in the files under `under`, but not those `denied` (the
+/// sandbox's deny_read), which it says it left out.
+fn search(
+    root: &Path,
+    pattern: &str,
+    under: &str,
+    glob: &str,
+    denied: &dyn Fn(&Path) -> bool,
+) -> Result<String, String> {
     if pattern.is_empty() {
         return Err("the pattern is empty".into());
     }
@@ -1845,10 +1991,15 @@ fn search(root: &Path, pattern: &str, under: &str, glob: &str) -> Result<String,
         builder.overrides(overrides.build().map_err(|e| e.to_string())?);
     }
     let mut out = Vec::new();
+    let mut left_out = 0;
     'files: for entry in builder.build().flatten() {
         if !entry.file_type().is_some_and(|t| t.is_file())
             || entry.metadata().is_ok_and(|m| m.len() > 2 * 1024 * 1024)
         {
+            continue;
+        }
+        if denied(entry.path()) {
+            left_out += 1;
             continue;
         }
         let Ok(text) = std::fs::read_to_string(entry.path()) else {
@@ -1869,11 +2020,16 @@ fn search(root: &Path, pattern: &str, under: &str, glob: &str) -> Result<String,
             }
         }
     }
-    Ok(if out.is_empty() {
-        "No matches.".into()
-    } else {
-        out.join("\n")
-    })
+    if out.is_empty() {
+        out.push("No matches.".into());
+    }
+    if left_out > 0 {
+        out.push(format!(
+            "({left_out} file{} not searched: Hidden files, sandbox.deny_read)",
+            if left_out == 1 { "" } else { "s" }
+        ));
+    }
+    Ok(out.join("\n"))
 }
 
 /// At most `max` characters of `text`: its start and end.
@@ -1891,6 +2047,10 @@ fn clip(text: &str, max: usize) -> String {
 /// sandbox: the chat makes its heading of it.
 pub(crate) const OUTSIDE_SANDBOX: &str = "(outside the sandbox) ";
 
+/// The same, when the program is in `[sandbox] excluded_commands`: the
+/// user's own setting, not the model, takes it out.
+pub(crate) const OUTSIDE_EXCLUDED: &str = "(outside the sandbox: excluded_commands) ";
+
 /// Where the note for the model begins, after the output of a command the
 /// sandbox seems to have stopped: the chat shows its own words instead.
 pub(crate) const SANDBOX_NOTE: &str = "\n\n(This ran in the sandbox";
@@ -1898,8 +2058,39 @@ pub(crate) const SANDBOX_NOTE: &str = "\n\n(This ran in the sandbox";
 /// The start of a command's result when denied_commands refused it.
 pub(crate) const DENIED_NOTE: &str = "Refused: ";
 
+/// The `denied_commands` entry a tool result names, when the command was
+/// refused for being on that list, not for another reason (Plan mode).
+pub(crate) fn denied_entry(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix(DENIED_NOTE)?.strip_prefix('`')?;
+    let (entry, after) = rest.split_once('`')?;
+    after
+        .starts_with(" is in [sandbox] denied_commands")
+        .then_some(entry)
+}
+
 /// In that note, before the hosts the network filter refused.
 pub(crate) const REFUSED_NOTE: &str = " It refused ";
+
+/// What the user is shown for that note: the hosts the network filter
+/// refused, or that the sandbox seems to have stopped the command.
+pub(crate) fn sandbox_summary(note: &str) -> String {
+    match note
+        .split_once(REFUSED_NOTE)
+        .and_then(|(_, rest)| rest.split_once(", which"))
+    {
+        Some((hosts, _)) => format!("The sandbox refused {hosts}: not in allowed_domains"),
+        None => "Stopped by the sandbox, it seems".into(),
+    }
+}
+
+/// A command's result as the Agent tool window shows it: the output, with
+/// the note for the model put in the user's words.
+fn for_user(text: &str) -> String {
+    match text.split_once(SANDBOX_NOTE) {
+        Some((output, note)) => format!("{}\n\n{}", output.trim_end(), sandbox_summary(note)),
+        None => text.to_string(),
+    }
+}
 
 /// Whether a failed command's output looks like the sandbox stopped it.
 fn sandbox_stopped(output: &str) -> bool {
@@ -2002,6 +2193,9 @@ fn shell(
         if readers_done.recv_timeout(left).is_err() {
             break;
         }
+    }
+    if let Some(sandbox) = sandbox {
+        sandbox.tidy();
     }
     let output = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
     Ok((code, clip(&output, OUTPUT_CHARS)))
@@ -2242,12 +2436,23 @@ mod tests {
         // Without .gitignore itself: a global gitignore may leave it out.
         let listed: Vec<&str> = list.lines().filter(|l| *l != ".gitignore").collect();
         assert_eq!(listed, ["src/", "src/main.rs"]);
+        let none = |_: &Path| false;
         assert_eq!(
-            search(&dir, r"run\(", "", "").unwrap(),
+            search(&dir, r"run\(", "", "", &none).unwrap(),
             "src/main.rs:2: run();"
         );
-        assert_eq!(search(&dir, "main", "", "*.toml").unwrap(), "No matches.");
-        assert!(search(&dir, "(", "", "").is_err());
+        assert_eq!(
+            search(&dir, "main", "", "*.toml", &none).unwrap(),
+            "No matches."
+        );
+        assert!(search(&dir, "(", "", "", &none).is_err());
+        // deny_read's files are left out, and it says so.
+        std::fs::write(dir.join("src/.env"), "fn run() = hunter2\n").unwrap();
+        let env = |p: &Path| p.ends_with("src/.env");
+        assert_eq!(
+            search(&dir, "run", "", "", &env).unwrap(),
+            "src/main.rs:2: run();\n(1 file not searched: Hidden files, sandbox.deny_read)"
+        );
         assert!(list_files(&dir, "../").is_err());
         _ = std::fs::remove_dir_all(&dir);
     }
@@ -2373,7 +2578,9 @@ mod tests {
         ) -> Self {
             let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
             let reader = BufReader::new(theirs.try_clone().unwrap());
-            std::thread::spawn(move || serve(provider, sandbox, store, reader, Box::new(theirs)));
+            std::thread::spawn(move || {
+                serve(provider, sandbox, None, store, reader, Box::new(theirs))
+            });
             Self {
                 to_agent: ours.try_clone().unwrap(),
                 from_agent: BufReader::new(ours),
@@ -2720,6 +2927,48 @@ mod tests {
         _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn the_window_shows_the_sandbox_note_in_the_users_words() {
+        let note = format!("{SANDBOX_NOTE}: they can write only to the project.");
+        assert_eq!(
+            for_user(&format!(
+                "Exit code 1\nRead-only file system\n{note} If it…)"
+            )),
+            "Exit code 1\nRead-only file system\n\nStopped by the sandbox, it seems"
+        );
+        assert_eq!(
+            for_user(&format!(
+                "Exit code 6\n{note}{REFUSED_NOTE}evil.example, which [sandbox] allowed_domains does not list.)"
+            )),
+            "Exit code 6\n\nThe sandbox refused evil.example: not in allowed_domains"
+        );
+        assert_eq!(for_user("Exit code 0\nok\n"), "Exit code 0\nok\n");
+    }
+
+    #[test]
+    fn replayed_calls_get_their_own_results() {
+        let call = |id: &str| json!({ "role": "assistant", "tool_calls": [{ "id": id }] });
+        let result =
+            |id: &str, text: &str| json!({ "role": "tool", "tool_call_id": id, "content": text });
+        let messages = [
+            call("c1"),
+            result("c1", "first"),
+            json!({ "role": "user", "content": "again" }),
+            json!({ "role": "assistant", "tool_calls": [{ "id": "c1" }, { "id": "c2" }] }),
+            result("c1", "second"),
+            result("c2", "third"),
+            call("c1"),
+        ];
+        assert_eq!(call_result(&messages, 0, "c1"), Some("first"));
+        assert_eq!(call_result(&messages, 3, "c1"), Some("second"));
+        assert_eq!(call_result(&messages, 3, "c2"), Some("third"));
+        assert_eq!(
+            call_result(&messages, 6, "c1"),
+            None,
+            "cut short: no result"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_chat_reads_calls_mcp_asks_and_edits() {
@@ -2766,6 +3015,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Box::new(std::io::Cursor::new("Greet there\ny\n/mode plan\n/exit\n")),
             Box::new(screen.clone()),
             false,
@@ -2794,6 +3044,147 @@ mod tests {
                 .contains("fake__echo")
         );
         assert_eq!(messages[5]["content"], "said context");
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The chat says a denied command was denied, in its own words: the
+    /// note to the model stays the model's.
+    #[cfg(unix)]
+    #[test]
+    fn a_chat_shows_a_denied_command() {
+        let dir = std::env::temp_dir().join(format!("devixar-chat-denied-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (url, _) = fake_model(vec![
+            sse(&[
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "c1", "function": { "name": "run_command", "arguments": json!({ "command": "echo made > made.txt && bash -lc 'ssh -V'" }).to_string() } }] } }] }),
+            ]),
+            sse(&[
+                json!({ "choices": [{ "delta": { "content": "Fine." }, "finish_reason": "stop" }] }),
+            ]),
+            sse(&[
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "c2", "function": { "name": "run_command", "arguments": json!({ "command": "echo hi" }).to_string() } }] } }] }),
+            ]),
+            sse(&[
+                json!({ "choices": [{ "delta": { "content": "Fine." }, "finish_reason": "stop" }] }),
+            ]),
+        ]);
+        let screen = Screen::default();
+        chat::run(
+            AiProvider {
+                name: "Fake".into(),
+                base_url: url,
+                model: "m".into(),
+                ..Default::default()
+            },
+            dir.clone(),
+            Vec::new(),
+            Some(crate::sandbox::SandboxSettings {
+                enabled: false,
+                denied_commands: vec!["ssh".into()],
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+            Box::new(std::io::Cursor::new(
+                "Check ssh\n/mode plan\nSay hi\n/exit\n",
+            )),
+            Box::new(screen.clone()),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let text = String::from_utf8(screen.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains("Denied · ssh is in denied_commands"),
+            "{text}"
+        );
+        assert!(!text.contains("Do not try"), "{text}");
+        assert!(!dir.join("made.txt").exists());
+        // Refused for Plan mode: said as it is, not as a denied command.
+        assert_eq!(text.matches("Denied").count(), 1, "{text}");
+        assert!(
+            text.contains("Refused: the session is in Plan mode"),
+            "{text}"
+        );
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A change of `[sandbox]` applies to the conversation open: the next
+    /// prompt runs with it, and the model is told.
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_changes_apply_to_open_conversations() {
+        let dir =
+            std::env::temp_dir().join(format!("devixar-sandbox-change-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let call = |id: &str, command: &str| {
+            sse(&[
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": id, "function": { "name": "run_command", "arguments": json!({ "command": command }).to_string() } }] } }] }),
+            ])
+        };
+        let done = || {
+            sse(&[
+                json!({ "choices": [{ "delta": { "content": "Ok." }, "finish_reason": "stop" }] }),
+            ])
+        };
+        let (url, bodies) = fake_model(vec![
+            call("c1", "touch one.txt"),
+            done(),
+            call("c2", "touch two.txt"),
+            done(),
+        ]);
+        // Settings change once the first prompt is answered.
+        let seen = bodies.clone();
+        let source: SandboxSource = Arc::new(move || crate::sandbox::SandboxSettings {
+            enabled: false,
+            denied_commands: if seen.lock().unwrap().len() >= 2 {
+                vec!["touch".into()]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        });
+        let screen = Screen::default();
+        chat::run(
+            AiProvider {
+                name: "Fake".into(),
+                base_url: url,
+                model: "m".into(),
+                ..Default::default()
+            },
+            dir.clone(),
+            Vec::new(),
+            None,
+            Some(source),
+            None,
+            None,
+            Box::new(std::io::Cursor::new("First\nSecond\n/exit\n")),
+            Box::new(screen.clone()),
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        let text = String::from_utf8(screen.0.lock().unwrap().clone()).unwrap();
+        assert!(dir.join("one.txt").exists(), "{text}");
+        assert!(!dir.join("two.txt").exists(), "{text}");
+        assert!(
+            text.contains("Denied · touch is in denied_commands"),
+            "{text}"
+        );
+        let bodies = bodies.lock().unwrap();
+        let system = |n: usize| {
+            bodies[n]["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(!system(0).contains("does not allow"));
+        assert!(system(2).contains("does not allow these commands, in any form: touch"));
         _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2869,6 +3260,165 @@ mod tests {
         _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Hidden and Protected files keep the agent's own tools away with
+    /// the sandbox switched off too: only where commands run changes.
+    #[test]
+    fn the_lists_hold_with_the_sandbox_off() {
+        let dir = std::env::temp_dir().join(format!("devixar-agent-lists-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".devixar")).unwrap();
+        std::fs::write(dir.join("plan.txt"), "Lunch at noon\n").unwrap();
+        let call = |id: &str, name: &str, args: Value| {
+            sse(&[
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": id, "function": { "name": name, "arguments": args.to_string() } }] } }] }),
+            ])
+        };
+        let (url, bodies) = fake_model(vec![
+            call("c1", "read_file", json!({ "path": "plan.txt" })),
+            call("c2", "search", json!({ "pattern": "noon" })),
+            call(
+                "c3",
+                "write_file",
+                json!({ "path": ".devixar/tasks.toml", "content": "x" }),
+            ),
+            sse(&[
+                json!({ "choices": [{ "delta": { "content": "Done." }, "finish_reason": "stop" }] }),
+            ]),
+        ]);
+        let mut client = Client::start_with(
+            AiProvider {
+                name: "Fake".into(),
+                base_url: url,
+                model: "m".into(),
+                ..Default::default()
+            },
+            Some(crate::sandbox::SandboxSettings {
+                enabled: false,
+                deny_read: vec!["plan.txt".into()],
+                ..Default::default()
+            }),
+        );
+        client.send(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": 1 } }));
+        client.until(1, &|_| json!(null));
+        client.send(
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": { "cwd": dir } }),
+        );
+        let session = client.until(2, &|_| json!(null))[0]["result"]["sessionId"].clone();
+        client.send(
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {
+            "sessionId": session, "prompt": [{ "type": "text", "text": "go" }] } }),
+        );
+        let seen = client.until(3, &|request| panic!("asked: {request}"));
+        assert!(!dir.join(".devixar/tasks.toml").exists());
+        assert!(
+            seen.iter()
+                .any(|m| m["params"]["update"]["content"][0]["content"]["text"]
+                    .as_str()
+                    .is_some_and(
+                        |t| t.ends_with("(1 file not searched: Hidden files, sandbox.deny_read)")
+                    )),
+            "the tool window is shown what search found, and what it left out"
+        );
+        let bodies = bodies.lock().unwrap();
+        let results: Vec<String> = bodies[3]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["content"].as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            results[0].contains("plan.txt may not be read"),
+            "{}",
+            results[0]
+        );
+        assert_eq!(
+            results[1],
+            "No matches.\n(1 file not searched: Hidden files, sandbox.deny_read)"
+        );
+        assert!(
+            results[2].contains(".devixar/tasks.toml is protected"),
+            "{}",
+            results[2]
+        );
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Always Allow for a command in the sandbox does not let the same
+    /// command run outside it without asking; in it, it is not asked again.
+    #[cfg(unix)]
+    #[test]
+    fn allowing_a_sandboxed_command_does_not_allow_it_outside() {
+        let dir = std::env::temp_dir().join(format!("devixar-agent-always-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = crate::sandbox::SandboxSettings {
+            allow_write: Vec::new(),
+            ..Default::default()
+        };
+        if !crate::sandbox::Sandbox::new(&settings, &dir).active() {
+            eprintln!("no sandbox here; skipping");
+            return;
+        }
+        let call = |id: &str, args: Value| {
+            sse(&[
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": id, "function": { "name": "run_command", "arguments": args.to_string() } }] } }] }),
+            ])
+        };
+        let done = || {
+            sse(&[
+                json!({ "choices": [{ "delta": { "content": "Done." }, "finish_reason": "stop" }] }),
+            ])
+        };
+        let (url, _) = fake_model(vec![
+            call("c1", json!({ "command": "echo hi" })),
+            done(),
+            call("c2", json!({ "command": "echo hi", "unsandboxed": true })),
+            call("c3", json!({ "command": "echo hi" })),
+            done(),
+        ]);
+        let mut client = Client::start_with(
+            AiProvider {
+                name: "Fake".into(),
+                base_url: url,
+                model: "m".into(),
+                ..Default::default()
+            },
+            Some(settings),
+        );
+        client.send(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": 1 } }));
+        client.until(1, &|_| json!(null));
+        client.send(
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": { "cwd": dir } }),
+        );
+        let session = client.until(2, &|_| json!(null))[0]["result"]["sessionId"].clone();
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        for (id, answer) in [(3, "always"), (4, "reject"), (5, "reject")] {
+            client.send(
+                json!({ "jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": {
+                "sessionId": session, "prompt": [{ "type": "text", "text": "go" }],
+            } }),
+            );
+            let seen = asked.clone();
+            client.until(id, &move |request| {
+                seen.lock().unwrap().push(
+                    request["params"]["toolCall"]["title"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string(),
+                );
+                json!({ "outcome": { "outcome": "selected", "optionId": answer } })
+            });
+        }
+        let asked = asked.lock().unwrap();
+        assert_eq!(
+            *asked,
+            vec!["echo hi".to_string(), format!("{OUTSIDE_SANDBOX}echo hi")],
+            "asked in the sandbox once, outside it again, in it not again"
+        );
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn sandboxed_commands_run_without_asking_and_leaving_asks() {
@@ -2879,6 +3429,7 @@ mod tests {
         let settings = crate::sandbox::SandboxSettings {
             auto_allow: true,
             allow_write: Vec::new(),
+            excluded_commands: vec!["ls".into()],
             ..Default::default()
         };
         if !crate::sandbox::Sandbox::new(&settings, &dir).active() {
@@ -2897,6 +3448,7 @@ mod tests {
         let (url, bodies) = fake_model(vec![
             call("c1", json!({ "command": touch })),
             call("c2", json!({ "command": touch, "unsandboxed": true })),
+            call("c3", json!({ "command": "LC_ALL=C ls" })),
         ]);
         let mut client = Client::start_with(
             AiProvider {
@@ -2929,11 +3481,28 @@ mod tests {
             );
             json!({ "outcome": { "outcome": "selected", "optionId": "reject" } })
         });
+        // An excluded program asks too, and says why.
+        client.send(
+            json!({ "jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": {
+            "sessionId": session, "prompt": [{ "type": "text", "text": "list" }],
+        } }),
+        );
+        let seen_asked = asked.clone();
+        client.until(4, &move |request| {
+            seen_asked.lock().unwrap().push(
+                request["params"]["toolCall"]["title"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+            );
+            json!({ "outcome": { "outcome": "selected", "optionId": "reject" } })
+        });
         assert!(!outside.exists(), "the sandbox kept it in the project");
         assert_eq!(std::fs::read_to_string(dir.join("in.txt")).unwrap(), "ok\n");
         let asked = asked.lock().unwrap();
-        assert_eq!(asked.len(), 1, "only leaving the sandbox asks: {asked:?}");
+        assert_eq!(asked.len(), 2, "only leaving the sandbox asks: {asked:?}");
         assert!(asked[0].starts_with(OUTSIDE_SANDBOX), "{asked:?}");
+        assert_eq!(asked[1], format!("{OUTSIDE_EXCLUDED}LC_ALL=C ls"));
         let bodies = bodies.lock().unwrap();
         let first = &bodies[0];
         assert!(

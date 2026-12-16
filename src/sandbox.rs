@@ -20,7 +20,7 @@
 //! network = true             # false: no network inside it
 //! allowed_domains = ["github.com", "*.npmjs.org"]   # only these; empty: any
 //! allow_session_sockets = false   # true: D-Bus, ssh-agent, Wayland… reachable
-//! allow_write = ["~/.cache", "~/.cargo/registry", "~/.npm"]
+//! allow_write = ["~/.cache/", "~/.npm/", "~/.npmrc"]   # `/`: a folder, made when missing
 //! deny_read = ["~/.ssh", "~/.aws", "~/.gnupg"]
 //! deny_write = [".devixar", ".git/hooks", ".git/config"]   # in the project
 //! ```
@@ -89,16 +89,18 @@ impl Default for SandboxSettings {
             allowed_domains: Vec::new(),
             allow_session_sockets: false,
             // Package managers' caches, so builds and installs work.
+            // Folders (a `/` at the end): made when missing, so the first
+            // install can fill them.
             allow_write: strings(&[
-                "~/.cache",
-                "~/.cargo/registry",
-                "~/.cargo/git",
-                "~/.npm",
-                "~/.bun/install/cache",
-                "~/go/pkg",
-                "~/.m2/repository",
-                "~/.gradle/caches",
-                "~/Library/Caches",
+                "~/.cache/",
+                "~/.cargo/registry/",
+                "~/.cargo/git/",
+                "~/.npm/",
+                "~/.bun/install/cache/",
+                "~/go/pkg/",
+                "~/.m2/repository/",
+                "~/.gradle/caches/",
+                "~/Library/Caches/",
             ]),
             deny_read: strings(&[
                 "~/.ssh",
@@ -137,8 +139,22 @@ pub struct Sandbox {
     proxy: Option<Arc<proxy::Proxy>>,
     /// What runs a command behind the filter in a Linux sandbox: Devixar
     /// with [`NET_ARG`], then the proxy's socket and the command.
+    #[cfg_attr(not(unix), allow(dead_code))]
     bridge: Vec<OsString>,
+    /// The empty folders bubblewrap made to hold a missing protected path
+    /// read-only; [`Self::tidy`] removes them once the command ended.
+    placeholders: Arc<std::sync::Mutex<Vec<PathBuf>>>,
 }
+
+/// The system's services that look names up for programs (systemd-resolved,
+/// also over the system bus, nscd, avahi for mDNS): out of a sandbox
+/// without network, as their lookups go out of it.
+const NAME_SERVICES: [&str; 4] = [
+    "/run/systemd/resolve",
+    "/run/dbus",
+    "/run/nscd",
+    "/run/avahi-daemon",
+];
 
 /// The variables naming the desktop session's sockets.
 const SESSION_VARIABLES: [&str; 6] = [
@@ -171,6 +187,7 @@ impl Sandbox {
             missing: None,
             proxy: None,
             bridge,
+            placeholders: Arc::default(),
         };
         if !settings.enabled {
             return sandbox;
@@ -197,7 +214,9 @@ impl Sandbox {
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null());
-                if !probe.status().is_ok_and(|s| s.success()) {
+                let started = probe.status().is_ok_and(|s| s.success());
+                sandbox.tidy();
+                if !started {
                     sandbox.backend = None;
                     sandbox.missing = Some("the sandbox does not start with these settings".into());
                 }
@@ -242,6 +261,11 @@ impl Sandbox {
         let address = self.proxy.as_ref().map(|p| &p.address);
         match &self.backend {
             Some(Backend::Bubblewrap(bwrap)) => {
+                self.make_allowed_folders();
+                self.placeholders
+                    .lock()
+                    .unwrap()
+                    .extend(self.missing_protected());
                 let mut c = Command::new(bwrap);
                 c.args(self.bwrap_args()).arg("--");
                 #[cfg(unix)]
@@ -282,23 +306,22 @@ impl Sandbox {
         }
     }
 
-    /// Whether the agent may not read `path` (absolute).
+    /// Whether the agent may not read `path` (absolute). The lists hold
+    /// for its own tools with the sandbox off too, like denied_commands:
+    /// the switch says where commands run.
     pub fn read_denied(&self, path: &Path) -> bool {
-        self.settings.enabled
-            && self
-                .paths(&self.settings.deny_read)
-                .iter()
-                .any(|p| inside(path, p))
+        self.paths(&self.settings.deny_read)
+            .iter()
+            .any(|p| inside(path, p))
     }
 
     /// Whether the agent may not write `path` (absolute).
     pub fn write_denied(&self, path: &Path) -> bool {
-        self.settings.enabled
-            && (self.read_denied(path)
-                || self
-                    .paths(&self.settings.deny_write)
-                    .iter()
-                    .any(|p| inside(path, p)))
+        self.read_denied(path)
+            || self
+                .paths(&self.settings.deny_write)
+                .iter()
+                .any(|p| inside(path, p))
     }
 
     /// What it allows, for the model and the chat's welcome card.
@@ -307,12 +330,16 @@ impl Sandbox {
             "the project folder".to_string(),
             "the temporary folder".to_string(),
         ];
+        let missing = self.missing_folders();
         writes.extend(
             self.settings
                 .allow_write
                 .iter()
-                .filter(|p| self.path(p).exists())
-                .cloned(),
+                .filter(|e| {
+                    let path = self.path(e);
+                    path.exists() || missing.contains(&path)
+                })
+                .map(|e| e.trim_end_matches('/').to_string()),
         );
         format!(
             "they can write only to {}; {}; {} stay read-only{}",
@@ -339,6 +366,11 @@ impl Sandbox {
     /// An entry of a list as a path: `~/` home, absolute as it is, others
     /// in the project.
     fn path(&self, entry: &str) -> PathBuf {
+        // `~/.npm/` names a folder; the path is the same without the `/`.
+        let entry = match entry.trim_end_matches('/') {
+            "" => "/",
+            trimmed => trimmed,
+        };
         if let Some(rest) = entry.strip_prefix("~/") {
             return dirs::home_dir().unwrap_or_default().join(rest);
         }
@@ -347,6 +379,61 @@ impl Sandbox {
             path.to_path_buf()
         } else {
             self.root.join(path)
+        }
+    }
+
+    /// The folders of `allow_write` (ending in `/`) that are not there yet
+    /// but whose parent is: bubblewrap makes writable only what exists, so
+    /// `~/.npm/` is made before the first `npm install` needs it. A parent
+    /// is not made: `~/go/pkg/` waits for `~/go`.
+    fn missing_folders(&self) -> Vec<PathBuf> {
+        self.settings
+            .allow_write
+            .iter()
+            .filter(|e| e.len() > 1 && e.ends_with('/'))
+            .map(|e| self.path(e))
+            .filter(|p| !p.exists() && p.parent().is_some_and(Path::is_dir))
+            .collect()
+    }
+
+    /// The protected paths not there yet, in a folder a command may write
+    /// to: bubblewrap holds them with an empty read-only folder, so a
+    /// command cannot make `.devixar/tasks.toml` in a project that had no
+    /// `.devixar`. Not where the parent is missing too (`.git/hooks`
+    /// without `.git`): that would make the parent.
+    fn missing_protected(&self) -> Vec<PathBuf> {
+        let writable: Vec<PathBuf> = [
+            self.root.clone(),
+            PathBuf::from("/tmp"),
+            std::env::temp_dir(),
+        ]
+        .into_iter()
+        .chain(self.paths(&self.settings.allow_write))
+        .collect();
+        self.paths(&self.settings.deny_write)
+            .into_iter()
+            .filter(|p| !p.exists() && !p.is_symlink())
+            .filter(|p| {
+                p.parent().is_some_and(|parent| {
+                    parent.is_dir() && writable.iter().any(|w| inside(parent, w))
+                })
+            })
+            .collect()
+    }
+
+    /// Removes the empty folders that held missing protected paths, after
+    /// a command: only empty ones, so nothing made meanwhile is lost.
+    pub fn tidy(&self) {
+        for path in std::mem::take(&mut *self.placeholders.lock().unwrap()) {
+            _ = std::fs::remove_dir(&path);
+        }
+    }
+
+    fn make_allowed_folders(&self) {
+        for path in self.missing_folders() {
+            if let Err(err) = std::fs::create_dir(&path) {
+                log::warn!("{}: {err}", path.display());
+            }
         }
     }
 
@@ -383,6 +470,14 @@ impl Sandbox {
         .collect();
         if !self.settings.network || self.proxy.is_some() {
             args.push("--unshare-net".into());
+            // Names are still looked up through these sockets, outside the
+            // sandbox: a lookup of `<data>.example.com` would carry data
+            // out. With allowed_domains the proxy looks names up itself.
+            for dir in NAME_SERVICES {
+                if Path::new(dir).is_dir() {
+                    args.extend(["--tmpfs".into(), dir.to_string()]);
+                }
+            }
         }
         // The session's sockets, hidden first so that folders bound below
         // stay reachable even inside the runtime folder.
@@ -402,8 +497,9 @@ impl Sandbox {
             }
         }
         bind("--bind", &self.root);
+        // Folders and single files.
         for path in self.paths(&self.settings.allow_write) {
-            if path.is_dir() {
+            if path.exists() {
                 bind("--bind", &path);
             }
         }
@@ -411,6 +507,10 @@ impl Sandbox {
             if path.exists() {
                 bind("--ro-bind", &path);
             }
+        }
+        for path in self.missing_protected() {
+            let path = path.display().to_string();
+            args.extend(["--tmpfs".into(), path.clone(), "--remount-ro".into(), path]);
         }
         // X11's sockets, in /tmp, which was bound writable above.
         if hide_session && Path::new("/tmp/.X11-unix").is_dir() {
@@ -480,6 +580,11 @@ impl Sandbox {
         }
         if !self.settings.network || self.proxy.is_some() {
             profile.push_str("(deny network-outbound (remote ip))\n");
+            // Nor names looked up, which mDNSResponder does for every
+            // program: a lookup can carry data out (the proxy looks names
+            // up itself, outside).
+            profile
+                .push_str("(deny network-outbound (literal \"/private/var/run/mDNSResponder\"))\n");
         }
         if let Some(proxy::Address::Port(port)) = self.proxy.as_ref().map(|p| &p.address) {
             profile.push_str(&format!(
@@ -742,7 +847,11 @@ mod tests {
             },
             &root,
         );
-        assert!(!off.write_denied(&root.join(".devixar/tasks.toml")));
+        assert!(
+            off.write_denied(&root.join(".devixar/tasks.toml"))
+                && off.read_denied(&root.join(".env")),
+            "the lists hold for the agent's own tools with the sandbox off too"
+        );
         _ = std::fs::remove_dir_all(&root);
     }
 
@@ -806,6 +915,7 @@ mod tests {
             missing: None,
             proxy: None,
             bridge: Vec::new(),
+            placeholders: Arc::default(),
         };
         let profile = sandbox.profile();
         assert!(
@@ -816,6 +926,7 @@ mod tests {
         assert!(profile.contains("(deny file-write* (subpath \"/work/a \\\"b\\\"/.devixar\"))"));
         assert!(profile.contains("(deny file-read* file-write* (subpath \"/home/u/.ssh\"))"));
         assert!(profile.contains("(deny network-outbound (remote ip))"));
+        assert!(profile.contains("mDNSResponder"), "no names looked up");
     }
 
     #[test]
@@ -834,6 +945,7 @@ mod tests {
             missing: None,
             proxy: Some(Arc::new(proxy)),
             bridge: Vec::new(),
+            placeholders: Arc::default(),
         };
         let profile = sandbox.profile();
         assert!(profile.contains("(deny network-outbound (remote ip))"));
@@ -903,6 +1015,7 @@ mod tests {
         let run = |allowed: &str, command: &str| {
             let settings = SandboxSettings {
                 allowed_domains: vec![allowed.into()],
+                allow_write: Vec::new(),
                 ..Default::default()
             };
             let sandbox = Sandbox::with_bridge(&settings, &root, bridge.clone());
@@ -950,6 +1063,7 @@ mod tests {
         let run = |allow: bool| {
             let settings = SandboxSettings {
                 allow_session_sockets: allow,
+                allow_write: Vec::new(),
                 ..Default::default()
             };
             let sandbox = Sandbox::new(&settings, &root);
@@ -976,6 +1090,95 @@ mod tests {
         assert_eq!(shown, ("seen\n".to_string(), false));
     }
 
+    /// allow_write in the real sandbox: an existing folder and file are
+    /// writable, a missing folder is made when its parent is there, and
+    /// nothing else is. In the home folder: the temporary one is writable
+    /// anyway.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn allowed_folders_and_files_are_writable() {
+        let root = scratch("allow");
+        let base = dirs::home_dir()
+            .unwrap()
+            .join(format!(".devixar-allow-write-test-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("cache")).unwrap();
+        std::fs::write(base.join("file.txt"), "old").unwrap();
+        let entry = |name: &str| base.join(name).display().to_string();
+        let settings = SandboxSettings {
+            allow_write: vec![
+                entry("cache/"),
+                entry("file.txt"),
+                format!("{}/", entry("made")),
+                format!("{}/", entry("no/parent")),
+                entry("plain"),
+            ],
+            ..Default::default()
+        };
+        let sandbox = Sandbox::new(&settings, &root);
+        let result = sandbox.active().then(|| {
+            let run = |command: &str| sandbox.command(command).output().unwrap().status.success();
+            [
+                run(&format!("echo a > '{}'", base.join("cache/a").display())),
+                run(&format!("echo new > '{}'", base.join("file.txt").display())),
+                run(&format!("echo m > '{}'", base.join("made/m").display())),
+                run(&format!("mkdir -p '{}'", base.join("no/parent").display())),
+                run(&format!("mkdir '{}'", base.join("plain").display())),
+                run(&format!("touch '{}'", base.join("other").display())),
+            ]
+        });
+        let file = std::fs::read_to_string(base.join("file.txt")).unwrap_or_default();
+        let made = base.join("made/m").exists();
+        let no_parent = base.join("no").exists();
+        _ = std::fs::remove_dir_all(&base);
+        _ = std::fs::remove_dir_all(&root);
+        let Some(result) = result else {
+            eprintln!("no sandbox here; skipping");
+            return;
+        };
+        assert_eq!(result, [true, true, true, false, false, false]);
+        assert_eq!(file, "new\n");
+        assert!(made);
+        assert!(!no_parent, "a parent is not made");
+    }
+
+    /// deny_write in the real sandbox: a protected path not there yet
+    /// cannot be made, as a folder or a file, and the folder that held it
+    /// is gone after; one whose parent is missing too is not held.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_protected_paths_cannot_be_made() {
+        let root = scratch("protect");
+        std::fs::remove_dir_all(root.join(".devixar")).unwrap();
+        let settings = SandboxSettings {
+            allow_write: Vec::new(),
+            deny_write: vec![".devixar".into(), "later.txt".into(), "no/parent".into()],
+            ..Default::default()
+        };
+        let sandbox = Sandbox::new(&settings, &root);
+        if !sandbox.active() {
+            eprintln!("no sandbox here; skipping");
+            _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let run = |command: &str| {
+            let ok = sandbox.command(command).output().unwrap().status.success();
+            sandbox.tidy();
+            ok
+        };
+        assert!(!run("mkdir -p .devixar && echo x > .devixar/tasks.toml"));
+        assert!(!run("echo x > later.txt"));
+        assert!(!run("mv .devixar elsewhere"));
+        assert!(
+            run("mkdir -p no/parent && echo x > no/parent/f"),
+            "not held"
+        );
+        assert!(run("echo x > free.txt"));
+        assert!(!root.join(".devixar").exists(), "no folder left behind");
+        assert!(!root.join("later.txt").exists());
+        _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The real sandbox, where this system has one: the project is
     /// writable, the rest of the computer and the protected paths are not,
     /// secrets are hidden, and without network there is none.
@@ -992,6 +1195,13 @@ mod tests {
             ..Default::default()
         };
         let sandbox = Sandbox::new(&settings, &root);
+        // macOS always has sandbox-exec: not active there is a mistake in
+        // the profile, which must not pass as a skipped test.
+        assert!(
+            sandbox.active() || !cfg!(target_os = "macos"),
+            "{:?}",
+            sandbox.missing()
+        );
         if !sandbox.active() {
             eprintln!("no sandbox here: {:?}; skipping", sandbox.missing());
             return;
@@ -1031,7 +1241,21 @@ mod tests {
         if cfg!(target_os = "linux") {
             let (_, links) = run("awk 'NR > 2 { print $1 }' /proc/net/dev");
             assert_eq!(links, "lo:", "no network but loopback");
+            // Nor a name service to look names up through.
+            for dir in NAME_SERVICES.iter().filter(|d| Path::new(d).is_dir()) {
+                assert_eq!(run(&format!("ls -A {dir}")).1, "", "{dir}");
+            }
         }
+        // CI's runners reach the internet: here commands must not, by
+        // address or by name (a lookup can carry data out).
+        assert!(
+            !run("curl -sS -m 10 -o /dev/null http://1.1.1.1").0,
+            "no network"
+        );
+        assert!(
+            !run("python3 -c 'import socket; socket.getaddrinfo(\"example.com\", 80)'").0,
+            "no names looked up"
+        );
         _ = std::fs::remove_dir_all(&root);
         _ = std::fs::remove_dir_all(&outside);
     }

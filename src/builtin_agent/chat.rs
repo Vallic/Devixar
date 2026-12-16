@@ -54,6 +54,7 @@ pub(super) fn run(
     root: PathBuf,
     mcp: Vec<crate::mcp::ServerDef>,
     sandbox: Option<crate::sandbox::SandboxSettings>,
+    reload_sandbox: Option<super::SandboxSource>,
     store: Option<PathBuf>,
     resume: Option<super::Resume>,
     input: Box<dyn BufRead + Send>,
@@ -111,6 +112,7 @@ pub(super) fn run(
         next_session: AtomicU64::new(1),
         mcp: Mutex::new(None),
         sandbox,
+        reload_sandbox,
         chat: Some(front),
         store: store.clone(),
     });
@@ -314,7 +316,56 @@ fn width() -> usize {
         .max(24)
 }
 
+/// `items` joined with commas in `max` columns: as many as fit, then
+/// `+N more`.
+fn fit_list(items: &[String], max: usize) -> String {
+    let all = items.join(", ");
+    if all.width() <= max {
+        return all;
+    }
+    let mut shown = String::new();
+    for (n, item) in items.iter().enumerate() {
+        let more = format!(" +{} more", items.len() - n);
+        let next = if shown.is_empty() {
+            item.clone()
+        } else {
+            format!("{shown}, {item}")
+        };
+        if next.width() + more.width() > max {
+            return if shown.is_empty() {
+                fit(&format!("{item}{more}"), max)
+            } else {
+                format!("{shown},{more}")
+            };
+        }
+        shown = next;
+    }
+    shown
+}
+
 /// `text` cut to `max` columns, `…` marking the cut.
+/// What search and list_files found: the one line it is, or how many.
+/// Notes after them, such as files deny_read kept out, are not counted:
+/// they are shown as they are.
+fn search_lines(text: &str, noun: &str, s: &Style, max: usize) -> Vec<String> {
+    let note = |l: &str| l.starts_with('(') && l.ends_with(')');
+    let found: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !note(l))
+        .collect();
+    let mut lines = vec![match found[..] {
+        [] => s.dim("No matches."),
+        [one] => s.dim(&fit(one, max)),
+        _ => format!("{} {noun}", s.bold(&found.len().to_string())),
+    }];
+    lines.extend(
+        text.lines()
+            .filter(|l| note(l))
+            .map(|l| s.dim(&fit(l, max))),
+    );
+    lines
+}
+
 fn fit(text: &str, max: usize) -> String {
     if text.width() <= max {
         return text.to_string();
@@ -615,31 +666,47 @@ impl ChatFront {
         field("model", model);
         field("folder", tilde(root));
         let current = self.current();
-        if let Some(sandbox) = current.as_ref().and_then(|s| s.sandbox.as_ref()) {
-            let what = match sandbox.missing() {
-                Some(why) => format!("off: {why}"),
-                None => format!(
-                    "on · writes the project, /tmp{} · network {}{}",
-                    if sandbox.settings.allow_write.is_empty() {
-                        ""
-                    } else {
-                        ", caches"
-                    },
-                    if !sandbox.settings.network {
+        let sandbox = current
+            .as_ref()
+            .and_then(|s| s.sandbox.lock().unwrap().clone());
+        if let Some(sandbox) = sandbox.as_ref() {
+            match sandbox.missing() {
+                Some(why) => field("sandbox", format!("off: {why}")),
+                None => {
+                    field(
+                        "sandbox",
+                        format!(
+                            "on · writes the project, /tmp{}{}",
+                            if sandbox.settings.allow_write.is_empty() {
+                                ""
+                            } else {
+                                ", caches"
+                            },
+                            if sandbox.settings.auto_allow {
+                                " · runs without asking"
+                            } else {
+                                ""
+                            },
+                        ),
+                    );
+                    let network = if !sandbox.settings.network {
                         "off".to_string()
                     } else if sandbox.settings.allowed_domains.is_empty() {
-                        "on".to_string()
+                        "any host".to_string()
                     } else {
-                        format!("only {}", sandbox.settings.allowed_domains.join(", "))
-                    },
-                    if sandbox.settings.auto_allow {
-                        " · commands run without asking"
-                    } else {
-                        ""
-                    },
-                ),
-            };
-            field("sandbox", what);
+                        format!(
+                            "only {}",
+                            fit_list(&sandbox.settings.allowed_domains, inner.saturating_sub(15))
+                        )
+                    };
+                    field("network", network);
+                }
+            }
+        } else if current
+            .as_ref()
+            .is_some_and(|s| s.sandbox_settings.lock().unwrap().is_some())
+        {
+            field("sandbox", "off".to_string());
         }
         if !servers.is_empty() {
             let list = servers
@@ -1049,6 +1116,14 @@ impl ChatFront {
                 s.red("Rejected"),
                 s.dim("· tell Devixar what to do instead")
             ));
+        } else if tool.kind == "execute"
+            && let Some(entry) = super::denied_entry(text)
+        {
+            lines.push(format!(
+                "{} {}",
+                s.red("Denied"),
+                s.dim(&format!("· {entry} is in denied_commands"))
+            ));
         } else if text.starts_with("Refused") {
             lines.push(s.yellow(&fit(first, w - 6)));
         } else if text.starts_with("Not run") || text.starts_with("Cancelled") {
@@ -1060,17 +1135,12 @@ impl ChatFront {
                     lines.push(format!("Read {} line{}", s.bold(&n.to_string()), plural(n)));
                 }
                 "search" => {
-                    let n = text.lines().filter(|l| !l.trim().is_empty()).count();
-                    if n <= 1 {
-                        lines.push(s.dim(&fit(first, w - 6)));
+                    let noun = if tool.name.starts_with("List") {
+                        "entries"
                     } else {
-                        let noun = if tool.name.starts_with("List") {
-                            "entries"
-                        } else {
-                            "results"
-                        };
-                        lines.push(format!("{} {noun}", s.bold(&n.to_string())));
-                    }
+                        "results"
+                    };
+                    lines.extend(search_lines(text, noun, s, w - 6));
                 }
                 "edit" => {
                     let (old, new) = tool.texts();
@@ -1103,14 +1173,6 @@ impl ChatFront {
                         }
                     }
                 }
-                "execute" if text.starts_with(super::DENIED_NOTE) => {
-                    let entry = text.split('`').nth(1).unwrap_or("it");
-                    lines.push(format!(
-                        "{} {}",
-                        s.red("Denied"),
-                        s.dim(&format!("· {entry} is in denied_commands"))
-                    ));
-                }
                 "execute" => {
                     let (text, note) = match text.split_once(super::SANDBOX_NOTE) {
                         Some((output, note)) => (output, Some(note)),
@@ -1133,17 +1195,8 @@ impl ChatFront {
                     } else if shown.is_empty() {
                         lines.push(s.dim("(no output)"));
                     }
-                    let refused = note
-                        .and_then(|n| n.split_once(super::REFUSED_NOTE))
-                        .and_then(|(_, rest)| rest.split_once(", which"))
-                        .map(|(hosts, _)| hosts);
-                    match (note, refused) {
-                        (_, Some(hosts)) => lines.push(s.yellow(&fit(
-                            &format!("The sandbox refused {hosts}: not in allowed_domains"),
-                            w - 6,
-                        ))),
-                        (Some(_), None) => lines.push(s.yellow("Stopped by the sandbox, it seems")),
-                        (None, None) => {}
+                    if let Some(note) = note {
+                        lines.push(s.yellow(&fit(&super::sandbox_summary(note), w - 6)));
                     }
                 }
                 _ => {
@@ -1198,13 +1251,21 @@ impl ChatFront {
         let box_w = width() - 1;
         let inner = box_w - 4;
         let mut body: Vec<(usize, String)> = Vec::new();
-        let outside = title.strip_prefix(super::OUTSIDE_SANDBOX);
+        let excluded = title.strip_prefix(super::OUTSIDE_EXCLUDED);
+        let outside = excluded.or_else(|| title.strip_prefix(super::OUTSIDE_SANDBOX));
         let title = outside.unwrap_or(title);
         let (heading, question, always) = match kind {
             "execute" => {
                 if outside.is_some() {
-                    let note = "It runs outside the sandbox, with your full access.";
-                    body.push((note.width(), s.yellow(note)));
+                    let note = if excluded.is_some() {
+                        "Its program is in excluded_commands: it runs outside the sandbox, \
+                         with your full access."
+                    } else {
+                        "It runs outside the sandbox, with your full access."
+                    };
+                    for line in wrap(note, inner) {
+                        body.push((line.width(), s.yellow(&line)));
+                    }
                 }
                 for line in wrap(title, inner) {
                     body.push((line.width(), s.code(&line)));
@@ -2189,6 +2250,28 @@ mod tests {
     }
 
     #[test]
+    fn notes_after_search_results_are_not_counted() {
+        let left_out = "(1 file not searched: Hidden files, sandbox.deny_read)";
+        assert_eq!(
+            search_lines(&format!("No matches.\n{left_out}"), "results", &PLAIN, 80),
+            ["No matches.", left_out]
+        );
+        assert_eq!(
+            search_lines(
+                &format!("a.rs:1: x\nb.rs:2: x\n{left_out}"),
+                "results",
+                &PLAIN,
+                80
+            ),
+            ["2 results", left_out]
+        );
+        assert_eq!(
+            search_lines("a.rs:1: x", "results", &PLAIN, 80),
+            ["a.rs:1: x"]
+        );
+    }
+
+    #[test]
     fn tool_headers_name_what_they_work_on() {
         let tool = |kind: &str, name: &str, input: Value, content: Value| ToolView {
             kind: kind.into(),
@@ -2230,6 +2313,21 @@ mod tests {
             tool("search", "Search fn main", json!({}), Value::Null).header(),
             ("Search".into(), "fn main".into())
         );
+    }
+
+    #[test]
+    fn long_lists_say_how_many_more() {
+        let list: Vec<String> = [
+            "github.com",
+            "*.github.com",
+            "registry.npmjs.org",
+            "pypi.org",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(fit_list(&list[..2], 40), "github.com, *.github.com");
+        assert_eq!(fit_list(&list, 40), "github.com, *.github.com, +2 more");
+        assert_eq!(fit_list(&list, 20), "github.com, +3 more");
     }
 
     #[test]

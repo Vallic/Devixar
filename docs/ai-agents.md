@@ -256,14 +256,27 @@ none; commands there run as they are, asking first. In the sandbox a
 command:
 
 - writes only to the project folder, the temporary folder and package
-  managers' caches (`~/.cache`, `~/.cargo/registry`, `~/.npm`, …);
+  managers' caches (`~/.cache`, `~/.cargo/registry`, `~/.npm`, …;
+  Settings → Coding Agents → Sandbox → **Writable folders**, `allow_write`
+  in settings.toml; empty: only the project and the temporary folder). An
+  `allow_write` entry ending in `/` is a folder: one not made yet, such
+  as `~/.npm/` before the first `npm install`, is made when its parent
+  is there (on Linux the sandbox can only open what exists);
 - cannot read `~/.ssh`, `~/.aws`, `~/.gnupg`, the keyring and other
-  secrets;
+  secrets (Settings → Coding Agents → Sandbox → **Hidden files**,
+  `deny_read` in settings.toml; also kept from the agent's `read_file`
+  and `search`);
 - cannot change the project's `.devixar`, `.git/hooks`, `.git/config`,
   `.vscode` and `.idea`, which could make Devixar, Git or another editor
-  run something later;
+  run something later, nor make one that is not there yet (while a
+  command runs on Linux, an empty folder holds its place). The list is
+  Settings → Coding Agents → Sandbox → **Protected files**, `deny_write`
+  in settings.toml: in the project unless it starts with `~/` or `/`;
 - reaches the network only while **Network in the sandbox** is on, and
-  with **Allowed domains** only those hosts;
+  with **Allowed domains** only those hosts. Off, it reaches no server on
+  your computer either (localhost: a database, a dev server), and on Linux
+  cannot look names up through the system's resolver (systemd-resolved,
+  nscd, avahi), which would carry data out in DNS queries;
 - on Linux, cannot reach your desktop session's sockets in
   `/run/user/UID` and X11's (the D-Bus session bus, through which
   `systemd-run --user` would run anything outside the sandbox, the
@@ -271,11 +284,13 @@ command:
   sockets in the sandbox** is on. On macOS only their variables
   (`SSH_AUTH_SOCK` and the like) are unset.
 
-The same lists hold for the agent's own read_file, edit_file and
-write_file. When the sandbox stops a command, the agent may run it again
+The same lists hold for the agent's own read_file, search, edit_file and
+write_file, also with the sandbox off or missing (like `denied_commands`;
+the switch says where commands run, and an empty list lifts one). When the sandbox stops a command, the agent may run it again
 outside it, which always asks, and says so. Settings → Coding Agents →
 Sandbox turns it on and off and has the switches; the lists are in
-`settings.toml`, after Claude Code's sandbox settings:
+`settings.toml`, after Claude Code's sandbox settings. A change applies
+from the next prompt, also to conversations already open:
 
 ```toml
 [sandbox]
@@ -287,7 +302,7 @@ denied_commands = ["ssh", "scp", "git push"]   # permissions.deny Bash(…): nev
 network = true
 allowed_domains = ["github.com", "*.github.com", "registry.npmjs.org"]  # allowedDomains; empty: any
 allow_session_sockets = false   # D-Bus, ssh-agent, Wayland… reachable from commands
-allow_write = ["~/.cache", "~/.cargo/registry", "~/.npm"]  # besides the project and /tmp
+allow_write = ["~/.cache/", "~/.cargo/registry/", "~/.npm/", "~/.npmrc"]  # besides the project and /tmp
 deny_read = ["~/.ssh", "~/.aws", "~/.gnupg"]
 deny_write = [".devixar", ".git/hooks", ".git/config"]    # in the project unless ~/ or absolute
 ```
@@ -314,8 +329,16 @@ them, and the model hears the list from the start. An entry is a program
 (a Makefile, `git` reaching a server over ssh) is not seen; there the
 sandbox is what holds, which hides `~/.ssh` and ssh-agent.
 
-A protected path the project does not have yet is kept from the agent's
-own edits, but a command could still create it.
+`excluded_commands` (Settings → Coding Agents → Sandbox → **Excluded
+commands**, docker and podman unless changed) always run outside the
+sandbox, and ask first even with `auto_allow`: programs that need what the
+sandbox takes away, such as their sockets. Only the program a command
+starts with counts (`VAR=value` in front is skipped): `echo $(docker ps)`
+runs in the sandbox. An empty list runs everything in it.
+
+A protected path the project does not have yet cannot be created either:
+on Linux an empty read-only folder holds its place while a command runs,
+unless its parent folder is missing too (`.git/hooks` with no `.git`).
 
 ### In a terminal tab
 

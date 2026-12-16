@@ -85,6 +85,7 @@ network = true
 allowed_domains = []      # with network: only these hosts, such as "github.com", "*.npmjs.org"
 allow_session_sockets = false   # D-Bus, ssh-agent, Wayland… reachable from commands
 denied_commands = []      # never run, sandbox or not, such as "ssh", "git push"
+allow_write = ["~/.cache/", "~/.cargo/registry/", "~/.npm/"]   # besides the project and /tmp, and more caches; `/`: a folder, made when missing
 
 [docs]
 auto_update = true

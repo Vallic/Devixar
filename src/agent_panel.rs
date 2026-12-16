@@ -1145,7 +1145,7 @@ impl AgentPanel {
                         .border_color(theme.border)
                         .text_sm()
                         .whitespace_normal()
-                        .child(text.clone()),
+                        .child(shown_prompt(text)),
                 )
                 .into_any_element(),
             Entry::Agent(state) => row.child(TextView::new(state).text_sm()).into_any_element(),
@@ -1591,8 +1591,19 @@ impl AgentPanel {
                         .map_or(current.clone(), |c| c.name.clone());
                     let icon = setting_icon(option.category.as_deref());
                     let label = match icon {
-                        Some(_) => value,
+                        Some(_) => value.clone(),
                         None => format!("{}: {value}", option.name),
+                    };
+                    // A long value (a model's full name) is cut, so Send
+                    // keeps its place; the tooltip has it whole.
+                    let (label, tooltip) = if label.chars().count() > CHOICE_CHARS {
+                        let cut: String = label.chars().take(CHOICE_CHARS - 1).collect();
+                        (
+                            format!("{}…", cut.trim_end()),
+                            format!("{}: {value}", option.name),
+                        )
+                    } else {
+                        (label, option.name.clone())
                     };
                     let (id, choices, this) =
                         (option.id.clone(), option.options.clone(), this.clone());
@@ -1601,7 +1612,7 @@ impl AgentPanel {
                             format!("agent-config-{}", option.id).into(),
                             icon,
                             label,
-                            option.name.clone(),
+                            tooltip,
                         )
                         .dropdown_menu(move |menu, _, _| {
                             choices.iter().fold(menu, |menu, choice| {
@@ -1969,5 +1980,49 @@ impl Render for AgentPanel {
                             ),
                     ),
             )
+    }
+}
+
+/// The most characters a choice under the input shows.
+const CHOICE_CHARS: usize = 24;
+
+/// A prompt as the user wrote it: agents replaying a conversation (Kimi)
+/// send it with the notes they added for their model, in
+/// `<system-reminder>` blocks, which their own windows leave out too.
+fn shown_prompt(text: &str) -> String {
+    const OPEN: &str = "<system-reminder>";
+    const CLOSE: &str = "</system-reminder>";
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(OPEN) {
+        out.push_str(&rest[..start]);
+        match rest[start..].find(CLOSE) {
+            Some(end) => rest = &rest[start + end + CLOSE.len()..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shown_prompt;
+
+    #[test]
+    fn replayed_prompts_leave_out_the_agents_notes() {
+        assert_eq!(
+            shown_prompt("Look at CHANGELOG.md<system-reminder>\nToday is …\n</system-reminder>"),
+            "Look at CHANGELOG.md"
+        );
+        assert_eq!(
+            shown_prompt("a <system-reminder>x</system-reminder> b"),
+            "a  b"
+        );
+        assert_eq!(shown_prompt("cut <system-reminder>x"), "cut");
+        assert_eq!(shown_prompt("plain"), "plain");
     }
 }

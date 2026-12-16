@@ -924,12 +924,12 @@ fn sandbox_section(missing: Option<&str>) -> SettingGroup {
     let about = match missing {
         None => "Devixar Agent's commands can write only to the project, the temporary folder and package \
                    caches, and cannot read ~/.ssh, ~/.aws and other secrets; the project's .devixar, .git/hooks \
-                   and .git/config stay read-only, also for the agent's own edits. The lists are in settings.toml \
-                   under [sandbox]."
+                   and .git/config stay read-only. Off: commands run as they are, asking first; Hidden files \
+                   and Protected files still hold for the agent's own reads and edits."
             .to_string(),
         Some(why) => format!(
-            "Not available here: {why}. Commands run as they are, asking first; the lists of settings.toml's \
-             [sandbox] still keep the agent's own reads and edits away from secrets and protected files."
+            "Not available here: {why}. Commands run as they are, asking first; Hidden files and Protected \
+             files still hold for the agent's own reads and edits."
         ),
     };
     section("Sandbox")
@@ -939,8 +939,49 @@ fn sandbox_section(missing: Option<&str>) -> SettingGroup {
                 .description("In Ask mode, the sandbox stands in for the question. Commands outside it still ask."),
         )
         .item(
+            SettingItem::new(
+                "Writable folders",
+                list_input("sandbox.allow_write", |s| &s.sandbox.allow_write, false),
+            )
+            .layout(Axis::Vertical)
+            .description(
+                "Where sandboxed commands may write besides the project and the temporary folder: \
+                 package managers' caches. ~ is your home folder. An entry ending in / is a folder, \
+                 made when missing if its parent is there; one without it may be a file. Commas \
+                 between them.",
+            ),
+        )
+        .item(
+            SettingItem::new(
+                "Hidden files",
+                list_input("sandbox.deny_read", |s| &s.sandbox.deny_read, false),
+            )
+            .layout(Axis::Vertical)
+            .description(
+                "Files and folders that commands, the agent's read_file and its search cannot read: \
+                 keys, tokens and other secrets. ~ is your home folder; in the project unless they \
+                 start with ~/ or /. Commas between them.",
+            ),
+        )
+        .item(
+            SettingItem::new(
+                "Protected files",
+                list_input("sandbox.deny_write", |s| &s.sandbox.deny_write, false),
+            )
+            .layout(Axis::Vertical)
+            .description(
+                "Files and folders that stay read-only, for commands and the agent's own edits: ones \
+                 that could make Devixar, Git or another editor run something later. In the project, \
+                 unless they start with ~/ or /. One not there yet cannot be made either. Commas \
+                 between them.",
+            ),
+        )
+        .item(
             switch("Network in the sandbox", "sandbox.network", |s| s.sandbox.network)
-                .description("Off: commands reach no network, so nothing they run can send the project anywhere."),
+                .description(
+                    "Off: commands reach no network, not even servers on this computer (localhost), \
+                     nor look names up, so nothing they run can send the project anywhere.",
+                ),
         )
         .item(
             SettingItem::new(
@@ -966,6 +1007,18 @@ fn sandbox_section(missing: Option<&str>) -> SettingGroup {
             ),
         )
         .item(
+            SettingItem::new(
+                "Excluded commands",
+                list_input("sandbox.excluded_commands", |s| &s.sandbox.excluded_commands, true),
+            )
+            .layout(Axis::Vertical)
+            .description(
+                "Programs that always run outside the sandbox, asking first: ones that need what it \
+                 takes away, such as docker's and podman's sockets. The program the command \
+                 starts with counts, not the words after it. Commas or spaces between them.",
+            ),
+        )
+        .item(
             switch(
                 "Session sockets in the sandbox",
                 "sandbox.allow_session_sockets",
@@ -985,7 +1038,7 @@ fn sandbox_section(missing: Option<&str>) -> SettingGroup {
             )
             .description(
                 "When the sandbox stops a command, the agent may run it again outside, after asking. \
-                 Off: never outside, except the programs of excluded_commands (docker, podman), which always ask.",
+                 Off: never outside, except Excluded commands, which always ask.",
             ),
         )
 }
