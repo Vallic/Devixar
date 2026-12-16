@@ -8,6 +8,9 @@
 //! - Gemini CLI: `~/.gemini/tmp/<project>/chats/session-*.json`, the project
 //!   named in `.project_root`
 //! - Kimi Code: `~/.kimi-code/sessions/*/session_*/state.json`
+//! - Devixar Agent: `~/.local/share/devixar/agent-sessions/<project>/*.jsonl`
+//!   ([`crate::builtin_agent::store`]), resumed with `devixar --chat
+//!   PROVIDER --resume ID`
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
@@ -46,6 +49,7 @@ pub fn sessions(root: &Path) -> Vec<Session> {
     all.extend(codex(root, &home));
     all.extend(gemini(root, &home));
     all.extend(kimi(root, &home));
+    all.extend(devixar(&crate::builtin_agent::store::dir(), root));
     all.sort_by_key(|s| std::cmp::Reverse(s.updated));
     all.truncate(MAX_SESSIONS);
     all
@@ -100,6 +104,30 @@ fn claude(root: &Path, home: &Path) -> Vec<Session> {
                 title,
                 updated,
             })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------- Devixar Agent
+
+fn devixar(base: &Path, root: &Path) -> Vec<Session> {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    crate::builtin_agent::store::list(base, &root)
+        .into_iter()
+        .map(|saved| Session {
+            agent: "Devixar Agent",
+            command: format!(
+                "{} {} {}",
+                crate::agents::chat_command(&saved.provider),
+                crate::builtin_agent::RESUME_ARG,
+                saved.id
+            ),
+            title: if saved.title.is_empty() {
+                saved.id.clone()
+            } else {
+                saved.title
+            },
+            updated: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(saved.updated),
         })
         .collect()
 }
@@ -515,7 +543,7 @@ impl Render for AgentSessionsPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{claude, claude_folder, first_prompt, kimi};
+    use super::{claude, claude_folder, devixar, first_prompt, kimi};
     use std::path::Path;
 
     /// `DEVIXAR_SESSIONS_ROOT=/a/project cargo test -- --ignored sessions_here`
@@ -530,6 +558,41 @@ mod tests {
             *counts.entry(session.agent).or_insert(0) += 1;
         }
         println!("{counts:?}");
+    }
+
+    #[test]
+    fn devixar_agent_sessions_resume_in_a_chat() {
+        let base =
+            std::env::temp_dir().join(format!("devixar-sessions-list-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&base);
+        let root = std::env::temp_dir();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let header = crate::builtin_agent::store::Header {
+            version: 1,
+            id: "20261216-010101-abcd".into(),
+            root: root.clone(),
+            provider: "My Ollama".into(),
+            title: "Fix the build".into(),
+            updated: 1_797_379_200,
+            ..Default::default()
+        };
+        crate::builtin_agent::store::save(
+            &base,
+            &header,
+            &[serde_json::json!({"role": "user", "content": "x"})],
+        )
+        .unwrap();
+        let found = devixar(&base, &root);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "Fix the build");
+        assert!(
+            found[0]
+                .command
+                .ends_with("--chat 'My Ollama' --resume 20261216-010101-abcd"),
+            "{}",
+            found[0].command
+        );
+        _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

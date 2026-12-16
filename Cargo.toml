@@ -1,6 +1,6 @@
 [package]
 name = "devixar"
-version = "0.2.6"
+version = "0.3.0"
 edition = "2024"
 description = "A fast, native code editor: project tree, code editor, multi-tab terminal, structure view, debugger, LSP and offline docs."
 license = "GPL-3.0-or-later"
@@ -107,6 +107,8 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 # settings. Both are in the build already, through GPUI's SVG renderer.
 fontdb = "0.24"
 ttf-parser = "0.25"
+crossterm = "0.29"
+unicode-width = "0.2"
 
 
 [build-dependencies]

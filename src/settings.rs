@@ -168,6 +168,12 @@ pub struct Settings {
     /// base_url, the key in api_key_env or api_key_command, and model.
     /// Ollama, local and in ollama_hosts, is offered without this.
     pub ai_providers: Vec<crate::ai_providers::AiProvider>,
+    /// MCP servers (Model Context Protocol) such as the memory server: passed to the
+    /// Agent tool window's agents in session/new, and started by
+    /// Devixar's own agent for their tools.
+    pub mcp_servers: Vec<crate::mcp::ServerDef>,
+    /// The sandbox Devixar Agent's commands run in ([`crate::sandbox`]).
+    pub sandbox: crate::sandbox::SandboxSettings,
     /// Look for a new Devixar release at startup and twice a day.
     pub check_for_updates: bool,
 }
@@ -236,6 +242,8 @@ impl Default for Settings {
             gemini_cli_ide: true,
             ollama_hosts: Vec::new(),
             ai_providers: Vec::new(),
+            mcp_servers: Vec::new(),
+            sandbox: Default::default(),
             check_for_updates: true,
         }
     }

@@ -550,6 +550,25 @@ impl Initialized {
 pub struct AgentCapabilities {
     pub load_session: bool,
     pub prompt_capabilities: PromptCapabilities,
+    pub session_capabilities: SessionCapabilities,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SessionCapabilities {
+    /// Present when the agent answers `session/list`.
+    pub list: Option<Value>,
+}
+
+/// An earlier session, from `session/list`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SessionInfo {
+    pub session_id: String,
+    pub cwd: String,
+    pub title: Option<String>,
+    /// ISO 8601.
+    pub updated_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

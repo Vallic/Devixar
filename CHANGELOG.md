@@ -7,6 +7,75 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
+## [0.3.0] - 2026-12-16
+
+### Added
+
+- Devixar Agent in a terminal tab: the terminal's + menu lists Devixar
+  Agent (NAME) for each AI provider, a chat in the project folder
+  (`devixar --chat NAME`) in the manner of Claude Code and Codex: a prompt
+  box with history and `/` commands, a spinner (Esc stops the turn),
+  Markdown answers, tool calls with their results, diffs and a menu for
+  each question, and the mode (Shift+Tab), model and context under the
+  prompt. `--yes` allows everything.
+- Devixar Agent saves its conversations, by project, in Devixar's data
+  folder (`agent-sessions/`), and resumes them: in the Agent tool window
+  from the button beside +, in Agent Sessions, and with `devixar --chat
+  NAME --continue` or `--resume ID`. Over ACP it answers `session/list`
+  and `session/load`, and the Agent tool window lists and loads earlier
+  conversations of any agent that does.
+- MCP servers: `[[mcp_servers]]` in settings.toml, such as
+  `npx -y @modelcontextprotocol/server-memory`. The Agent tool window
+  passes them to its agents, which start them and use their tools, Devixar
+  Agent included.
+- A sandbox for Devixar Agent's commands (bubblewrap on Linux, sandbox-exec
+  on macOS), with settings after Claude Code's: commands write only to the
+  project, the temporary folder and package caches, cannot read `~/.ssh`
+  and other secrets nor change `.devixar` and `.git/hooks`, and the
+  network can be turned off or kept to `allowed_domains` (through a
+  filtering proxy, HTTP and SOCKS5), and on Linux the desktop session's
+  sockets (D-Bus, ssh-agent, the keyring) stay out of reach unless
+  `allow_session_sockets`. It can stand in for asking; leaving it asks.
+  `denied_commands` are never run, sandbox or not, wherever they appear in
+  the command line (`ssh`, `git push`).
+  Settings → Coding Agents → Sandbox (Writable folders, Hidden files,
+  Protected files and Excluded commands too), and
+  `[sandbox]` in settings.toml; a
+  change applies from the next prompt, also to conversations open.
+
+### Fixed
+
+- The start screen's shortcuts no longer spill over the title bar when the
+  editor area is short.
+- Agent tool window: a long model name (OpenCode's) no longer runs under
+  Send; it is cut, and its tooltip has it whole. Devixar Agent's searches
+  show what they found, and a command the sandbox stopped says so in a
+  line, not in the note meant for the model.
+- Stopping Devixar Agent takes effect at once, also while the model is
+  still reading a long prompt.
+- Always Allow for a command in the sandbox no longer lets Devixar Agent
+  run the same command outside it without asking.
+- A resumed Devixar Agent conversation shows each tool call with its own
+  result, also when the model's server reuses call ids in every turn.
+- The terminal chat no longer shows a command refused in Plan mode as one
+  in `denied_commands`; the Agent window now says why a command was not
+  run in Plan mode or outside the sandbox.
+- In the Linux sandbox without network (or with `allowed_domains`),
+  commands can no longer look names up through systemd-resolved, the
+  system bus, nscd or avahi, which carried queries, and data in them, out
+  of it.
+- In the Linux sandbox, a protected path not there yet (`.devixar` in a
+  project without one) can no longer be made by a command, such as a
+  `.devixar/tasks.toml` that Devixar would run later.
+- Devixar Agent's search leaves out the files of the sandbox's
+  `deny_read`, as read_file did; before, it showed their matching lines.
+- In the Linux sandbox, a file in `allow_write` is writable (only folders
+  were), and a cache folder not made yet (`~/.npm/` before the first
+  `npm install`) is made, so the first install no longer fails.
+- Starting Devixar just as another one quits makes the new one the one that
+  runs, so later starts hand their files to it; before, it ran on its own
+  after a five-second wait.
+
 ## [0.2.6] - 2026-12-15
 
 ### Added
@@ -847,7 +916,8 @@ The first release.
   app or the terminal, before tasks and git operations, and on closing a
   tab; it never overwrites a file changed on disk.
 
-[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.2.6...HEAD
+[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Vallic/Devixar/releases/tag/v0.3.0
 [0.2.6]: https://github.com/Vallic/Devixar/releases/tag/v0.2.6
 [0.2.5]: https://github.com/Vallic/Devixar/releases/tag/v0.2.5
 [0.2.4]: https://github.com/Vallic/Devixar/releases/tag/v0.2.4

@@ -292,6 +292,8 @@ struct Probed {
     syntax_themes: Vec<(SharedString, SharedString)>,
     agents: Vec<crate::agents::KnownStatus>,
     ollama: bool,
+    /// Why Devixar Agent's sandbox cannot be had here; None: it can.
+    sandbox_missing: Option<String>,
     /// The Debugger page's note on the Go debugger.
     dlv: String,
     /// Other editors to import from: name, whether it is a JetBrains IDE,
@@ -327,6 +329,7 @@ impl Probed {
                 .collect(),
             agents: crate::agents::known_statuses(),
             ollama: crate::languages::which("ollama").is_some(),
+            sandbox_missing: crate::sandbox::availability().err(),
             dlv: crate::debugger::find_dlv(Settings::global(cx))
                 .map(|p| format!("In use: {}.", crate::projects::tilde(&p)))
                 .unwrap_or_else(|| {
@@ -887,6 +890,7 @@ fn agents_page(
             ),
         )
         .group(section("Devixar Agent").item(ai_providers_item()))
+        .group(sandbox_section(probed.sandbox_missing.as_deref()))
         .group(
             section("Ollama")
                 .item(
@@ -903,6 +907,179 @@ fn agents_page(
                 .item(ollama_hosts_item(ollama)),
         )
         .group(section("Found on this computer").items(found))
+}
+
+/// The sandbox Devixar Agent's commands run in: on or off, asking or not,
+/// network, leaving it. Its lists are in settings.toml.
+fn sandbox_section(missing: Option<&str>) -> SettingGroup {
+    let switch = |title: &'static str, key: &'static str, get: fn(&Settings) -> bool| {
+        SettingItem::new(
+            title,
+            SettingField::switch(
+                move |cx| get(Settings::global(cx)),
+                move |value, cx| save(key, value, cx),
+            ),
+        )
+    };
+    let about = match missing {
+        None => "Devixar Agent's commands can write only to the project, the temporary folder and package \
+                   caches, and cannot read ~/.ssh, ~/.aws and other secrets; the project's .devixar, .git/hooks \
+                   and .git/config stay read-only. Off: commands run as they are, asking first; Hidden files \
+                   and Protected files still hold for the agent's own reads and edits."
+            .to_string(),
+        Some(why) => format!(
+            "Not available here: {why}. Commands run as they are, asking first; Hidden files and Protected \
+             files still hold for the agent's own reads and edits."
+        ),
+    };
+    section("Sandbox")
+        .item(switch("Run commands in a sandbox", "sandbox.enabled", |s| s.sandbox.enabled).description(about))
+        .item(
+            switch("Run sandboxed commands without asking", "sandbox.auto_allow", |s| s.sandbox.auto_allow)
+                .description("In Ask mode, the sandbox stands in for the question. Commands outside it still ask."),
+        )
+        .item(
+            SettingItem::new(
+                "Writable folders",
+                list_input("sandbox.allow_write", |s| &s.sandbox.allow_write, false),
+            )
+            .layout(Axis::Vertical)
+            .description(
+                "Where sandboxed commands may write besides the project and the temporary folder: \
+                 package managers' caches. ~ is your home folder. An entry ending in / is a folder, \
+                 made when missing if its parent is there; one without it may be a file. Commas \
+                 between them.",
+            ),
+        )
+        .item(
+            SettingItem::new(
+                "Hidden files",
+                list_input("sandbox.deny_read", |s| &s.sandbox.deny_read, false),
+            )
+            .layout(Axis::Vertical)
+            .description(
+                "Files and folders that commands, the agent's read_file and its search cannot read: \
+                 keys, tokens and other secrets. ~ is your home folder; in the project unless they \
+                 start with ~/ or /. Commas between them.",
+            ),
+        )
+        .item(
+            SettingItem::new(
+                "Protected files",
+                list_input("sandbox.deny_write", |s| &s.sandbox.deny_write, false),
+            )
+            .layout(Axis::Vertical)
+            .description(
+                "Files and folders that stay read-only, for commands and the agent's own edits: ones \
+                 that could make Devixar, Git or another editor run something later. In the project, \
+                 unless they start with ~/ or /. One not there yet cannot be made either. Commas \
+                 between them.",
+            ),
+        )
+        .item(
+            switch("Network in the sandbox", "sandbox.network", |s| s.sandbox.network)
+                .description(
+                    "Off: commands reach no network, not even servers on this computer (localhost), \
+                     nor look names up, so nothing they run can send the project anywhere.",
+                ),
+        )
+        .item(
+            SettingItem::new(
+                "Allowed domains",
+                list_input("sandbox.allowed_domains", |s| &s.sandbox.allowed_domains, true),
+            )
+            .layout(Axis::Vertical)
+            .description(
+                "With network on, the only hosts sandboxed commands reach, through Devixar's proxy: github.com \
+                 is that host, *.npmjs.org its subdomains. Commas between them; empty: any host.",
+            ),
+        )
+        .item(
+            SettingItem::new(
+                "Denied commands",
+                list_input("sandbox.denied_commands", |s| &s.sandbox.denied_commands, false),
+            )
+            .layout(Axis::Vertical)
+            .description(
+                "Never run, in the sandbox or outside it, also with the sandbox off: a program (ssh), or a \
+                 program and words after it (git push). Commas between them. Found anywhere in the command \
+                 line, after sudo or env, and in sh -c; a script that runs one itself is not seen.",
+            ),
+        )
+        .item(
+            SettingItem::new(
+                "Excluded commands",
+                list_input("sandbox.excluded_commands", |s| &s.sandbox.excluded_commands, true),
+            )
+            .layout(Axis::Vertical)
+            .description(
+                "Programs that always run outside the sandbox, asking first: ones that need what it \
+                 takes away, such as docker's and podman's sockets. The program the command \
+                 starts with counts, not the words after it. Commas or spaces between them.",
+            ),
+        )
+        .item(
+            switch(
+                "Session sockets in the sandbox",
+                "sandbox.allow_session_sockets",
+                |s| s.sandbox.allow_session_sockets,
+            )
+            .description(
+                "On: commands reach your desktop session's sockets: ssh-agent, gpg-agent, Wayland and \
+                 X11, podman, and the D-Bus session bus, through which a program can start anything \
+                 outside the sandbox. Off: they see none of them.",
+            ),
+        )
+        .item(
+            switch(
+                "Let the agent ask to run a command outside the sandbox",
+                "sandbox.allow_unsandboxed",
+                |s| s.sandbox.allow_unsandboxed,
+            )
+            .description(
+                "When the sandbox stops a command, the agent may run it again outside, after asking. \
+                 Off: never outside, except Excluded commands, which always ask.",
+            ),
+        )
+}
+
+/// A list of settings.toml typed as text, commas between its entries (and
+/// spaces, with `spaces`). The field shows what it gets, so the text typed
+/// is kept while it still says the saved list: otherwise a comma just
+/// typed would vanish, as the list has no trace of it.
+fn list_input(
+    key: &'static str,
+    get: fn(&Settings) -> &Vec<String>,
+    spaces: bool,
+) -> SettingField<SharedString> {
+    thread_local! {
+        static TYPED: RefCell<std::collections::HashMap<&'static str, String>> = RefCell::default();
+    }
+    let parse = move |text: &str| -> Vec<String> {
+        text.split(|c: char| c == ',' || (spaces && c.is_whitespace()))
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(String::from)
+            .collect()
+    };
+    SettingField::input(
+        move |cx| {
+            let saved = get(Settings::global(cx));
+            let typed = TYPED.with(|t| t.borrow().get(key).cloned());
+            match typed {
+                Some(text) if parse(&text) == *saved => text.into(),
+                _ => saved.join(", ").into(),
+            }
+        },
+        move |value, cx| {
+            TYPED.with(|t| t.borrow_mut().insert(key, value.to_string()));
+            let list = parse(&value);
+            if list != *get(Settings::global(cx)) {
+                save(key, list.iter().collect::<toml_edit::Array>(), cx);
+            }
+        },
+    )
+    .default_value("")
 }
 
 /// Devixar's own agent: the model services it can use, with Remove, and

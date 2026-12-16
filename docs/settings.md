@@ -56,6 +56,7 @@ claude_code_ide = true    # Claude Code's edits as diffs in the editor, see ai-a
 gemini_cli_ide = true     # Gemini CLI's edits as diffs in the editor, see ai-agents.md
 ollama_hosts = []         # Ollama on other computers, see ai-agents.md
 ai_providers = []         # model services for Devixar Agent, see ai-agents.md
+mcp_servers = []          # MCP servers for the Agent tool window's agents, see ai-agents.md
 
 [agents]                  # your own coding agents, see ai-agents.md
 "Aider (local)" = "aider --model ollama_chat/qwen3"
@@ -76,6 +77,15 @@ insert_final_newline = true
 
 [code_style.php]
 preset = "drupal"         # phpcbf with Drupal's rules, 2 spaces, 80 columns
+
+[sandbox]                 # Devixar Agent's commands, see ai-agents.md
+enabled = true
+auto_allow = false
+network = true
+allowed_domains = []      # with network: only these hosts, such as "github.com", "*.npmjs.org"
+allow_session_sockets = false   # D-Bus, ssh-agent, Wayland… reachable from commands
+denied_commands = []      # never run, sandbox or not, such as "ssh", "git push"
+allow_write = ["~/.cache/", "~/.cargo/registry/", "~/.npm/"]   # besides the project and /tmp, and more caches; `/`: a folder, made when missing
 
 [docs]
 auto_update = true

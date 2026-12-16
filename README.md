@@ -22,7 +22,8 @@ the editor reloads them as they change.
   types, from PHP, TypeScript, Python, Go and Rust to Dockerfile and nginx.
 - **Language servers**, started on demand: completion, hover docs, go to
   definition, find usages, rename, quick fixes and refactorings
-  (Alt+Enter), diagnostics and formatting.
+  (Alt+Enter), diagnostics and formatting. `devixar --install-script`
+  writes a script that installs them all.
 - **Schemas** for YAML and JSON from SchemaStore: Drupal services and
   routing, Symfony config, composer.json, GitHub workflows, DDEV and more.
 - **Fast search**: Go to File, Recent Files, a Search tool window and Find
@@ -60,20 +61,28 @@ the editor reloads them as they change.
 - **Terminal tabs** with the kitty keyboard protocol, so Shift+Enter is a
   new line in Claude Code. Links open with a click: web addresses in
   the browser, `file:line` in the editor.
-- **Coding agents**: Claude Code, Codex, Gemini CLI and others found on
-  your computer, and Ollama models, start in a terminal tab from
+- **Coding agents**: Claude Code, Codex, Gemini CLI, Lumo Code and others
+  found on your computer, and Ollama models, start in a terminal tab from
   Ctrl+Shift+T. Agent Sessions resumes earlier ones.
 - **Agents in the editor**: Claude Code and Gemini CLI started in its
   terminal see the open files and the selection, and each edit they want
   shows as a diff with Accept and Reject.
-- **Agent tool window**: Claude Code, Codex, Gemini CLI, Antigravity and
-  other agents that speak the Agent Client Protocol, as a conversation
-  beside the editor, reading and writing files through it.
+- **Agent tool window**: Claude Code, Codex, Gemini CLI, Antigravity, Lumo
+  Code and other agents that speak the Agent Client Protocol, as a
+  conversation beside the editor, reading and writing files through it,
+  with your MCP servers and earlier conversations to go back to.
+- **Devixar Agent**: Devixar's own coding agent for Ollama or any
+  OpenAI-compatible API, in the Agent tool window or a terminal tab. Its
+  commands run in a sandbox, kept to the project and away from your
+  secrets; its conversations are saved and resumed.
 - **Themes and zoom**: light and dark, following the desktop, color schemes
   such as One, GitHub, Gruvbox and Tokyo Night, your own themes, and the
   whole window zooms with Ctrl+= and Ctrl+-.
 - **Familiar shortcuts**: the JetBrains IDE keymap by default, all of them
   on F1, and everything reachable without a mouse.
+- **Setup on the first start**: import, theme, font size and keymap, the
+  languages you use with their servers and documentation, and your coding
+  agents and AI models, each step skippable.
 - **Import** from JetBrains IDEs and VS Code: their projects, settings, code
   style and shortcuts, each part and each project yours to pick.
 - **Extensions**, installed from a git URL in Settings: languages,
@@ -134,6 +143,9 @@ support it is to use one of Vallic's products:
   iOS, with an end-to-end encrypted vault.
 - [Photos.sh](https://photos.sh): image tools for product photos in
   e-commerce.
+- [VersionLock](https://versionlock.com): dependency health for agencies:
+  checks what every client site runs, from composer.lock to PHP and the
+  database, against security advisories, new releases and end-of-life dates.
 
 Reporting bugs and sending pull requests helps too: see
 [Contributing](CONTRIBUTING.md).
@@ -143,5 +155,5 @@ Reporting bugs and sending pull requests helps too: see
 Devixar is licensed under GPL-3.0-or-later; see [LICENSE](LICENSE). Bundled
 third-party parts keep their own licenses: the highlight queries in
 `assets/grammars` are MIT. The Vallic Cloud,
-MorphGate and Photos.sh logos in `site/static/logos` are their owners'
-trademarks, not covered by the GPL.
+MorphGate, Photos.sh and VersionLock logos in `site/static/logos` are their
+owners' trademarks, not covered by the GPL.
