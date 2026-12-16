@@ -900,6 +900,8 @@ mod tests {
         assert!(!sandbox.excluded("echo docker"));
     }
 
+    /// macOS's profile, with its paths: Unix ones.
+    #[cfg(unix)]
     #[test]
     fn the_profile_names_what_it_allows() {
         let sandbox = Sandbox {
