@@ -3937,19 +3937,29 @@ impl EditorPane {
                 .child(div().text_color(theme.muted_foreground).child(label))
                 .child(Kbd::label(crate::shortcuts::key(command, cx)))
         };
+        // Centered between two spacers, not by justify_center: with too
+        // little room the spacers shrink to nothing and the list starts at
+        // the pane's top, clipped below, where centering spilled it over
+        // the title bar.
         v_flex()
             .size_full()
             .items_center()
-            .justify_center()
-            .gap_2()
-            .text_sm()
-            .child(row("Go to File", "go-to-file"))
-            .child(row("Recent Files", "recent-files"))
-            .child(row("Find in Files", "find-in-files"))
-            .child(row("Find Action", "find-action"))
-            .child(row("Run Task", "run-task"))
-            .child(row("Terminal", "toggle-terminal"))
-            .child(row("Documentation", "toggle-docs"))
+            .overflow_hidden()
+            .child(div().flex_1())
+            .child(
+                v_flex()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .text_sm()
+                    .child(row("Go to File", "go-to-file"))
+                    .child(row("Recent Files", "recent-files"))
+                    .child(row("Find in Files", "find-in-files"))
+                    .child(row("Find Action", "find-action"))
+                    .child(row("Run Task", "run-task"))
+                    .child(row("Terminal", "toggle-terminal"))
+                    .child(row("Documentation", "toggle-docs")),
+            )
+            .child(div().flex_1())
     }
 }
 

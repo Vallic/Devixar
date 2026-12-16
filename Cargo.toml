@@ -107,6 +107,8 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 # settings. Both are in the build already, through GPUI's SVG renderer.
 fontdb = "0.24"
 ttf-parser = "0.25"
+crossterm = "0.29"
+unicode-width = "0.2"
 
 
 [build-dependencies]

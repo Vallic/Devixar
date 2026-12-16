@@ -1,16 +1,30 @@
-//! Devixar's own coding agent: `devixar --acp-agent NAME` speaks the Agent
-//! Client Protocol on its input and output, as the agents of
-//! [`crate::acp`] do, and works with a model of the provider NAME
-//! ([`crate::ai_providers`]): Hetzner's Inference API, OpenRouter, Ollama,
-//! any service with an OpenAI-compatible API. The Agent tool window starts
-//! it like any other agent, so asking before it acts, diffs over the editor,
-//! the model and mode under the input box and the context in use all work
-//! as they do there; any other editor that speaks ACP can start it too.
+//! Devixar's own coding agent, on two fronts:
+//!
+//! - `devixar --acp-agent NAME` speaks the Agent Client Protocol on its
+//!   input and output, as the agents of
+//!   [`crate::acp`] do, and works with a model of the provider NAME
+//!   ([`crate::ai_providers`]): Hetzner's Inference API, OpenRouter, Ollama,
+//!   any service with an OpenAI-compatible API. The Agent tool window starts
+//!   it like any other agent, so asking before it acts, diffs over the editor,
+//!   the model and mode under the input box and the context in use all work
+//!   as they do there; any other editor that speaks ACP can start it too.
+//! - `devixar --chat NAME [--yes]` is the same agent as a terminal chat:
+//!   type a prompt, watch it think, let it run the same tools, answer its
+//!   questions where they come up (all allowed with --yes). It chats about
+//!   the folder it is started in.
 //!
 //! The agent's tools: read_file, list_files and search to look; edit_file
 //! and write_file to change files, through the editor, which shows the
 //! change and asks first; run_command to run a shell command in the project
 //! folder, after asking. Files outside the project folder are refused.
+//!
+//! The `[[mcp_servers]]` of settings.toml (such as the memory server)
+//! are started with the session and their tools are offered to the model
+//! as `server__tool` ([`crate::mcp`]).
+//!
+//! Conversations are saved after each prompt, by project, in Devixar's
+//! data folder ([`store`]), and can be resumed: `session/list` and
+//! `session/load` over ACP, `--resume ID` and `--continue` in the chat.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Read as _, Write};
@@ -25,8 +39,24 @@ use serde_json::{Value, json};
 
 use crate::ai_providers::{self, AiProvider, Delta, ToolRequest};
 
-/// The argument that starts Devixar as this agent.
+mod chat;
+pub(crate) mod store;
+
+/// The argument that starts Devixar as this agent over ACP.
 pub const ARG: &str = "--acp-agent";
+/// The argument that starts it as a terminal chat.
+pub const CHAT_ARG: &str = "--chat";
+/// With [`CHAT_ARG`]: resume the saved conversation of this id.
+pub const RESUME_ARG: &str = "--resume";
+/// With [`CHAT_ARG`]: resume the project's latest conversation.
+pub const CONTINUE_ARG: &str = "--continue";
+
+/// Which saved conversation a chat resumes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Resume {
+    Id(String),
+    Latest,
+}
 
 /// How many model calls one prompt may take.
 const MAX_STEPS: usize = 60;
@@ -51,33 +81,75 @@ pub fn agent_name(provider: &str) -> String {
     format!("Devixar Agent ({provider})")
 }
 
-/// Runs the agent for the provider `name` until its input closes.
-pub fn run(name: &str) -> Result<()> {
+/// The provider `name` of settings.toml, as `--acp-agent` and `--chat`
+/// find it.
+fn provider_named(name: &str) -> Result<AiProvider> {
     let settings = crate::settings::Settings::load();
-    let provider = ai_providers::providers(&settings)
+    ai_providers::providers(&settings)
         .into_iter()
         .find(|p| p.name == name)
         .ok_or_else(|| {
             anyhow!("no AI provider named {name:?}: add it to settings.toml under [[ai_providers]]")
-        })?;
+        })
+}
+
+/// Runs the ACP agent for the provider `name` until its input closes.
+pub fn run(name: &str) -> Result<()> {
+    let provider = provider_named(name)?;
     serve(
         provider,
+        Some(crate::settings::Settings::load().sandbox),
+        Some(store::dir()),
         std::io::stdin().lock(),
         Box::new(std::io::stdout()),
     );
     Ok(())
 }
 
+/// The same agent as a terminal chat (`devixar --chat NAME [--yes]`),
+/// about the folder it is started in: see [`chat`] for the front. With
+/// `--yes` nothing is asked; with `resume` a saved conversation goes on.
+pub fn chat(name: &str, auto: bool, resume: Option<Resume>) -> Result<()> {
+    use std::io::IsTerminal as _;
+    let root = std::env::current_dir().context("the folder this was started in")?;
+    let settings = crate::settings::Settings::load();
+    let stdout = std::io::stdout().is_terminal();
+    let interactive = stdout && std::io::stdin().is_terminal();
+    chat::run(
+        provider_named(name)?,
+        root,
+        settings.mcp_servers,
+        Some(settings.sandbox),
+        Some(store::dir()),
+        resume,
+        Box::new(std::io::BufReader::new(std::io::stdin())),
+        Box::new(std::io::stdout()),
+        auto,
+        stdout,
+        interactive,
+    )
+}
+
 /// Speaks ACP over `input` and `output` until `input` ends.
-pub fn serve(provider: AiProvider, input: impl BufRead, output: Box<dyn Write + Send>) {
+pub fn serve(
+    provider: AiProvider,
+    sandbox: Option<crate::sandbox::SandboxSettings>,
+    store: Option<PathBuf>,
+    input: impl BufRead,
+    output: Box<dyn Write + Send>,
+) {
     let agent = Arc::new(Agent {
         provider,
+        sandbox,
         out: Mutex::new(output),
         next_id: AtomicI64::new(1),
         pending: Mutex::default(),
         sessions: Mutex::default(),
         fs: Mutex::default(),
         next_session: AtomicU64::new(1),
+        mcp: Mutex::new(None),
+        chat: None,
+        store,
     });
     for line in input.lines() {
         let Ok(line) = line else { break };
@@ -112,7 +184,29 @@ struct Agent {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     fs: Mutex<ClientFs>,
     next_session: AtomicU64,
+    /// The MCP servers last started, and what for: `session/new`'s
+    /// `mcpServers` over ACP, settings.toml's `[[mcp_servers]]` in the
+    /// chat. Sessions asking for the same ones share them.
+    mcp: Mutex<Option<StartedMcp>>,
+    /// `[sandbox]` of settings.toml: each session makes the sandbox for
+    /// its folder. None: no sandbox (tests).
+    sandbox: Option<crate::sandbox::SandboxSettings>,
+    /// The terminal chat front (`--chat`): updates are drawn there, and
+    /// permission questions answered there. None over ACP.
+    chat: Option<chat::ChatFront>,
+    /// Where conversations are saved ([`store::dir`]). None: not saved
+    /// (tests).
+    store: Option<PathBuf>,
 }
+
+/// MCP servers started: their defs, the project folder they were started
+/// for, and the running pool.
+type StartedMcp = (
+    Vec<crate::mcp::ServerDef>,
+    PathBuf,
+    Arc<crate::mcp::Pool>,
+    Vec<String>,
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -150,6 +244,20 @@ impl Mode {
             .map_or("ask", |m| m.1)
     }
 
+    /// The one after it, for the chat's Shift+Tab.
+    fn next(self) -> Mode {
+        let at = Self::ALL.iter().position(|m| m.0 == self).unwrap_or(0);
+        Self::ALL[(at + 1) % Self::ALL.len()].0
+    }
+
+    /// Its name, for the chat's /mode.
+    fn name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|m| m.0 == self)
+            .map_or("Ask", |m| m.2)
+    }
+
     fn from_id(id: &str) -> Option<Mode> {
         Self::ALL.iter().find(|m| m.1 == id).map(|m| m.0)
     }
@@ -162,10 +270,20 @@ struct Session {
     busy: AtomicBool,
     next_tool: AtomicU64,
     state: Mutex<State>,
+    /// The MCP servers of settings.toml, and how many of their tools the
+    /// model has: the pool guards the processes, this says what a session
+    /// (chat or ACP) sees. Another session may have started them already.
+    mcp: Arc<crate::mcp::Pool>,
+    /// The sandbox for its folder, when settings.toml has one on.
+    sandbox: Option<crate::sandbox::Sandbox>,
 }
 
 struct State {
     messages: Vec<Value>,
+    /// The first prompt, for the saved conversation's title.
+    title: String,
+    /// When it began, seconds since 1970.
+    created: u64,
     model: String,
     models: Vec<String>,
     mode: Mode,
@@ -220,6 +338,11 @@ impl Agent {
     }
 
     fn update(&self, session: &str, update: Value) {
+        if let Some(front) = &self.chat {
+            _ = session;
+            front.update(&update);
+            return;
+        }
         self.notify(
             "session/update",
             json!({ "sessionId": session, "update": update }),
@@ -277,6 +400,11 @@ impl Agent {
                 let agent = self.clone();
                 std::thread::spawn(move || agent.new_session(&id, &params));
             }
+            "session/load" => {
+                let agent = self.clone();
+                std::thread::spawn(move || agent.load_session(&id, &params));
+            }
+            "session/list" => self.list_sessions(&id, &params),
             "session/set_config_option" => self.set_config_option(&id, &params),
             "session/set_mode" => {
                 let mode = params.get("modeId").and_then(Value::as_str).unwrap_or("");
@@ -316,6 +444,36 @@ impl Agent {
         }
     }
 
+    /// The MCP servers `defs` for the project in `root`: started, or the
+    /// ones an earlier session started for the same. Ones that did not
+    /// start are said in the log, the stderr of an agent process: the
+    /// model works on without their tools.
+    fn mcp(&self, defs: &[crate::mcp::ServerDef], root: &Path) -> Arc<crate::mcp::Pool> {
+        let mut mcp = self.mcp.lock().unwrap();
+        if let Some((started, at, pool, _)) = mcp.as_ref()
+            && started == defs
+            && at == root
+        {
+            return pool.clone();
+        }
+        let (pool, notes) = crate::mcp::Pool::start(defs, root);
+        for note in &notes {
+            log::warn!("MCP server {note}");
+        }
+        *mcp = Some((defs.to_vec(), root.to_path_buf(), pool.clone(), notes));
+        pool
+    }
+
+    /// What went wrong starting the MCP servers last started.
+    fn mcp_notes(&self) -> Vec<String> {
+        self.mcp
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|m| m.3.clone())
+            .unwrap_or_default()
+    }
+
     fn session(&self, params: &Value) -> Option<Arc<Session>> {
         let id = params.get("sessionId").and_then(Value::as_str)?;
         self.sessions.lock().unwrap().get(id).cloned()
@@ -334,7 +492,8 @@ impl Agent {
             json!({
                 "protocolVersion": crate::acp::PROTOCOL_VERSION,
                 "agentCapabilities": {
-                    "loadSession": false,
+                    "loadSession": self.store.is_some(),
+                    "sessionCapabilities": if self.store.is_some() { json!({ "list": {} }) } else { json!({}) },
                     "promptCapabilities": { "image": false, "audio": false, "embeddedContext": true },
                 },
                 "agentInfo": {
@@ -352,37 +511,261 @@ impl Agent {
             self.respond_error(id, INVALID_PARAMS, "session/new needs cwd");
             return;
         };
+        let mcp: Vec<crate::mcp::ServerDef> = params
+            .get("mcpServers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(crate::mcp::ServerDef::from_acp)
+            .collect();
+        match self.make_session(root, &mcp, None) {
+            Ok((session_id, options, _)) => {
+                self.respond(
+                    id,
+                    json!({ "sessionId": session_id, "configOptions": options }),
+                );
+            }
+            Err((code, message)) => self.respond_error(id, code, message),
+        }
+    }
+
+    /// `session/load`: a saved conversation, its messages sent again as
+    /// updates, then the session's options.
+    fn load_session(&self, id: &Value, params: &Value) {
+        let (Some(root), Some(session_id)) = (
+            params.get("cwd").and_then(Value::as_str).map(PathBuf::from),
+            params.get("sessionId").and_then(Value::as_str),
+        ) else {
+            self.respond_error(id, INVALID_PARAMS, "session/load needs cwd and sessionId");
+            return;
+        };
+        let Some(base) = &self.store else {
+            self.respond_error(id, METHOD_NOT_FOUND, "sessions are not saved here");
+            return;
+        };
+        let saved = match store::load(base, &canonical(&root), session_id) {
+            Ok(saved) => saved,
+            Err(err) => return self.respond_error(id, INVALID_PARAMS, format!("{err:#}")),
+        };
+        let mcp: Vec<crate::mcp::ServerDef> = params
+            .get("mcpServers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(crate::mcp::ServerDef::from_acp)
+            .collect();
+        let messages = saved.1.clone();
+        match self.make_session(root, &mcp, Some(saved)) {
+            Ok((session_id, options, _)) => {
+                self.replay(&session_id, &messages);
+                self.respond(id, json!({ "configOptions": options }));
+            }
+            Err((code, message)) => self.respond_error(id, code, message),
+        }
+    }
+
+    /// `session/list`: the saved conversations of the project in `cwd`.
+    fn list_sessions(&self, id: &Value, params: &Value) {
+        let root = params.get("cwd").and_then(Value::as_str).map(PathBuf::from);
+        let sessions: Vec<Value> = match (&self.store, root) {
+            (Some(base), Some(root)) => store::list(base, &canonical(&root))
+                .into_iter()
+                .map(|h| {
+                    json!({
+                        "sessionId": h.id,
+                        "cwd": h.root,
+                        "title": h.title,
+                        "updatedAt": store::iso8601(h.updated),
+                        "_meta": { "devixar": { "provider": h.provider, "model": h.model } },
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.respond(id, json!({ "sessions": sessions }));
+    }
+
+    /// A saved conversation's messages, sent as the updates they were:
+    /// prompts, answers, and each tool call with its result.
+    fn replay(&self, session: &str, messages: &[Value]) {
+        let results: HashMap<&str, &str> = messages
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| Some((m["tool_call_id"].as_str()?, m["content"].as_str()?)))
+            .collect();
+        let chunk = |kind: &str, text: &str| {
+            self.update(
+                session,
+                json!({ "sessionUpdate": kind, "content": { "type": "text", "text": text } }),
+            );
+        };
+        for (n, message) in messages.iter().enumerate() {
+            let text = message["content"].as_str().unwrap_or("");
+            match message["role"].as_str() {
+                Some("user") => chunk("user_message_chunk", text),
+                Some("assistant") => {
+                    if !text.trim().is_empty() {
+                        chunk("agent_message_chunk", text);
+                    }
+                    for (k, call) in message["tool_calls"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                    {
+                        let name = call["function"]["name"].as_str().unwrap_or("");
+                        let args: Value = call["function"]["arguments"]
+                            .as_str()
+                            .and_then(|a| serde_json::from_str(a).ok())
+                            .unwrap_or(json!({}));
+                        let result = call["id"]
+                            .as_str()
+                            .and_then(|id| results.get(id))
+                            .copied()
+                            .unwrap_or("");
+                        let (kind, title) = replay_title(name, &args);
+                        let failed = result.starts_with("Error")
+                            || result.starts_with("Not run")
+                            || (kind == "execute" && !result.starts_with("Exit code 0"));
+                        if let Some(front) = &self.chat {
+                            front.tool_begin();
+                        }
+                        self.update(
+                            session,
+                            json!({
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": format!("r{n}-{k}"),
+                                "title": title,
+                                "kind": kind,
+                                "status": if failed { "failed" } else { "completed" },
+                                "rawInput": args,
+                                "content": [{ "type": "content", "content": { "type": "text", "text": clip(result, 8_000) } }],
+                            }),
+                        );
+                        if let Some(front) = &self.chat {
+                            front.tool_done(name, result);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Saves the session's conversation, once it has a prompt.
+    fn save(&self, session: &Session) {
+        let Some(base) = &self.store else {
+            return;
+        };
+        let state = session.state.lock().unwrap();
+        let messages: Vec<Value> = state
+            .messages
+            .iter()
+            .filter(|m| m["role"] != "system")
+            .cloned()
+            .collect();
+        if !messages.iter().any(|m| m["role"] == "user") {
+            return;
+        }
+        let header = store::Header {
+            version: 1,
+            id: session.id.clone(),
+            root: session.root.clone(),
+            provider: self.provider.name.clone(),
+            model: state.model.clone(),
+            mode: state.mode.id().to_string(),
+            title: state.title.clone(),
+            created: state.created,
+            updated: store::now(),
+        };
+        drop(state);
+        if let Err(err) = store::save(base, &header, &messages) {
+            log::warn!("saving the conversation: {err:#}");
+        }
+    }
+
+    /// A session started for the project in `root`, or `resumed` from a
+    /// saved conversation: its id for the client, the config options its
+    /// state says and the session itself, or why it could not start.
+    fn make_session(
+        &self,
+        root: PathBuf,
+        mcp: &[crate::mcp::ServerDef],
+        resumed: Option<(store::Header, Vec<Value>)>,
+    ) -> Result<(String, Value, Arc<Session>), (i64, String)> {
+        let root = canonical(&root);
         let models = match self.provider.list_models() {
             Ok(models) => models,
             Err(_) if !self.provider.model.is_empty() => Vec::new(),
             Err(err) => {
-                self.respond_error(
-                    id,
+                return Err((
                     INTERNAL_ERROR,
                     format!(
                         "{err:#}. Set `model` for {} in settings.toml to skip the list.",
                         self.provider.name
                     ),
-                );
-                return;
+                ));
             }
         };
-        let (model, models) = pick_model(&self.provider.model, models);
+        let wanted = match &resumed {
+            Some((header, _)) if !header.model.is_empty() => header.model.clone(),
+            _ => self.provider.model.clone(),
+        };
+        let (model, models) = pick_model(&wanted, models);
         if model.is_empty() {
-            self.respond_error(
-                id,
+            return Err((
                 INTERNAL_ERROR,
                 format!("{} lists no chat models.", self.provider.name),
-            );
-            return;
+            ));
         }
-        let number = self.next_session.fetch_add(1, Ordering::Relaxed);
-        let session_id = format!("devixar-{}-{number}", std::process::id());
+        self.next_session.fetch_add(1, Ordering::Relaxed);
+        let session_id = match &resumed {
+            Some((header, _)) => header.id.clone(),
+            None => store::new_id(),
+        };
+        let mcp = self.mcp(mcp, &root);
+        let sandbox = self
+            .sandbox
+            .as_ref()
+            .filter(|s| s.enabled)
+            .map(|s| crate::sandbox::Sandbox::new(s, &root));
+        let mut prompt = system_prompt(&root, mcp.tools(), sandbox.as_ref());
+        let denied: Vec<&str> = self
+            .sandbox
+            .iter()
+            .flat_map(|s| &s.denied_commands)
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .collect();
+        if !denied.is_empty() {
+            prompt.push_str(&format!(
+                "\n\nThe user does not allow these commands, in any form: {}. Do not run them, \
+                 nor anything that does the same for them.",
+                denied.join(", ")
+            ));
+        }
+        let mut messages = vec![json!({
+            "role": "system",
+            "content": prompt,
+        })];
+        let (title, created, mode) = match resumed {
+            Some((header, saved)) => {
+                messages.extend(saved.into_iter().filter(|m| m["role"] != "system"));
+                (
+                    header.title,
+                    header.created,
+                    Mode::from_id(&header.mode).unwrap_or(Mode::Ask),
+                )
+            }
+            None => (String::new(), store::now(), Mode::Ask),
+        };
         let state = State {
-            messages: vec![json!({ "role": "system", "content": system_prompt(&root) })],
+            messages,
+            title,
+            created,
             model,
             models,
-            mode: Mode::Ask,
+            mode,
             edits_allowed: false,
             commands_allowed: HashSet::new(),
             last_prompt_tokens: 0,
@@ -395,15 +778,14 @@ impl Agent {
             busy: AtomicBool::new(false),
             next_tool: AtomicU64::new(1),
             state: Mutex::new(state),
+            mcp,
+            sandbox,
         });
         self.sessions
             .lock()
             .unwrap()
-            .insert(session_id.clone(), session);
-        self.respond(
-            id,
-            json!({ "sessionId": session_id, "configOptions": options }),
-        );
+            .insert(session_id.clone(), session.clone());
+        Ok((session_id, options, session))
     }
 
     fn set_config_option(&self, id: &Value, params: &Value) {
@@ -436,17 +818,34 @@ impl Agent {
     // ------------------------------------------------------- the model
 
     /// One prompt: the model answers, runs tools, answers again, until it
-    /// answers without tools. Gives the ACP stop reason.
+    /// answers without tools. Gives the ACP stop reason. The conversation
+    /// is saved after it, however it ended.
     fn turn(&self, session: &Session, prompt: &[Value]) -> Result<&'static str> {
+        let stop = self.turn_steps(session, prompt);
+        self.save(session);
+        stop
+    }
+
+    fn turn_steps(&self, session: &Session, prompt: &[Value]) -> Result<&'static str> {
         session.cancelled.store(false, Ordering::SeqCst);
         let key = self.provider.key()?;
-        session
-            .state
-            .lock()
-            .unwrap()
-            .messages
-            .push(json!({ "role": "user", "content": prompt_text(prompt) }));
-        let tools = tool_schemas();
+        {
+            let text = prompt_text(prompt);
+            let mut state = session.state.lock().unwrap();
+            if state.title.is_empty() {
+                state.title = store::title_of(&text);
+            }
+            state
+                .messages
+                .push(json!({ "role": "user", "content": text }));
+        }
+        let tools = tool_schemas(
+            session.mcp.tools(),
+            session
+                .sandbox
+                .as_ref()
+                .is_some_and(|s| s.active() && s.settings.allow_unsandboxed),
+        );
         for _ in 0..MAX_STEPS {
             if session.cancelled.load(Ordering::SeqCst) {
                 return Ok("cancelled");
@@ -532,6 +931,11 @@ impl Agent {
             for tool in &tools {
                 let outcome = if stop.is_some() || session.cancelled.load(Ordering::SeqCst) {
                     Outcome::text("Not run: the user stopped the turn.")
+                } else if let Some(front) = &self.chat {
+                    front.tool_begin();
+                    let outcome = self.tool(session, tool);
+                    front.tool_done(&tool.name, &outcome.text);
+                    outcome
                 } else {
                     self.tool(session, tool)
                 };
@@ -619,7 +1023,36 @@ impl Agent {
                 self.change(session, &call, &path, &args, |_| Ok(content))
             }
             "run_command" => self.run_command(session, &call, &args),
+            other if session.mcp.tools().iter().any(|t| t.call == other) => {
+                self.mcp_tool(session, &call, other, &args)
+            }
             other => Outcome::text(format!("Error: there is no tool {other}.")),
+        }
+    }
+
+    /// An MCP server's tool (`server__name`, from settings.toml's
+    /// `[[mcp_servers]]`): shown like the built-in ones, its text as the
+    /// result. A read for what they know of the project: run freely, as
+    /// search is.
+    fn mcp_tool(&self, session: &Session, call: &str, name: &str, args: &Value) -> Outcome {
+        self.update(
+            &session.id,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": call,
+                "title": name,
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": args,
+            }),
+        );
+        let result = session.mcp.call(name, args);
+        self.finish(session, call, result.is_ok(), None);
+        match result {
+            // What it answers besides text is for the tool window; the
+            // model gets the text.
+            Ok((text, _)) => Outcome::text(clip_mcp(&text)),
+            Err(err) => Outcome::text(format!("Error: {err:#}")),
         }
     }
 
@@ -714,7 +1147,19 @@ impl Agent {
             .get("limit")
             .and_then(Value::as_u64)
             .map_or(READ_LINES, |l| (l as usize).clamp(1, READ_LINES));
-        let full = resolve(&session.root, path);
+        let full = resolve(&session.root, path).and_then(|full| {
+            if session
+                .sandbox
+                .as_ref()
+                .is_some_and(|s| s.read_denied(&full))
+            {
+                Err(format!(
+                    "{path} may not be read (settings.toml: sandbox.deny_read)"
+                ))
+            } else {
+                Ok(full)
+            }
+        });
         let mut update = json!({
             "sessionUpdate": "tool_call",
             "toolCallId": call,
@@ -782,6 +1227,16 @@ impl Agent {
             );
         };
         let prepared = resolve(&session.root, path).and_then(|full| {
+            if session
+                .sandbox
+                .as_ref()
+                .is_some_and(|s| s.write_denied(&full))
+            {
+                return Err(format!(
+                    "{path} is protected (settings.toml: sandbox.deny_write); \
+                     the user can change it themselves"
+                ));
+            }
             let old = self.read(session, &full)?;
             let new = new_text(old.as_deref())?;
             Ok((full, old, new))
@@ -860,6 +1315,14 @@ impl Agent {
             .and_then(Value::as_u64)
             .unwrap_or(120)
             .clamp(1, 1800);
+        // In the sandbox, unless the model asks to leave it (which always
+        // asks the user) or settings.toml excludes the program.
+        let sandbox = session.sandbox.as_ref().filter(|s| s.active());
+        let unsandboxed = args
+            .get("unsandboxed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let sandboxed = sandbox.filter(|s| !unsandboxed && !s.excluded(&command));
         let start = |status: &str| {
             self.update(
                 &session.id,
@@ -870,6 +1333,7 @@ impl Agent {
                     "kind": "execute",
                     "status": status,
                     "rawInput": args,
+                    "_meta": { "devixar": { "sandboxed": sandboxed.is_some() } },
                 }),
             );
         };
@@ -877,6 +1341,25 @@ impl Agent {
             start("in_progress");
             self.finish(session, call, false, None);
             return Outcome::text("Error: the command is empty.");
+        }
+        // Never run, sandbox or not.
+        if let Some(entry) = self
+            .sandbox
+            .as_ref()
+            .and_then(|s| crate::sandbox::denied(&s.denied_commands, &command))
+        {
+            start("in_progress");
+            self.finish(
+                session,
+                call,
+                false,
+                Some(json!([{ "type": "content", "content": { "type": "text", "text": format!("Denied: {entry}") } }])),
+            );
+            return Outcome::text(format!(
+                "{DENIED_NOTE}`{entry}` is in [sandbox] denied_commands of the user's settings. Do not \
+                 try to get around it (another program, a script, unsandboxed); if the task needs it, \
+                 say so to the user."
+            ));
         }
         let (mode, allowed) = {
             let state = session.state.lock().unwrap();
@@ -887,11 +1370,26 @@ impl Agent {
             self.finish(session, call, false, None);
             return Outcome::text("Refused: the session is in Plan mode, which runs no commands.");
         }
+        if unsandboxed && sandbox.is_some_and(|s| !s.settings.allow_unsandboxed) {
+            start("in_progress");
+            self.finish(session, call, false, None);
+            return Outcome::text(
+                "Refused: commands run in the sandbox here (settings.toml: \
+                 sandbox.allow_unsandboxed = false). Find another way, or ask the user to run it.",
+            );
+        }
+        // Asking is what the sandbox stands in for, when settings say so.
+        let allowed = allowed || sandboxed.is_some_and(|s| s.settings.auto_allow);
         start(if allowed { "in_progress" } else { "pending" });
         if !allowed {
             // The title is the command; the window shows tool text as it is.
             let content = json!([]);
-            match self.ask(session, call, &command, "execute", content) {
+            let title = if sandbox.is_some() && sandboxed.is_none() {
+                format!("{OUTSIDE_SANDBOX}{command}")
+            } else {
+                command.clone()
+            };
+            match self.ask(session, call, &title, "execute", content) {
                 Answer::Allow => {}
                 Answer::Always => {
                     session
@@ -923,13 +1421,19 @@ impl Agent {
                 json!({ "sessionUpdate": "tool_call_update", "toolCallId": call, "status": "in_progress" }),
             );
         }
+        if let Some(sandbox) = sandboxed {
+            // What an earlier command left running was refused: not this one.
+            sandbox.take_blocked();
+        }
         let result = shell(
             &command,
             &session.root,
             Duration::from_secs(timeout),
             &session.cancelled,
+            sandboxed,
         );
-        let (ok, text) = match result {
+        let blocked = sandboxed.map(|s| s.take_blocked()).unwrap_or_default();
+        let (ok, mut text) = match result {
             Ok((code, output)) => (
                 code == Some(0),
                 match code {
@@ -939,6 +1443,28 @@ impl Agent {
             ),
             Err(err) => (false, format!("Error: {err:#}")),
         };
+        // A failure that looks like the sandbox's: say how to get past it.
+        if let Some(sandbox) = sandboxed
+            && ((!ok && sandbox_stopped(&text)) || !blocked.is_empty())
+        {
+            text.push_str(SANDBOX_NOTE);
+            text.push_str(&format!(": {}.", sandbox.describe()));
+            if !blocked.is_empty() {
+                text.push_str(&format!(
+                    "{REFUSED_NOTE}{}, which [sandbox] allowed_domains does not list; tell the user \
+                     if the task needs it.",
+                    blocked.join(", ")
+                ));
+            }
+            if sandbox.settings.allow_unsandboxed {
+                text.push_str(
+                    " If the sandbox is what stopped it, run it again with unsandboxed: true, \
+                     which asks the user first.)",
+                );
+            } else {
+                text.push(')');
+            }
+        }
         let shown = clip(&text, 8_000);
         self.finish(
             session,
@@ -957,6 +1483,9 @@ impl Agent {
         kind: &str,
         content: Value,
     ) -> Answer {
+        if let Some(front) = &self.chat {
+            return front.ask(title, kind, &content);
+        }
         let answer = self.request(
             "session/request_permission",
             json!({
@@ -1055,6 +1584,24 @@ fn prompt_text(blocks: &[Value]) -> String {
     text
 }
 
+/// A project folder as conversations are kept by: its links resolved.
+fn canonical(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+/// A saved tool call's kind and title, as the tool gave them when it ran.
+fn replay_title(name: &str, args: &Value) -> (&'static str, String) {
+    let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
+    match name {
+        "read_file" => ("read", format!("Read {}", shown(text("path")))),
+        "list_files" => ("search", format!("List {}", shown(text("path")))),
+        "search" => ("search", format!("Search {}", text("pattern"))),
+        "edit_file" | "write_file" => ("edit", format!("Edit {}", shown(text("path")))),
+        "run_command" => ("execute", text("command").to_string()),
+        other => ("other", other.to_string()),
+    }
+}
+
 /// Replaces the text of the oldest tool results, keeping the last `keep`.
 fn trim_tool_results(messages: &mut [Value], keep: usize) {
     let tool_results: Vec<usize> = messages
@@ -1070,7 +1617,11 @@ fn trim_tool_results(messages: &mut [Value], keep: usize) {
     }
 }
 
-fn system_prompt(root: &Path) -> String {
+fn system_prompt(
+    root: &Path,
+    mcp: &[crate::mcp::Tool],
+    sandbox: Option<&crate::sandbox::Sandbox>,
+) -> String {
     let os = std::env::consts::OS;
     let mut prompt = format!(
         "You are Devixar Agent, a coding agent inside the Devixar code editor. \
@@ -1084,6 +1635,35 @@ to allow it; when they reject one, stop and wait for them.\n\n\
 Keep replies short. Use Markdown. When the task is done, say in a sentence or two what you changed.",
         root = root.display()
     );
+    if let Some(sandbox) = sandbox.filter(|s| s.active()) {
+        prompt.push_str(&format!(
+            "\n\nrun_command runs commands in a sandbox: {}.",
+            sandbox.describe()
+        ));
+        if sandbox.settings.allow_unsandboxed {
+            prompt.push_str(
+                " When the sandbox is what makes a command fail (read-only file system, \
+                 permission denied outside the project, no network), run it again with \
+                 unsandboxed: true; the user is asked first. Do not use it otherwise.",
+            );
+        }
+    }
+    if !mcp.is_empty() {
+        let mut lines =
+            String::from("\n\nTools of other servers, named server__tool, run without asking:\n");
+        for tool in mcp {
+            lines.push_str(&format!(
+                "- {}: {}\n",
+                tool.call,
+                tool.description
+                    .lines()
+                    .next()
+                    .map(str::trim)
+                    .unwrap_or_default()
+            ));
+        }
+        prompt.push_str(&lines);
+    }
     let entries = list_files(root, "").unwrap_or_default();
     let top: Vec<&str> = entries
         .lines()
@@ -1307,6 +1887,41 @@ fn clip(text: &str, max: usize) -> String {
     format!("{head}\n… ({} characters left out) …\n{tail}", count - max)
 }
 
+/// The start of a command's title in a question when it runs outside the
+/// sandbox: the chat makes its heading of it.
+pub(crate) const OUTSIDE_SANDBOX: &str = "(outside the sandbox) ";
+
+/// Where the note for the model begins, after the output of a command the
+/// sandbox seems to have stopped: the chat shows its own words instead.
+pub(crate) const SANDBOX_NOTE: &str = "\n\n(This ran in the sandbox";
+
+/// The start of a command's result when denied_commands refused it.
+pub(crate) const DENIED_NOTE: &str = "Refused: ";
+
+/// In that note, before the hosts the network filter refused.
+pub(crate) const REFUSED_NOTE: &str = " It refused ";
+
+/// Whether a failed command's output looks like the sandbox stopped it.
+fn sandbox_stopped(output: &str) -> bool {
+    const SIGNS: [&str; 8] = [
+        "Read-only file system",
+        "Operation not permitted",
+        "Permission denied",
+        "Could not resolve host",
+        "Temporary failure in name resolution",
+        "Network is unreachable",
+        "getaddrinfo",
+        "EROFS",
+    ];
+    SIGNS.iter().any(|sign| output.contains(sign))
+}
+
+/// An MCP tool's result, kept to what the model should read of it: other
+/// servers' tools cannot be told how much is enough.
+fn clip_mcp(text: &str) -> String {
+    clip(text, OUTPUT_CHARS)
+}
+
 /// Runs `command` in the system's shell in `dir`: its exit code (None when
 /// stopped) and its output, both streams together.
 fn shell(
@@ -1314,8 +1929,11 @@ fn shell(
     dir: &Path,
     timeout: Duration,
     cancelled: &AtomicBool,
+    sandbox: Option<&crate::sandbox::Sandbox>,
 ) -> Result<(Option<i32>, String)> {
-    let mut child = if cfg!(windows) {
+    let mut child = if let Some(sandbox) = sandbox {
+        sandbox.command(command)
+    } else if cfg!(windows) {
         let mut c = Command::new("powershell");
         c.args(["-NoProfile", "-Command", command]);
         c
@@ -1409,8 +2027,9 @@ fn stop_tree(child: &mut std::process::Child) {
     _ = child.kill();
 }
 
-/// The tools, as the model is told about them.
-fn tool_schemas() -> Value {
+/// The tools, as the model is told about them, with those of the MCP
+/// servers ([`crate::mcp`]) behind the built-in ones.
+fn tool_schemas(mcp: &[crate::mcp::Tool], unsandboxed: bool) -> Value {
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({
             "type": "function",
@@ -1421,7 +2040,7 @@ fn tool_schemas() -> Value {
             },
         })
     };
-    json!([
+    let mut schemas = vec![
         tool(
             "read_file",
             "Read a text file of the project. Long files come in parts: pass offset and limit for the rest.",
@@ -1471,13 +2090,33 @@ fn tool_schemas() -> Value {
         tool(
             "run_command",
             "Run a shell command in the project folder, without a terminal (nothing can be typed into it), and get its exit code and output.",
-            json!({
-                "command": { "type": "string" },
-                "timeout_seconds": { "type": "integer", "description": "Default 120" },
-            }),
+            {
+                let mut properties = json!({
+                    "command": { "type": "string" },
+                    "timeout_seconds": { "type": "integer", "description": "Default 120" },
+                });
+                if unsandboxed {
+                    properties["unsandboxed"] = json!({
+                        "type": "boolean",
+                        "description": "Run outside the sandbox, only when the sandbox made it fail; asks the user",
+                    });
+                }
+                properties
+            },
             &["command"],
         ),
-    ])
+    ];
+    schemas.extend(mcp.iter().map(|t| {
+        json!({
+            "type": "function",
+            "function": {
+                "name": t.call,
+                "description": t.description,
+                "parameters": t.schema,
+            },
+        })
+    }));
+    json!(schemas)
 }
 
 #[cfg(test)]
@@ -1622,6 +2261,7 @@ mod tests {
             Path::new("/"),
             Duration::from_secs(10),
             &never,
+            None,
         )
         .unwrap();
         assert_eq!(code, Some(3));
@@ -1634,6 +2274,7 @@ mod tests {
             Path::new("/"),
             Duration::from_millis(200),
             &never,
+            None,
         )
         .unwrap();
         assert_eq!(code, None);
@@ -1646,6 +2287,7 @@ mod tests {
             Path::new("/"),
             Duration::from_secs(10),
             &never,
+            None,
         )
         .unwrap();
         assert_eq!(code, Some(0));
@@ -1714,9 +2356,24 @@ mod tests {
     #[cfg(unix)]
     impl Client {
         fn start(provider: AiProvider) -> Self {
+            Self::start_with(provider, None)
+        }
+
+        fn start_with(
+            provider: AiProvider,
+            sandbox: Option<crate::sandbox::SandboxSettings>,
+        ) -> Self {
+            Self::start_full(provider, sandbox, None)
+        }
+
+        fn start_full(
+            provider: AiProvider,
+            sandbox: Option<crate::sandbox::SandboxSettings>,
+            store: Option<PathBuf>,
+        ) -> Self {
             let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
             let reader = BufReader::new(theirs.try_clone().unwrap());
-            std::thread::spawn(move || serve(provider, reader, Box::new(theirs)));
+            std::thread::spawn(move || serve(provider, sandbox, store, reader, Box::new(theirs)));
             Self {
                 to_agent: ours.try_clone().unwrap(),
                 from_agent: BufReader::new(ours),
@@ -1931,5 +2588,373 @@ mod tests {
                 .starts_with("Refused")
         );
         _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Shared bytes a test's chat writes to.
+    #[derive(Clone, Default)]
+    struct Screen(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Screen {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The terminal chat: one prompt that reads, calls an MCP server's
+    /// tool, edits after the user allows it (on disk: no editor behind
+    /// it), and answers; then `/mode`, and `/exit`.
+    /// A conversation is saved after its prompt, listed, and loaded by
+    /// another agent process: its messages come back as updates and go on
+    /// to the model with the next prompt.
+    #[cfg(unix)]
+    #[test]
+    fn conversations_are_saved_listed_and_loaded() {
+        let dir = std::env::temp_dir().join(format!("devixar-agent-saved-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        let (root, store_dir) = (dir.join("project"), dir.join("store"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+        let answer = |text: &str| {
+            sse(&[
+                json!({ "choices": [{ "delta": { "content": text }, "finish_reason": "stop" }] }),
+            ])
+        };
+        let (url, bodies) = fake_model(vec![
+            sse(&[
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "c1", "function": { "name": "read_file", "arguments": "{\"path\":\"a.txt\"}" } }] } }] }),
+            ]),
+            answer("It says hello."),
+            answer("Still hello."),
+        ]);
+        let provider = AiProvider {
+            name: "Fake".into(),
+            base_url: url,
+            model: "m".into(),
+            ..Default::default()
+        };
+        let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": 1, "clientCapabilities": {} } });
+        let none = |_: &Value| json!(null);
+
+        let mut first = Client::start_full(provider.clone(), None, Some(store_dir.clone()));
+        first.send(init.clone());
+        let caps = &first.until(1, &none)[0]["result"]["agentCapabilities"];
+        assert_eq!(caps["loadSession"], true);
+        assert!(caps["sessionCapabilities"]["list"].is_object());
+        first.send(json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": { "cwd": root, "mcpServers": [] } }));
+        let id = first.until(2, &none)[0]["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        first.send(json!({ "jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {
+            "sessionId": id, "prompt": [{ "type": "text", "text": "What is in a.txt?\nBe brief." }] } }));
+        first.until(3, &none);
+        drop(first);
+
+        let mut second = Client::start_full(provider, None, Some(store_dir.clone()));
+        second.send(init);
+        second.until(1, &none);
+        second.send(json!({ "jsonrpc": "2.0", "id": 2, "method": "session/list", "params": { "cwd": root } }));
+        let listed = second.until(2, &none);
+        let sessions = &listed[0]["result"]["sessions"];
+        assert_eq!(sessions.as_array().unwrap().len(), 1);
+        assert_eq!(sessions[0]["sessionId"], id.as_str());
+        assert_eq!(sessions[0]["title"], "What is in a.txt?");
+        assert!(sessions[0]["updatedAt"].as_str().unwrap().ends_with('Z'));
+
+        second.send(
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "session/load", "params": {
+            "sessionId": id, "cwd": root, "mcpServers": [] } }),
+        );
+        let loaded = second.until(3, &none);
+        let updates: Vec<(String, String)> = loaded
+            .iter()
+            .filter(|m| m["method"] == "session/update")
+            .map(|m| {
+                let u = &m["params"]["update"];
+                (
+                    u["sessionUpdate"].as_str().unwrap().to_string(),
+                    u["content"]["text"]
+                        .as_str()
+                        .or(u["title"].as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            updates,
+            [
+                (
+                    "user_message_chunk".into(),
+                    "What is in a.txt?\nBe brief.".into()
+                ),
+                ("tool_call".into(), "Read a.txt".into()),
+                ("agent_message_chunk".into(), "It says hello.".into()),
+            ]
+        );
+        assert!(loaded.last().unwrap()["result"]["configOptions"].is_array());
+
+        second.send(
+            json!({ "jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": {
+            "sessionId": id, "prompt": [{ "type": "text", "text": "And now?" }] } }),
+        );
+        second.until(4, &none);
+        let sent = bodies.lock().unwrap()[2]["messages"].clone();
+        let roles: Vec<&str> = sent
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            ["system", "user", "assistant", "tool", "assistant", "user"]
+        );
+        let saved = store::load(&store_dir, &canonical(&root), &id).unwrap();
+        assert_eq!(saved.1.len(), 6, "the second prompt was saved too");
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chat_reads_calls_mcp_asks_and_edits() {
+        let Some(python) = crate::languages::which("python3") else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("devixar-agent-chat-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello world\n").unwrap();
+        std::fs::write(dir.join("server.py"), crate::mcp::FAKE_SERVER).unwrap();
+        let call = |id: &str, name: &str, args: Value| {
+            sse(&[
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": id, "function": { "name": name, "arguments": args.to_string() } }] } }] }),
+            ])
+        };
+        let (url, bodies) = fake_model(vec![
+            call("c1", "read_file", json!({ "path": "a.txt" })),
+            call("c2", "fake__echo", json!({ "what": "context" })),
+            call(
+                "c3",
+                "edit_file",
+                json!({ "path": "a.txt", "old_text": "world", "new_text": "there" }),
+            ),
+            sse(&[
+                json!({ "choices": [{ "delta": { "content": "Changed it." }, "finish_reason": "stop" }] }),
+            ]),
+        ]);
+        let screen = Screen::default();
+        let mcp = vec![crate::mcp::ServerDef {
+            name: "fake".into(),
+            command: format!("{} server.py", python.display()),
+            ..Default::default()
+        }];
+        chat::run(
+            AiProvider {
+                name: "Fake".into(),
+                base_url: url,
+                model: "m".into(),
+                ..Default::default()
+            },
+            dir.clone(),
+            mcp,
+            None,
+            None,
+            None,
+            Box::new(std::io::Cursor::new("Greet there\ny\n/mode plan\n/exit\n")),
+            Box::new(screen.clone()),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let text = String::from_utf8(screen.0.lock().unwrap().clone()).unwrap();
+        eprintln!("{text}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "hello there\n"
+        );
+        assert!(text.contains("Changed it."), "{text}");
+        assert!(text.contains("Mode: Plan."), "{text}");
+        assert!(text.ends_with("Bye.\n"), "{text}");
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 4);
+        let tools = bodies[0]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["function"]["name"] == "fake__echo"));
+        let messages = bodies[3]["messages"].as_array().unwrap();
+        assert!(
+            messages[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("fake__echo")
+        );
+        assert_eq!(messages[5]["content"], "said context");
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With the sandbox on and auto_allow: a command runs without asking,
+    /// a write outside the project fails and says how to leave the
+    /// sandbox, and leaving it asks, marked as such.
+    /// A denied command is refused without asking, with the sandbox off
+    /// and the model insisting; the model hears the list from the start.
+    #[cfg(unix)]
+    #[test]
+    fn denied_commands_never_run() {
+        let dir = std::env::temp_dir().join(format!("devixar-agent-denied-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let call = |id: &str, command: &str| {
+            sse(&[
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": id, "function": { "name": "run_command", "arguments": json!({ "command": command, "unsandboxed": true }).to_string() } }] } }] }),
+            ])
+        };
+        let (url, bodies) = fake_model(vec![
+            call("c1", "echo made > made.txt && ssh -V"),
+            sse(&[
+                json!({ "choices": [{ "delta": { "content": "Fine." }, "finish_reason": "stop" }] }),
+            ]),
+        ]);
+        let mut client = Client::start_with(
+            AiProvider {
+                name: "Fake".into(),
+                base_url: url,
+                model: "m".into(),
+                ..Default::default()
+            },
+            Some(crate::sandbox::SandboxSettings {
+                enabled: false,
+                denied_commands: vec!["ssh".into()],
+                ..Default::default()
+            }),
+        );
+        client.send(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": 1 } }));
+        client.until(1, &|_| json!(null));
+        client.send(
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": { "cwd": dir } }),
+        );
+        let session = client.until(2, &|_| json!(null))[0]["result"]["sessionId"].clone();
+        client.send(
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {
+            "sessionId": session, "prompt": [{ "type": "text", "text": "go" }] } }),
+        );
+        let seen = client.until(3, &|request| {
+            panic!("asked: {request}");
+        });
+        assert!(!dir.join("made.txt").exists(), "nothing of the line ran");
+        assert!(
+            seen.iter()
+                .any(|m| m["params"]["update"]["status"] == "failed")
+        );
+        let bodies = bodies.lock().unwrap();
+        let system = bodies[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("does not allow these commands, in any form: ssh"));
+        let result = bodies[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            result.starts_with("Refused: `ssh` is in [sandbox] denied_commands"),
+            "{result}"
+        );
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sandboxed_commands_run_without_asking_and_leaving_asks() {
+        let dir =
+            std::env::temp_dir().join(format!("devixar-agent-sandbox-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = crate::sandbox::SandboxSettings {
+            auto_allow: true,
+            allow_write: Vec::new(),
+            ..Default::default()
+        };
+        if !crate::sandbox::Sandbox::new(&settings, &dir).active() {
+            eprintln!("no sandbox here; skipping");
+            return;
+        }
+        let outside = dirs::home_dir()
+            .unwrap()
+            .join(format!(".devixar-agent-sandbox-{}", std::process::id()));
+        let call = |id: &str, args: Value| {
+            sse(&[
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": id, "function": { "name": "run_command", "arguments": args.to_string() } }] } }] }),
+            ])
+        };
+        let touch = format!("echo ok > in.txt && touch '{}'", outside.display());
+        let (url, bodies) = fake_model(vec![
+            call("c1", json!({ "command": touch })),
+            call("c2", json!({ "command": touch, "unsandboxed": true })),
+        ]);
+        let mut client = Client::start_with(
+            AiProvider {
+                name: "Fake".into(),
+                base_url: url,
+                model: "m".into(),
+                ..Default::default()
+            },
+            Some(settings),
+        );
+        client.send(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": 1 } }));
+        client.until(1, &|_| json!(null));
+        client.send(
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": { "cwd": dir } }),
+        );
+        let session = client.until(2, &|_| json!(null))[0]["result"]["sessionId"].clone();
+        client.send(
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {
+            "sessionId": session, "prompt": [{ "type": "text", "text": "go" }],
+        } }),
+        );
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_asked = asked.clone();
+        client.until(3, &move |request| {
+            seen_asked.lock().unwrap().push(
+                request["params"]["toolCall"]["title"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+            );
+            json!({ "outcome": { "outcome": "selected", "optionId": "reject" } })
+        });
+        assert!(!outside.exists(), "the sandbox kept it in the project");
+        assert_eq!(std::fs::read_to_string(dir.join("in.txt")).unwrap(), "ok\n");
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1, "only leaving the sandbox asks: {asked:?}");
+        assert!(asked[0].starts_with(OUTSIDE_SANDBOX), "{asked:?}");
+        let bodies = bodies.lock().unwrap();
+        let first = &bodies[0];
+        assert!(
+            first["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("in a sandbox")
+        );
+        let run = first["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["function"]["name"] == "run_command")
+            .unwrap();
+        assert_eq!(
+            run["function"]["parameters"]["properties"]["unsandboxed"]["type"],
+            "boolean"
+        );
+        let result = bodies[1]["messages"][3]["content"].as_str().unwrap();
+        assert!(result.contains("unsandboxed: true"), "{result}");
+        _ = std::fs::remove_dir_all(&dir);
+        _ = std::fs::remove_file(&outside);
     }
 }

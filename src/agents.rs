@@ -1,6 +1,8 @@
 //! Coding agents for the terminal's + menu: the agent CLIs found on this
-//! computer, your own from settings.toml's `[agents]`, and Ollama models,
-//! local and on other computers (`ollama_hosts`).
+//! computer, Devixar's own agent for each AI provider (`devixar --chat
+//! NAME`, [`crate::builtin_agent`]), your own from settings.toml's
+//! `[agents]`, and Ollama models, local and on other computers
+//! (`ollama_hosts`).
 //!
 //! An agent runs in a terminal tab like any shell command, so it sees the
 //! project folder and edits files there; the editor reloads them as they change.
@@ -31,6 +33,8 @@ pub const KNOWN: &[(&str, &str, &str)] = &[
 pub enum Source {
     /// One of [`KNOWN`], found on this computer.
     Found,
+    /// Devixar's own agent as a terminal chat, for an AI provider.
+    Devixar,
     /// From `[agents]` in settings.toml.
     Settings,
     /// A model in Ollama, local or on another computer.
@@ -43,6 +47,8 @@ pub struct Options {
     pub custom: BTreeMap<String, String>,
     pub local_ollama: bool,
     pub ollama_hosts: Vec<String>,
+    /// The AI providers' names, each offered as Devixar Agent.
+    pub providers: Vec<String>,
 }
 
 impl Options {
@@ -51,6 +57,10 @@ impl Options {
             custom: settings.agents.clone(),
             local_ollama: settings.ollama_models_in_menu,
             ollama_hosts: settings.ollama_hosts.clone(),
+            providers: crate::ai_providers::providers(settings)
+                .into_iter()
+                .map(|p| p.name)
+                .collect(),
         }
     }
 }
@@ -96,6 +106,18 @@ pub fn detect(options: &Options) -> Vec<Agent> {
             name: name.to_string(),
             command: launch_command(executable, command, &path),
             source: Source::Found,
+            env: Vec::new(),
+        });
+    }
+    for provider in &options.providers {
+        let name = crate::builtin_agent::agent_name(provider);
+        if custom.contains_key(&name) {
+            continue;
+        }
+        agents.push(Agent {
+            name,
+            command: chat_command(provider),
+            source: Source::Devixar,
             env: Vec::new(),
         });
     }
@@ -196,6 +218,20 @@ pub fn remote_models(host: &str) -> anyhow::Result<Vec<String>> {
         .map(|m| m.name)
         .filter(|n| !is_embedding_model(n))
         .collect())
+}
+
+/// The command that starts Devixar's own agent as a terminal chat with
+/// `provider`: this very executable, so a dev build chats with itself.
+pub fn chat_command(provider: &str) -> String {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| crate::APP_NAME.to_string());
+    format!(
+        "{} {} {}",
+        crate::terminal::shell_quote(&exe),
+        crate::builtin_agent::CHAT_ARG,
+        crate::terminal::shell_quote(provider)
+    )
 }
 
 /// The command as typed when the executable is on PATH; with its full path
@@ -301,6 +337,31 @@ mod tests {
         assert!(
             agents.iter().position(|a| a.source == Source::Settings)
                 >= agents.iter().rposition(|a| a.source == Source::Found)
+        );
+    }
+
+    #[test]
+    fn providers_come_as_devixar_chats() {
+        let mut custom = BTreeMap::new();
+        custom.insert(
+            crate::builtin_agent::agent_name("Mine"),
+            "my own".to_string(),
+        );
+        let agents = detect(&Options {
+            custom,
+            providers: vec!["Hetzner Cloud".into(), "Mine".into()],
+            ..Default::default()
+        });
+        let ours: Vec<_> = agents
+            .iter()
+            .filter(|a| a.source == Source::Devixar)
+            .collect();
+        assert_eq!(ours.len(), 1, "the one in settings takes its place");
+        assert_eq!(ours[0].name, "Devixar Agent (Hetzner Cloud)");
+        assert!(
+            ours[0].command.ends_with(" --chat 'Hetzner Cloud'"),
+            "{}",
+            ours[0].command
         );
     }
 

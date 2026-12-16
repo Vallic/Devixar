@@ -188,7 +188,10 @@ impl AiProvider {
     }
 
     /// Sends one chat completion and streams the answer to `on`. Stops
-    /// early, with what came so far, when `cancelled` says so.
+    /// early, with what came so far, when `cancelled` says so: within
+    /// [`CANCEL_POLL`], even while the service is still reading the
+    /// prompt, because the request runs on a thread of its own and its
+    /// lines come here.
     pub fn complete(
         &self,
         key: &str,
@@ -203,36 +206,76 @@ impl AiProvider {
         if !key.is_empty() {
             request = request.header("Authorization", &format!("Bearer {key}"));
         }
-        let response = request
-            .send(body.to_string())
-            .with_context(|| format!("sending to {}", self.name))?;
-        let status = response.status().as_u16();
-        let mut reader = BufReader::new(response.into_body().into_reader());
-        if status != 200 {
-            let mut text = String::new();
-            _ = std::io::Read::read_to_string(
-                &mut std::io::Read::take(&mut reader, 64 * 1024),
-                &mut text,
-            );
-            bail!("{}: {}", self.name, error_message(status, &text));
-        }
+        let name = self.name.clone();
+        let body = body.to_string();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<String>>();
+        std::thread::Builder::new()
+            .name("ai-request".into())
+            .spawn(move || {
+                let response = match request
+                    .send(body)
+                    .with_context(|| format!("sending to {name}"))
+                {
+                    Ok(response) => response,
+                    Err(err) => {
+                        _ = tx.send(Err(err));
+                        return;
+                    }
+                };
+                let status = response.status().as_u16();
+                let mut reader = BufReader::new(response.into_body().into_reader());
+                if status != 200 {
+                    let mut text = String::new();
+                    _ = std::io::Read::read_to_string(
+                        &mut std::io::Read::take(&mut reader, 64 * 1024),
+                        &mut text,
+                    );
+                    _ = tx.send(Err(anyhow!("{name}: {}", error_message(status, &text))));
+                    return;
+                }
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            let text = line.trim_end_matches(['\r', '\n']).to_string();
+                            // Gone: the caller stopped listening.
+                            if tx.send(Ok(text)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            _ = tx.send(Err(err.into()));
+                            break;
+                        }
+                    }
+                }
+            })
+            .context("starting the request")?;
         let mut stream = Stream::default();
-        let mut line = String::new();
         loop {
             if cancelled() {
                 break;
             }
-            line.clear();
-            if reader.read_line(&mut line)? == 0 {
-                break;
-            }
-            if stream.line(line.trim_end_matches(['\r', '\n']), on)? {
-                break;
+            match rx.recv_timeout(CANCEL_POLL) {
+                Ok(Ok(line)) => {
+                    if stream.line(&line, on)? {
+                        break;
+                    }
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
         Ok(stream.finish())
     }
 }
+
+/// How often a request waiting for its answer looks whether it was
+/// cancelled.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 // ------------------------------------------------------------ keys
 

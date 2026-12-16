@@ -129,6 +129,9 @@ pub struct AgentPanel {
     /// none then: they go as one prompt when the turn ends.
     queued: Vec<String>,
     permissions: Vec<Permission>,
+    /// The agent's earlier sessions in this project, newest first, when it
+    /// lists them (`session/list`) and loads them (`session/load`).
+    history: Vec<acp::SessionInfo>,
     next_key: u64,
     /// Bumped when the agent or the session changes, so an answer that
     /// arrives late for the old one is dropped.
@@ -189,6 +192,7 @@ impl AgentPanel {
             running: false,
             queued: Vec::new(),
             permissions: Vec::new(),
+            history: Vec::new(),
             next_key: 1,
             generation: 0,
             _listen: None,
@@ -300,6 +304,7 @@ impl AgentPanel {
         }
         self.initialized = None;
         self.session = None;
+        self.history.clear();
         self.early.clear();
         self.running = false;
         self.queued.clear();
@@ -317,6 +322,43 @@ impl AgentPanel {
 
     /// A new conversation with the running agent.
     fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_session(None, window, cx);
+    }
+
+    /// The agent lists and loads its earlier sessions.
+    fn can_resume(&self) -> bool {
+        self.initialized.as_ref().is_some_and(|i| {
+            i.agent_capabilities.load_session
+                && i.agent_capabilities.session_capabilities.list.is_some()
+        })
+    }
+
+    /// Asks the agent for its earlier sessions in this project.
+    fn refresh_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(connection) = self.connection.clone().filter(|_| self.can_resume()) else {
+            return;
+        };
+        let generation = self.generation;
+        let request = connection.request("session/list", json!({ "cwd": self.root }));
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = request.await;
+            _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                if let Ok(value) = answer {
+                    this.history =
+                        serde_json::from_value(value["sessions"].clone()).unwrap_or_default();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// A new conversation, or with `load` an earlier one the agent sends
+    /// again as updates before it answers.
+    fn open_session(&mut self, load: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(connection) = self.connection.clone() else {
             self.start(window, cx);
             return;
@@ -336,17 +378,48 @@ impl AgentPanel {
         self.clear_entries(cx);
         self.state = State::Starting;
         let generation = self.generation;
-        let request =
-            connection.request("session/new", json!({ "cwd": self.root, "mcpServers": [] }));
+        // The `[[mcp_servers]]` of settings.toml (such as the
+        // memory server), in the protocol's stdio form: the agent starts
+        // and uses them itself. Ones whose program is missing are left
+        // out, and said in the log.
+        let mcp: Vec<Value> = Settings::global(cx)
+            .mcp_servers
+            .iter()
+            .filter(|d| !d.disabled)
+            .filter_map(|d| {
+                let value = d.to_acp(&self.root);
+                if value.is_none() {
+                    log::warn!("MCP server {}: its program was not found", d.name);
+                }
+                value
+            })
+            .collect();
+        let request = match &load {
+            Some(id) => connection.request(
+                "session/load",
+                json!({ "sessionId": id, "cwd": self.root, "mcpServers": mcp }),
+            ),
+            None => connection.request(
+                "session/new",
+                json!({ "cwd": self.root, "mcpServers": mcp }),
+            ),
+        };
         self._setup = Some(cx.spawn_in(window, async move |this, cx| {
             let answer = request.await;
-            _ = this.update_in(cx, |this, _, cx| {
+            _ = this.update_in(cx, |this, window, cx| {
                 if this.generation != generation {
                     return;
                 }
                 match answer {
                     Ok(value) => match serde_json::from_value::<SessionSetup>(value) {
-                        Ok(setup) if !setup.session_id.is_empty() => this.ready(setup, cx),
+                        // session/load's answer has no id: it is the one asked for.
+                        Ok(mut setup) if !setup.session_id.is_empty() || load.is_some() => {
+                            if let Some(id) = &load {
+                                setup.session_id = id.clone();
+                            }
+                            this.ready(setup, cx);
+                            this.refresh_history(window, cx);
+                        }
                         _ => this.fail(
                             format!("{} did not start a session.", this.agent_name()),
                             cx,
@@ -554,6 +627,8 @@ impl AgentPanel {
         if let Some((text, error)) = notice {
             self.push(Entry::Notice { text, error }, cx);
         }
+        // The conversation was saved: it is the newest now.
+        self.refresh_history(window, cx);
         if carry_on && !self.queued.is_empty() {
             let text = std::mem::take(&mut self.queued).join("\n\n");
             self.prompt(text, window, cx);
@@ -1384,6 +1459,46 @@ impl AgentPanel {
                     }),
             )
             .child(div().flex_1())
+            .when(self.can_resume(), |row| {
+                let this = cx.entity().downgrade();
+                let current = self.session.as_ref().map(|s| s.id.clone());
+                let history = self.history.clone();
+                row.child(
+                    Button::new("agent-history")
+                        .icon(IconName::MessageSquareText)
+                        .ghost()
+                        .xsmall()
+                        .tooltip("Earlier conversations")
+                        .disabled(history.is_empty())
+                        .dropdown_menu(move |menu, _, _| {
+                            history.iter().take(30).fold(menu, |menu, saved| {
+                                let this = this.clone();
+                                let id = saved.session_id.clone();
+                                let mut title = saved
+                                    .title
+                                    .clone()
+                                    .filter(|t| !t.is_empty())
+                                    .unwrap_or_else(|| id.clone());
+                                // Short, so the time stays in view.
+                                if title.chars().count() > 48 {
+                                    title = title.chars().take(47).collect::<String>() + "…";
+                                }
+                                let when =
+                                    saved.updated_at.as_deref().map(when).unwrap_or_default();
+                                menu.item(
+                                    PopupMenuItem::new(format!("{title}  ·  {when}"))
+                                        .checked(current.as_deref() == Some(id.as_str()))
+                                        .on_click(move |_, window, cx| {
+                                            let id = id.clone();
+                                            _ = this.update(cx, |this, cx| {
+                                                this.open_session(Some(id), window, cx)
+                                            });
+                                        }),
+                                )
+                            })
+                        }),
+                )
+            })
             .child(
                 Button::new("agent-new")
                     .icon(IconName::Plus)
@@ -1706,6 +1821,14 @@ impl AgentPanel {
 
 /// The icon a setting of the session shows in place of its name, for the
 /// kinds whose value is clear next to it.
+/// An ISO 8601 time as how long ago it was.
+fn when(iso: &str) -> String {
+    match crate::builtin_agent::store::parse_iso8601(iso) {
+        Some(secs) => crate::git::ago(secs as i64),
+        None => iso.to_string(),
+    }
+}
+
 fn setting_icon(category: Option<&str>) -> Option<IconName> {
     match category? {
         "model" => Some(IconName::Sparkles),

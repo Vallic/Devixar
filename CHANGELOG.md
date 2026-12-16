@@ -7,6 +7,46 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
+## [Unreleased]
+
+### Added
+
+- Devixar Agent in a terminal tab: the terminal's + menu lists Devixar
+  Agent (NAME) for each AI provider, a chat in the project folder
+  (`devixar --chat NAME`) in the manner of Claude Code and Codex: a prompt
+  box with history and `/` commands, a spinner (Esc stops the turn),
+  Markdown answers, tool calls with their results, diffs and a menu for
+  each question, and the mode (Shift+Tab), model and context under the
+  prompt. `--yes` allows everything.
+- Devixar Agent saves its conversations, by project, in Devixar's data
+  folder (`agent-sessions/`), and resumes them: in the Agent tool window
+  from the button beside +, in Agent Sessions, and with `devixar --chat
+  NAME --continue` or `--resume ID`. Over ACP it answers `session/list`
+  and `session/load`, and the Agent tool window lists and loads earlier
+  conversations of any agent that does.
+- MCP servers: `[[mcp_servers]]` in settings.toml, such as
+  `npx -y @modelcontextprotocol/server-memory`. The Agent tool window
+  passes them to its agents, which start them and use their tools, Devixar
+  Agent included.
+- A sandbox for Devixar Agent's commands (bubblewrap on Linux, sandbox-exec
+  on macOS), with settings after Claude Code's: commands write only to the
+  project, the temporary folder and package caches, cannot read `~/.ssh`
+  and other secrets nor change `.devixar` and `.git/hooks`, and the
+  network can be turned off or kept to `allowed_domains` (through a
+  filtering proxy, HTTP and SOCKS5), and on Linux the desktop session's
+  sockets (D-Bus, ssh-agent, the keyring) stay out of reach unless
+  `allow_session_sockets`. It can stand in for asking; leaving it asks.
+  `denied_commands` are never run, sandbox or not, wherever they appear in
+  the command line (`ssh`, `git push`).
+  Settings → Coding Agents → Sandbox, and `[sandbox]` in settings.toml.
+
+### Fixed
+
+- The start screen's shortcuts no longer spill over the title bar when the
+  editor area is short.
+- Stopping Devixar Agent takes effect at once, also while the model is
+  still reading a long prompt.
+
 ## [0.2.6] - 2026-12-15
 
 ### Added

@@ -122,7 +122,10 @@ Shift+Enter starts a new line, Escape goes back to the editor.
 
 The list at the top has each of these agents found on this computer, and
 your own. Picking one starts it, and the window starts it again next time.
-**+** starts a new conversation.
+**+** starts a new conversation. With an agent that keeps its
+conversations and lists them (ACP's `session/list` and `session/load`, as
+Devixar Agent does), the button beside it lists the earlier ones in this
+project; picking one shows it again and goes on with it.
 
 | Agent | Started with |
 | --- | --- |
@@ -175,8 +178,8 @@ login.
 
 Each agent keeps its own settings, sign-in and quota, as in a terminal.
 Text starting with `/` goes to the agent as typed, for its own commands.
-Not there yet: earlier conversations (Agent Sessions resumes them in a
-terminal), attaching files or images, and the editor running commands for
+Not there yet: earlier conversations of agents that do not list them
+(Agent Sessions resumes those in a terminal), attaching files or images, and the editor running commands for
 the agent, which runs them itself.
 
 Your own agents go in `settings.toml`; one with the name of a found agent
@@ -244,6 +247,146 @@ readable only by you, so `settings.toml` stays free of it. `api_key` in
 Devixar Agent is `devixar --acp-agent NAME`: any other editor that speaks
 ACP, such as Zed, can start it too.
 
+### Sandbox
+
+Devixar Agent's commands run in a sandbox where the system has one: on
+Linux bubblewrap (`bwrap`, installed with Flatpak, or `bubblewrap` from
+the package manager), on macOS the system's `sandbox-exec`. Windows has
+none; commands there run as they are, asking first. In the sandbox a
+command:
+
+- writes only to the project folder, the temporary folder and package
+  managers' caches (`~/.cache`, `~/.cargo/registry`, `~/.npm`, …);
+- cannot read `~/.ssh`, `~/.aws`, `~/.gnupg`, the keyring and other
+  secrets;
+- cannot change the project's `.devixar`, `.git/hooks`, `.git/config`,
+  `.vscode` and `.idea`, which could make Devixar, Git or another editor
+  run something later;
+- reaches the network only while **Network in the sandbox** is on, and
+  with **Allowed domains** only those hosts;
+- on Linux, cannot reach your desktop session's sockets in
+  `/run/user/UID` and X11's (the D-Bus session bus, through which
+  `systemd-run --user` would run anything outside the sandbox, the
+  keyring, ssh-agent, gpg-agent, Wayland, podman), unless **Session
+  sockets in the sandbox** is on. On macOS only their variables
+  (`SSH_AUTH_SOCK` and the like) are unset.
+
+The same lists hold for the agent's own read_file, edit_file and
+write_file. When the sandbox stops a command, the agent may run it again
+outside it, which always asks, and says so. Settings → Coding Agents →
+Sandbox turns it on and off and has the switches; the lists are in
+`settings.toml`, after Claude Code's sandbox settings:
+
+```toml
+[sandbox]
+enabled = true             # Claude Code: sandbox.enabled
+auto_allow = false         # autoAllowBashIfSandboxed: sandboxed commands don't ask
+allow_unsandboxed = true   # allowUnsandboxedCommands
+excluded_commands = ["docker", "podman"]   # excludedCommands: always outside, asking
+denied_commands = ["ssh", "scp", "git push"]   # permissions.deny Bash(…): never run
+network = true
+allowed_domains = ["github.com", "*.github.com", "registry.npmjs.org"]  # allowedDomains; empty: any
+allow_session_sockets = false   # D-Bus, ssh-agent, Wayland… reachable from commands
+allow_write = ["~/.cache", "~/.cargo/registry", "~/.npm"]  # besides the project and /tmp
+deny_read = ["~/.ssh", "~/.aws", "~/.gnupg"]
+deny_write = [".devixar", ".git/hooks", ".git/config"]    # in the project unless ~/ or absolute
+```
+
+With `allowed_domains`, the command has no network of its own: it gets
+`HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` (HTTP and SOCKS5) pointing to
+a proxy in Devixar, which connects only to the listed hosts.
+`github.com` is that host, `*.github.com` its subdomains. curl, git over
+HTTPS, cargo, npm, pip and Go use the proxy; a program that ignores these
+variables reaches nothing. A refused host shows under the command,
+and the agent is told, so it can say what the task needs or ask to run
+the command outside the sandbox. Loopback (`localhost`) is not sent through
+the proxy: on Linux it is the sandbox's own, so a server the command starts
+can be reached, but not ones running on your computer.
+
+`denied_commands` (Settings → Coding Agents → Sandbox → **Denied
+commands**) are never run, in the sandbox or outside it, and also with the
+sandbox off or missing: the agent is told so and asked not to get around
+them, and the model hears the list from the start. An entry is a program
+(`ssh`), or a program and words that follow it (`git push` refuses
+`git -C repo push origin`). Each command of the line counts: after `;`,
+`&&` and `|`, in `$(…)` and backquotes, after `sudo`, `env` or
+`timeout 10`, and in `sh -c '…'`. A script or program that runs one itself
+(a Makefile, `git` reaching a server over ssh) is not seen; there the
+sandbox is what holds, which hides `~/.ssh` and ssh-agent.
+
+A protected path the project does not have yet is kept from the agent's
+own edits, but a command could still create it.
+
+### In a terminal tab
+
+The same agent also runs as a terminal chat: the terminal's **+** menu (and
+Ctrl+Shift+T) lists **Devixar Agent (NAME)** for each provider, which runs
+`devixar --chat NAME` in the project folder. It draws into the terminal's
+scrollback, as Claude Code and Codex do:
+
+- a card with the model, the folder and the MCP servers in use;
+- the prompt in a box: Enter sends, `\` then Enter (or Alt+Enter) starts a
+  new line, ↑ and ↓ go through earlier prompts, Esc clears it, Ctrl+C
+  twice quits; typing `/` lists the commands, Tab completes one;
+- under it the mode (Shift+Tab cycles Ask, Accept edits and Plan), the
+  model and the context in use;
+- while it works, a spinner with the time taken and the model's latest
+  thought; Esc stops the turn;
+- answers drawn from their Markdown, each tool call as `● Read(src/main.rs)`
+  with its result under it, and a command's first lines of output;
+- an edit shows its numbered diff and asks in a menu: Yes, Yes for the rest
+  of the session, or No (Esc), with ↑↓ and Enter or 1 2 3.
+
+Edits are written straight to disk, and the editor reloads them. The
+commands: `/mode`, `/model NAME`, `/clear` (a new conversation; the last
+stays saved), `/thinking` (show the model's thinking in full), `/help` and
+`/exit`. `devixar --chat NAME --yes` asks nothing. With its input or output not a terminal, it reads
+lines and writes the same transcript without colors.
+
+### Saved conversations
+
+Devixar Agent saves each conversation after every prompt, in the Agent
+tool window and in a terminal alike. They are kept in Devixar's data
+folder, not in the project, a folder per project:
+`~/.local/share/devixar/agent-sessions/<project>/<id>.jsonl` (on macOS
+`~/Library/Application Support/devixar/…`, on Windows `%APPDATA%\devixar\…`).
+The first line names it (title, provider, model, time); each further line is
+one message, as the model was sent it.
+
+Resume one:
+
+- in the Agent tool window, from the button beside **+**;
+- in Agent Sessions, which opens it in a terminal tab;
+- in a terminal, `devixar --chat NAME --continue` for the project's latest,
+  or `devixar --chat NAME --resume ID` for another.
+
+The conversation is drawn again, and the model gets it back as it was, so it
+goes on where it stopped. Delete a file to forget a conversation.
+
+## MCP servers
+
+MCP servers (Model Context Protocol), such as the reference
+[memory server](https://github.com/modelcontextprotocol/servers/tree/main/src/memory), give agents
+more tools. Ones listed in `settings.toml` reach every agent of the Agent
+tool window: they are passed in its `session/new`, and Claude Code's,
+Gemini CLI's and the other agents' adapters start them. Devixar Agent
+starts them too, in the tool window and in a terminal tab, and offers
+their tools to the model as `server__tool` (`memory__search_nodes`). These
+run without asking.
+
+```toml
+[[mcp_servers]]
+name = "memory"
+command = "npx -y @modelcontextprotocol/server-memory"
+# cwd = "."                     # the project folder by default
+# env = { MEMORY_FILE_PATH = "/home/me/memory.json" }
+# disabled = true               # off, without taking it out
+```
+
+A server whose program is not found is left out, and the log says so.
+Agents in terminal tabs read their own MCP configuration (`.mcp.json` for
+Claude Code, `.codex/config.toml`, `.gemini/settings.json`), not this one.
+
 ## Agent sessions
 
 The Agent Sessions tool window (the robot on the right) lists the coding
@@ -256,6 +399,7 @@ Click one to resume it in a terminal tab:
 | Codex | `~/.codex/sessions/` | `codex resume ID` |
 | Gemini CLI | `~/.gemini/tmp/` | `gemini --resume ID` |
 | Kimi Code | `~/.kimi-code/sessions/` | `kimi --session ID` |
+| Devixar Agent | `~/.local/share/devixar/agent-sessions/` | `devixar --chat NAME --resume ID` |
 
 The list is read when the window opens; the refresh button reads it again.
 OpenCode keeps its sessions in a database behind its own service, so they

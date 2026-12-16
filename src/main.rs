@@ -52,6 +52,7 @@ mod local_history_view;
 mod locations_panel;
 mod lsp;
 mod matching;
+mod mcp;
 mod memory;
 mod notifications;
 mod outline;
@@ -63,6 +64,7 @@ mod query_results;
 mod run_context;
 mod runtimes;
 mod safe_write;
+mod sandbox;
 mod schemas;
 mod scratch;
 mod scrollbar;
@@ -146,7 +148,35 @@ fn main() {
         let args: Vec<_> = std::env::args_os().skip(2).collect();
         terminal::foreground_exec(&args);
     }
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    // A command in a Linux sandbox, behind its network filter.
+    #[cfg(unix)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == sandbox::NET_ARG)
+    {
+        let args: Vec<_> = std::env::args_os().skip(2).collect();
+        if args.len() < 2 {
+            eprintln!(
+                "Usage: {APP_NAME} {} SOCKET PROGRAM [ARG]...",
+                sandbox::NET_ARG
+            );
+            std::process::exit(2);
+        }
+        std::process::exit(sandbox::proxy::bridge(
+            Path::new(&args[0]),
+            &args[1],
+            &args[2..],
+        ));
+    }
+    // The terminal chat draws on stderr's terminal too: its log stays
+    // quiet unless RUST_LOG asks.
+    let chat = std::env::args().nth(1).as_deref() == Some(builtin_agent::CHAT_ARG);
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(if chat {
+        "off"
+    } else {
+        "warn"
+    }))
+    .init();
 
     let arg = std::env::args_os().nth(1).map(PathBuf::from);
     match arg.as_deref().and_then(Path::to_str) {
@@ -159,6 +189,16 @@ fn main() {
             println!("       {APP_NAME} --version             print the version");
             println!(
                 "       {APP_NAME} --install-server NAME download a language server, such as marksman"
+            );
+            println!(
+                "       {APP_NAME} {} PROVIDER       chat with it in a terminal, editing this folder",
+                builtin_agent::CHAT_ARG
+            );
+            println!(
+                "       {APP_NAME} {} PROVIDER {} ID | {}   go on with a saved conversation",
+                builtin_agent::CHAT_ARG,
+                builtin_agent::RESUME_ARG,
+                builtin_agent::CONTINUE_ARG
             );
             if !cfg!(windows) {
                 println!(
@@ -187,6 +227,40 @@ fn main() {
                 std::process::exit(2);
             };
             if let Err(err) = builtin_agent::run(&name) {
+                eprintln!("{APP_NAME}: {err:#}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some(builtin_agent::CHAT_ARG) => {
+            let name = std::env::args().nth(2).unwrap_or_default();
+            if name.is_empty() {
+                eprintln!("Usage: {APP_NAME} {} PROVIDER", builtin_agent::CHAT_ARG);
+                std::process::exit(2);
+            }
+            let args: Vec<String> = std::env::args().skip(3).collect();
+            let auto = args.iter().any(|a| a == "--yes" || a == "-y");
+            let resume = if args
+                .iter()
+                .any(|a| a == builtin_agent::CONTINUE_ARG || a == "-c")
+            {
+                Some(builtin_agent::Resume::Latest)
+            } else if let Some(at) = args.iter().position(|a| a == builtin_agent::RESUME_ARG) {
+                match args.get(at + 1) {
+                    Some(id) => Some(builtin_agent::Resume::Id(id.clone())),
+                    None => {
+                        eprintln!(
+                            "Usage: {APP_NAME} {} PROVIDER {} ID",
+                            builtin_agent::CHAT_ARG,
+                            builtin_agent::RESUME_ARG
+                        );
+                        std::process::exit(2);
+                    }
+                }
+            } else {
+                None
+            };
+            if let Err(err) = builtin_agent::chat(&name, auto, resume) {
                 eprintln!("{APP_NAME}: {err:#}");
                 std::process::exit(1);
             }
