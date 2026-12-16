@@ -3262,6 +3262,7 @@ mod tests {
 
     /// Hidden and Protected files keep the agent's own tools away with
     /// the sandbox switched off too: only where commands run changes.
+    #[cfg(unix)]
     #[test]
     fn the_lists_hold_with_the_sandbox_off() {
         let dir = std::env::temp_dir().join(format!("devixar-agent-lists-{}", std::process::id()));

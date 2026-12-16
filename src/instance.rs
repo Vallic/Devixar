@@ -429,7 +429,9 @@ fn split_numbers(text: &str) -> (&str, Option<u32>, Option<u32>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Claim, Target, claim_in, file_url_path, link_target};
+    #[cfg(unix)]
+    use super::link_target;
+    use super::{Claim, Target, claim_in, file_url_path};
     use std::path::PathBuf;
 
     fn dir(name: &str) -> PathBuf {

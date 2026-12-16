@@ -932,6 +932,8 @@ mod tests {
     #[test]
     fn with_allowed_domains_the_profile_reaches_only_the_proxy() {
         let proxy = proxy::Proxy::start(proxy::Rules::new(&["a.com".into()]), false).unwrap();
+        // Address has only Port where there are no Unix sockets.
+        #[allow(irrefutable_let_patterns)]
         let proxy::Address::Port(port) = proxy.address else {
             unreachable!()
         };
