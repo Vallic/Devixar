@@ -54,6 +54,7 @@ mod lsp;
 mod matching;
 mod mcp;
 mod memory;
+mod new_project;
 mod notifications;
 mod outline;
 mod php_imports;

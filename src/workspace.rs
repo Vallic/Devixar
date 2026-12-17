@@ -4978,6 +4978,7 @@ impl Workspace {
     pub(crate) fn run_action(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         match id {
             "open-folder" => self.on_open_folder(&OpenFolder, window, cx),
+            "new-project" => self.on_new_project(window, cx),
             "go-to-file" => self.on_go_to_file(&GoToFile, window, cx),
             "recent-files" => self.on_recent_files(&RecentFiles, window, cx),
             "switch-file" => self.on_switch_file(&SwitchFile, window, cx),
@@ -5376,6 +5377,17 @@ impl Workspace {
     }
 
     // ------------------------------------------------------------ panels
+
+    fn on_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        crate::new_project::dialog(
+            move |root, window, cx| {
+                _ = this.update(cx, |ws, cx| ws.open_project(root, window, cx));
+            },
+            window,
+            cx,
+        );
+    }
 
     fn on_open_folder(&mut self, _: &OpenFolder, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
@@ -6278,6 +6290,10 @@ impl Workspace {
                             Rc::new(|ws, w, cx| ws.on_edit_tasks(&EditTasks, w, cx)),
                         ))
                         .separator()
+                        .item(item(
+                            "New Project…",
+                            Rc::new(|ws, w, cx| ws.on_new_project(w, cx)),
+                        ))
                         .item(item(
                             "Open Folder…",
                             Rc::new(|ws, w, cx| ws.on_open_folder(&OpenFolder, w, cx)),
@@ -7599,6 +7615,7 @@ pub(crate) const ACTIONS: &[(&str, &str, &str)] = &[
     ("about", "About Devixar", ""),
     ("check-updates", "Check for Updates", ""),
     ("licenses", "Open-Source Licenses", ""),
+    ("new-project", "New Project…", ""),
     ("open-folder", "Open Folder…", ""),
     ("settings", "Settings…", "Ctrl+Alt+S"),
     ("shortcuts", "Keyboard Shortcuts", "F1"),

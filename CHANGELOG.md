@@ -11,6 +11,11 @@ does the app when it offers the update (docs/releasing.md).
 
 ### Added
 
+- New Project…, on the start screen, in the project's menu and in Find
+  Action: makes a folder for a new project, with a Git repository and a
+  language's own starter if you want (`cargo init`, `go mod init`,
+  `npm init`, `uv init` or `composer init`, those installed), and opens it.
+
 - Devixar Agent in a terminal queues messages as the Agent tool window
   does: what you type while it works shows beside the spinner, Enter
   queues it, and queued messages are sent together when the turn ends (or
