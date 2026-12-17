@@ -181,6 +181,7 @@ impl AiProvider {
         }
         let models = parse_models(&body)
             .with_context(|| format!("{}: reading the list of models", self.name))?;
+        let models = one_spelling(models, &self.model);
         if models.is_empty() && !self.model.is_empty() {
             return Ok(vec![self.model.clone()]);
         }
@@ -369,16 +370,76 @@ fn parse_models(body: &str) -> Result<Vec<String>> {
         .ok_or_else(|| anyhow!("no `data` list"))?;
     let mut models: Vec<String> = items
         .iter()
+        .filter(|m| chats(m))
         .filter_map(|m| {
             m.get("id")
                 .or_else(|| m.get("name"))
                 .and_then(Value::as_str)
         })
-        .filter(|id| !crate::agents::is_embedding_model(id))
+        .filter(|id| !crate::agents::is_non_chat_model(id))
         .map(str::to_string)
         .collect();
     models.dedup();
     Ok(models)
+}
+
+/// Whether `a` and `b` name one model: the same after their last `/`, case
+/// aside. Services list some twice (`Qwen/Qwen4-35B-A3B` and
+/// `qwen/qwen4-35b-a3b`, `zai-org/GLM-5.3` and `z-ai/glm-5.3`).
+pub fn same_model(a: &str, b: &str) -> bool {
+    let base = |name: &str| name.rsplit('/').next().unwrap_or(name).to_lowercase();
+    base(a) == base(b)
+}
+
+/// `models` with each model once, where the first of its spellings was;
+/// `keep`'s spelling where it is one of them.
+fn one_spelling(models: Vec<String>, keep: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(models.len());
+    for model in models {
+        match out.iter_mut().find(|m| same_model(m, &model)) {
+            Some(seen) if model == keep => *seen = model,
+            Some(_) => {}
+            None => out.push(model),
+        }
+    }
+    out
+}
+
+/// Whether a model in the list chats, where the list says what it is for:
+/// a `type` (Together, LM Studio), Mistral's `capabilities` or
+/// OpenRouter's output modalities. Unsaid, it may.
+fn chats(item: &Value) -> bool {
+    let kind = item
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    if matches!(
+        kind.as_str(),
+        "embedding"
+            | "embeddings"
+            | "rerank"
+            | "reranker"
+            | "image"
+            | "audio"
+            | "moderation"
+            | "transcription"
+            | "tts"
+            | "stt"
+    ) {
+        return false;
+    }
+    if item.pointer("/capabilities/completion_chat") == Some(&Value::Bool(false)) {
+        return false;
+    }
+    if let Some(out) = item
+        .pointer("/architecture/output_modalities")
+        .and_then(Value::as_array)
+        && !out.iter().any(|m| m == "text")
+    {
+        return false;
+    }
+    true
 }
 
 /// What an API said went wrong, from its error body.
@@ -677,6 +738,53 @@ mod tests {
             r#"{"object":"list","data":[{"id":"glm-5.3"},{"id":"bge-m3"},{"id":"kolibri-1"}]}"#;
         assert_eq!(parse_models(openai).unwrap(), ["glm-5.3", "kolibri-1"]);
         assert!(parse_models("{}").is_err());
+        // Organization prefixes, and lists that say what a model is for.
+        let listed = r#"{"data":[
+            {"id":"BAAI/bge-m3"},
+            {"id":"zai-org/GLM-5.3-Flash"},
+            {"id":"m2-bert-80M-retrieval","type":"embedding"},
+            {"id":"mistral-ocr-latest","capabilities":{"completion_chat":false}},
+            {"id":"some/image-model","architecture":{"output_modalities":["image"]}},
+            {"id":"lmstudio-thing","type":"llm"}
+        ]}"#;
+        assert_eq!(
+            parse_models(listed).unwrap(),
+            ["zai-org/GLM-5.3-Flash", "lmstudio-thing"]
+        );
+    }
+
+    #[test]
+    fn each_model_is_listed_once() {
+        let listed: Vec<String> = [
+            "Qwen/Qwen4-35B-A3B",
+            "qwen/qwen4-35b-a3b",
+            "z-ai/glm-5.3",
+            "z-ai/glm-5.3-flash",
+            "zai-org/GLM-5.3",
+            "zai-org/GLM-5.3-Flash",
+            "Aleph-Alpha/Kolibri-1",
+        ]
+        .map(String::from)
+        .into();
+        assert_eq!(
+            one_spelling(listed.clone(), ""),
+            [
+                "Qwen/Qwen4-35B-A3B",
+                "z-ai/glm-5.3",
+                "z-ai/glm-5.3-flash",
+                "Aleph-Alpha/Kolibri-1"
+            ]
+        );
+        // The spelling in settings, where the first one was.
+        assert_eq!(
+            one_spelling(listed, "zai-org/GLM-5.3-Flash"),
+            [
+                "Qwen/Qwen4-35B-A3B",
+                "z-ai/glm-5.3",
+                "zai-org/GLM-5.3-Flash",
+                "Aleph-Alpha/Kolibri-1"
+            ]
+        );
     }
 
     #[test]

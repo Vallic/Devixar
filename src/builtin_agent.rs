@@ -58,8 +58,37 @@ pub enum Resume {
     Latest,
 }
 
-/// How many model calls one prompt may take.
-const MAX_STEPS: usize = 60;
+/// How many model calls one prompt may take, unless settings.toml's
+/// `agent_max_steps` says otherwise.
+pub const DEFAULT_MAX_STEPS: usize = 200;
+
+/// Set by `--acp-agent` and `--chat`: the user's setup counts. The limit
+/// of model calls is read from settings.toml at each prompt, so a change
+/// in Settings applies to the conversations open; the user's own
+/// AGENTS.md and the extensions' `agent` hooks add to the instructions.
+/// Tests have none of them.
+static USER_SETUP: AtomicBool = AtomicBool::new(false);
+
+/// Rounds of the same tool calls with the same results, one after the
+/// other, that end a turn: the model learns nothing new from them and
+/// would go round until the limit of model calls.
+const REPEATS: usize = 3;
+/// Said to the user when [`REPEATS`] ends a turn.
+pub(crate) const REPEATED: &str = "Stopped: the model made the same call three times in a row and \
+                                   got the same result each time. Say how to go on.";
+/// Added to the last result for the model, should it be asked to go on.
+const REPEATED_NOTE: &str = "Devixar stopped the turn here: this call gave the same result three \
+                             times in a row. Do something else, or ask the user.";
+
+/// The model calls one prompt may take now; 0 in settings: no limit.
+fn max_steps() -> usize {
+    let steps = if USER_SETUP.load(Ordering::Relaxed) {
+        crate::settings::Settings::load().agent_max_steps
+    } else {
+        DEFAULT_MAX_STEPS
+    };
+    if steps == 0 { usize::MAX } else { steps }
+}
 /// The most of a file read_file returns at once.
 const READ_LINES: usize = 2000;
 const READ_BYTES: usize = 256 * 1024;
@@ -96,6 +125,7 @@ fn provider_named(name: &str) -> Result<AiProvider> {
 /// Runs the ACP agent for the provider `name` until its input closes.
 pub fn run(name: &str) -> Result<()> {
     let provider = provider_named(name)?;
+    USER_SETUP.store(true, Ordering::Relaxed);
     serve(
         provider,
         Some(crate::settings::Settings::load().sandbox),
@@ -114,6 +144,7 @@ pub fn chat(name: &str, auto: bool, resume: Option<Resume>) -> Result<()> {
     use std::io::IsTerminal as _;
     let root = std::env::current_dir().context("the folder this was started in")?;
     let settings = crate::settings::Settings::load();
+    USER_SETUP.store(true, Ordering::Relaxed);
     let stdout = std::io::stdout().is_terminal();
     let interactive = stdout && std::io::stdin().is_terminal();
     chat::run(
@@ -295,6 +326,9 @@ struct Session {
     /// The `[sandbox]` it was made of, and its system prompt: when
     /// settings.toml's differs, both are made again.
     sandbox_settings: Mutex<Option<crate::sandbox::SandboxSettings>>,
+    /// What the user's AGENTS.md and the extensions' `agent` hooks gave
+    /// for its system prompt, when it began.
+    context: String,
 }
 
 impl Session {
@@ -468,6 +502,17 @@ impl Agent {
                     let result = agent.turn(&session, &prompt);
                     session.busy.store(false, Ordering::SeqCst);
                     match result {
+                        // ACP has no stop reason for it: said as text.
+                        Ok("repeated") => {
+                            agent.update(
+                                &session.id,
+                                json!({
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": format!("\n\n{REPEATED}") },
+                                }),
+                            );
+                            agent.respond(&id, json!({ "stopReason": "end_turn" }));
+                        }
                         Ok(stop) => agent.respond(&id, json!({ "stopReason": stop })),
                         Err(err) => agent.respond_error(&id, INTERNAL_ERROR, format!("{err:#}")),
                     }
@@ -761,7 +806,12 @@ impl Agent {
             .as_ref()
             .filter(|s| s.enabled)
             .map(|s| crate::sandbox::Sandbox::new(s, &root));
-        let prompt = full_prompt(&root, mcp.tools(), sandbox.as_ref(), settings.as_ref());
+        let context = if USER_SETUP.load(Ordering::Relaxed) {
+            user_context(&root, &session_id, resumed.is_some())
+        } else {
+            String::new()
+        };
+        let prompt = full_prompt(&root, &mcp, sandbox.as_ref(), settings.as_ref(), &context);
         let mut messages = vec![json!({
             "role": "system",
             "content": prompt,
@@ -799,6 +849,7 @@ impl Agent {
             mcp,
             sandbox: Mutex::new(sandbox),
             sandbox_settings: Mutex::new(settings),
+            context,
         });
         self.sessions
             .lock()
@@ -866,9 +917,10 @@ impl Agent {
             .map(|s| crate::sandbox::Sandbox::new(s, &session.root));
         let prompt = full_prompt(
             &session.root,
-            session.mcp.tools(),
+            &session.mcp,
             sandbox.as_ref(),
             settings.as_ref(),
+            &session.context,
         );
         *session.sandbox.lock().unwrap() = sandbox;
         *seen = settings;
@@ -903,7 +955,11 @@ impl Agent {
                 .as_ref()
                 .is_some_and(|s| s.active() && s.settings.allow_unsandboxed),
         );
-        for _ in 0..MAX_STEPS {
+        // The last round of tool calls, with their results, and how many
+        // times in a row it came.
+        let mut last_round = String::new();
+        let mut repeats = 0;
+        for _ in 0..max_steps() {
             if session.cancelled.load(Ordering::SeqCst) {
                 return Ok("cancelled");
             }
@@ -985,6 +1041,7 @@ impl Agent {
                 });
             }
             let mut stop = None;
+            let mut round = Vec::new();
             for tool in &tools {
                 let outcome = if stop.is_some() || session.cancelled.load(Ordering::SeqCst) {
                     Outcome::text("Not run: the user stopped the turn.")
@@ -997,6 +1054,9 @@ impl Agent {
                     self.tool(session, tool)
                 };
                 stop = stop.or(outcome.stop);
+                let args = serde_json::from_str::<Value>(&tool.arguments)
+                    .map_or_else(|_| tool.arguments.clone(), |args| args.to_string());
+                round.push(json!([tool.name, args, outcome.text]));
                 session.state.lock().unwrap().messages.push(json!({
                     "role": "tool",
                     "tool_call_id": tool.id,
@@ -1008,6 +1068,23 @@ impl Agent {
             }
             if let Some(stop) = stop {
                 return Ok(stop);
+            }
+            let round = Value::Array(round).to_string();
+            if round == last_round {
+                repeats += 1;
+            } else {
+                last_round = round;
+                repeats = 1;
+            }
+            if repeats >= REPEATS {
+                let mut state = session.state.lock().unwrap();
+                if let Some(last) = state.messages.last_mut()
+                    && last["role"] == "tool"
+                {
+                    let text = last["content"].as_str().unwrap_or("").to_string();
+                    last["content"] = json!(format!("{text}\n\n{REPEATED_NOTE}"));
+                }
+                return Ok("repeated");
             }
         }
         Ok("max_turn_requests")
@@ -1464,7 +1541,16 @@ impl Agent {
             );
         }
         // Asking is what the sandbox stands in for, when settings say so.
-        let allowed = allowed || sandboxed.is_some_and(|s| s.settings.auto_allow);
+        // Allowed commands run without asking where they run, but not when
+        // the model asks to leave the sandbox.
+        let listed = !unsandboxed
+            && session
+                .sandbox_settings
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| crate::sandbox::allowed(&s.allowed_commands, &command));
+        let allowed = allowed || listed || sandboxed.is_some_and(|s| s.settings.auto_allow);
         start(if allowed { "in_progress" } else { "pending" });
         if !allowed {
             // The title is the command; the window shows tool text as it
@@ -1629,11 +1715,18 @@ enum Answer {
 }
 
 /// The model to start with, and the list to offer: the one in settings
-/// stays first choice even when the API does not list it.
+/// stays first choice even when the API does not list it, and in place of
+/// another spelling of it.
 fn pick_model(wanted: &str, mut models: Vec<String>) -> (String, Vec<String>) {
     if !wanted.is_empty() {
         if !models.iter().any(|m| m == wanted) {
-            models.insert(0, wanted.to_string());
+            match models
+                .iter_mut()
+                .find(|m| crate::ai_providers::same_model(m, wanted))
+            {
+                Some(other) => *other = wanted.to_string(),
+                None => models.insert(0, wanted.to_string()),
+            }
         }
         return (wanted.to_string(), models);
     }
@@ -1731,14 +1824,23 @@ fn trim_tool_results(messages: &mut [Value], keep: usize) {
     }
 }
 
-/// The system prompt, with what `[sandbox]` does not allow.
+/// The system prompt, with what `[sandbox]` does not allow, what the MCP
+/// servers say about their tools and `context`: see [`user_context`].
 fn full_prompt(
     root: &Path,
-    tools: &[crate::mcp::Tool],
+    mcp: &crate::mcp::Pool,
     sandbox: Option<&crate::sandbox::Sandbox>,
     settings: Option<&crate::sandbox::SandboxSettings>,
+    context: &str,
 ) -> String {
-    let mut prompt = system_prompt(root, tools, sandbox);
+    let mut prompt = system_prompt(root, mcp.tools(), sandbox);
+    for (server, text) in mcp.instructions() {
+        prompt.push_str(&format!(
+            "\n\nThe {server} server's instructions for its tools ({server}__…):\n\n{}",
+            clip(text, 8_000)
+        ));
+    }
+    prompt.push_str(context);
     let denied: Vec<&str> = settings
         .iter()
         .flat_map(|s| &s.denied_commands)
@@ -1822,6 +1924,57 @@ Keep replies short. Use Markdown. When the task is done, say in a sentence or tw
         }
     }
     prompt
+}
+
+/// What the user adds to every conversation's instructions: their own
+/// AGENTS.md in Devixar's settings folder, for every project, and what
+/// the extensions' `agent` hooks print when a conversation begins or is
+/// resumed (in Claude Code's SessionStart hook format too). Each part
+/// begins with a blank line.
+fn user_context(root: &Path, session_id: &str, resumed: bool) -> String {
+    let mut out = String::new();
+    let own = crate::settings::config_dir().join("AGENTS.md");
+    if let Ok(text) = std::fs::read_to_string(&own)
+        && !text.trim().is_empty()
+    {
+        out.push_str(&format!(
+            "\n\nThe user's own instructions, for every project:\n\n{}",
+            clip(text.trim(), 16_000)
+        ));
+    }
+    let settings = crate::settings::Settings::load();
+    let extensions = crate::extensions::Extensions::load(&settings.disabled_extensions);
+    let input = json!({
+        "session_id": session_id,
+        "cwd": root,
+        "hook_event_name": "SessionStart",
+        "source": if resumed { "resume" } else { "startup" },
+    })
+    .to_string();
+    for hook in extensions
+        .hooks
+        .iter()
+        .filter(|h| h.def.on.contains(&crate::hooks::Event::Agent))
+    {
+        let context = crate::hooks::Context {
+            event: Some(crate::hooks::Event::Agent),
+            root: root.to_path_buf(),
+            ..Default::default()
+        };
+        let text = crate::hooks::command(&hook.def.command, &context, &hook.dir)
+            .and_then(|command| crate::hooks::run_blocking(&command, &input, crate::hooks::TIMEOUT))
+            .map(|output| crate::hooks::added_context(&output));
+        match text {
+            Ok(text) if !text.trim().is_empty() => out.push_str(&format!(
+                "\n\nFrom the {} extension, at the start of the conversation:\n\n{}",
+                hook.extension,
+                clip(text.trim(), 16_000)
+            )),
+            Ok(_) => {}
+            Err(err) => log::warn!("{}'s agent hook: {err}", hook.extension),
+        }
+    }
+    out
 }
 
 /// A path for a tool's title.
@@ -2407,6 +2560,15 @@ mod tests {
         );
         assert_eq!(pick_model("", listed.clone()), ("a".into(), listed));
         assert_eq!(pick_model("", vec![]).0, "");
+        // A resumed conversation's model, spelt otherwise in the list.
+        let listed = vec!["z-ai/glm-5.3".to_string(), "kimi/k3".to_string()];
+        assert_eq!(
+            pick_model("zai-org/GLM-5.3", listed),
+            (
+                "zai-org/GLM-5.3".into(),
+                vec!["zai-org/GLM-5.3".into(), "kimi/k3".into()]
+            )
+        );
     }
 
     #[test]
@@ -3034,6 +3196,13 @@ mod tests {
         assert!(text.ends_with("Bye.\n"), "{text}");
         let bodies = bodies.lock().unwrap();
         assert_eq!(bodies.len(), 4);
+        let system = bodies[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            system.contains(
+                "The fake server's instructions for its tools (fake__…):\n\nEcho before you answer."
+            ),
+            "what an MCP server says about its tools is passed on"
+        );
         let tools = bodies[0]["tools"].as_array().unwrap();
         assert!(tools.iter().any(|t| t["function"]["name"] == "fake__echo"));
         let messages = bodies[3]["messages"].as_array().unwrap();
@@ -3044,6 +3213,65 @@ mod tests {
                 .contains("fake__echo")
         );
         assert_eq!(messages[5]["content"], "said context");
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same call with the same result three times in a row ends the
+    /// turn; the model is told why, should it be asked to go on.
+    #[cfg(unix)]
+    #[test]
+    fn a_model_going_round_in_circles_is_stopped() {
+        let dir = std::env::temp_dir().join(format!("devixar-chat-circles-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        let read = |id: &str| {
+            sse(&[
+                json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": id, "function": { "name": "read_file", "arguments": "{\"path\": \"a.txt\"}" } }] } }] }),
+            ])
+        };
+        let (url, bodies) = fake_model(vec![
+            read("c1"),
+            read("c2"),
+            read("c3"),
+            sse(&[
+                json!({ "choices": [{ "delta": { "content": "Trying another way." }, "finish_reason": "stop" }] }),
+            ]),
+        ]);
+        let screen = Screen::default();
+        chat::run(
+            AiProvider {
+                name: "Fake".into(),
+                base_url: url,
+                model: "m".into(),
+                ..Default::default()
+            },
+            dir.clone(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            Box::new(std::io::Cursor::new("Look\ngo on\n/exit\n")),
+            Box::new(screen.clone()),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let text = String::from_utf8(screen.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains(REPEATED), "{text}");
+        let bodies = bodies.lock().unwrap();
+        // Three rounds, then "go on" asks the model again.
+        assert_eq!(bodies.len(), 4, "{text}");
+        let messages = bodies[3]["messages"].as_array().unwrap();
+        let last_result = messages.iter().rev().find(|m| m["role"] == "tool").unwrap();
+        assert!(
+            last_result["content"]
+                .as_str()
+                .unwrap()
+                .ends_with(REPEATED_NOTE)
+        );
         _ = std::fs::remove_dir_all(&dir);
     }
 

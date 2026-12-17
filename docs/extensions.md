@@ -80,7 +80,7 @@ Extensions that run code (WASM) are planned.
 ## Hooks
 
 A `[[hook]]` runs a command when something happens to a file in the
-editor:
+editor, or when Devixar Agent begins a conversation:
 
 | Event | When |
 | --- | --- |
@@ -89,6 +89,7 @@ editor:
 | `edit` | You change its text (reloading it from disk is not an edit). |
 | `caret` | The caret moves in it. |
 | `save` | It is saved, by hand or by autosave. |
+| `agent` | Devixar Agent begins a conversation or resumes one. What the command prints is added to the agent's instructions. |
 
 ```toml
 [[hook]]
@@ -100,6 +101,20 @@ command = "my-tracker --file {file} --line {line} --project {project}"
 `throttle` (`"30s"`, `"2m"`, `"1h"` or seconds) keeps it from running again
 for the same file within that time; another file runs it at once. Without
 one it runs on every event, except while its last run has not ended yet.
+
+An `agent` hook gives Devixar Agent context of its own, such as notes on
+the project from a tool you keep them in. It is run in the project folder
+and gets Claude Code's SessionStart hook input on its standard input
+(`session_id`, `cwd`, `hook_event_name`, and `source`: `startup` or
+`resume`). Its output may be plain text, or Claude Code's JSON with
+`hookSpecificOutput.additionalContext`, so a hook written for Claude Code
+works as it is:
+
+```toml
+[[hook]]
+on = ["agent"]
+command = "my-notes context --project {root}"
+```
 
 ## Status bar items
 

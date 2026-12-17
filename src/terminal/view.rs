@@ -2100,9 +2100,46 @@ fn paint_grid(
                 underline,
                 strikethrough,
             };
-            let shaped = window
-                .text_system()
-                .shape_line(text.into(), font_size, &[run], None);
+            let several = text.chars().nth(1).is_some();
+            let shaped = window.text_system().shape_line(
+                text.into(),
+                font_size,
+                std::slice::from_ref(&run),
+                None,
+            );
+            // A character the font lacks comes from another one, often
+            // wider than a cell (◆, an emoji): the run's text after it
+            // would slide over the next run. Such a run is drawn
+            // a cell at a time, each on its own column.
+            let cells = &row[start..col];
+            if several && (shaped.width - cell_w * cells.len() as f32).abs() > px(0.5) {
+                let decorated = run.underline.is_some() || run.strikethrough.is_some();
+                for (n, cell) in cells.iter().enumerate() {
+                    let mut one = String::new();
+                    cell.push_text(&mut one);
+                    if one.is_empty() || (cell.is_blank() && !decorated) {
+                        continue;
+                    }
+                    let run = TextRun {
+                        len: one.len(),
+                        ..run.clone()
+                    };
+                    let shaped =
+                        window
+                            .text_system()
+                            .shape_line(one.into(), font_size, &[run], None);
+                    let x = layout.origin.x + cell_w * (start + n) as f32;
+                    let _ = shaped.paint(
+                        point(x, y + text_offset_y),
+                        font_size * 1.2,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+                continue;
+            }
             let x = layout.origin.x + cell_w * start as f32;
             let _ = shaped.paint(
                 point(x, y + text_offset_y),

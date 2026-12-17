@@ -616,7 +616,8 @@ impl AgentPanel {
                     true,
                 )),
                 "max_turn_requests" => Some((
-                    "The agent stopped: it reached its limit of steps for one prompt.".into(),
+                    "The agent stopped at its limit of steps for one prompt: send \"go on\" to carry on."
+                        .into(),
                     true,
                 )),
                 "refusal" => Some(("The agent declined.".into(), true)),

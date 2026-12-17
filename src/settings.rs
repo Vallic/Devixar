@@ -174,6 +174,10 @@ pub struct Settings {
     pub mcp_servers: Vec<crate::mcp::ServerDef>,
     /// The sandbox Devixar Agent's commands run in ([`crate::sandbox`]).
     pub sandbox: crate::sandbox::SandboxSettings,
+    /// How many times Devixar Agent may call the model for one prompt (each
+    /// round of tool calls is one) before it stops and asks how to go on;
+    /// 0: no limit.
+    pub agent_max_steps: usize,
     /// Look for a new Devixar release at startup and twice a day.
     pub check_for_updates: bool,
 }
@@ -245,6 +249,7 @@ impl Default for Settings {
             mcp_servers: Vec::new(),
             sandbox: Default::default(),
             check_for_updates: true,
+            agent_max_steps: crate::builtin_agent::DEFAULT_MAX_STEPS,
         }
     }
 }
