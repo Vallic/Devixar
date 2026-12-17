@@ -90,6 +90,7 @@ pub(super) fn run(
             spin: None,
             drawn: false,
             line_start: true,
+            waiting: (0, String::new()),
         }),
         style,
         keys,
@@ -101,6 +102,7 @@ pub(super) fn run(
         busy: AtomicBool::new(false),
         quit: AtomicBool::new(false),
         typeahead: Mutex::new(String::new()),
+        queued: Mutex::new(Vec::new()),
     };
     let agent = Arc::new(Agent {
         provider: provider.clone(),
@@ -183,7 +185,21 @@ pub(super) fn run(
 
     let mut session = session;
     let mut editor = Editor::default();
-    while let Some(line) = front.read_prompt(&mut editor) {
+    let mut next: Option<String> = None;
+    loop {
+        let line = match next.take() {
+            // Queued while the last turn ran: sent as if typed now.
+            Some(line) => {
+                front.print("\n");
+                front.echo(&line);
+                editor.history.push(line.clone());
+                line
+            }
+            None => match front.read_prompt(&mut editor) {
+                Some(line) => line,
+                None => break,
+            },
+        };
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -223,7 +239,9 @@ pub(super) fn run(
         front.begin_turn();
         let prompt = vec![json!({ "type": "text", "text": line })];
         let stop = agent.turn(&session, &prompt);
+        let carry_on = matches!(stop, Ok(stop) if stop != "cancelled");
         front.end_turn(stop.map_err(|err| format!("{err:#}")));
+        next = front.take_queued(carry_on);
     }
     front.quit.store(true, Ordering::Relaxed);
     front.print(&format!("{}\n", style.dim("Bye.")));
@@ -316,6 +334,14 @@ fn width() -> usize {
         .max(24)
 }
 
+/// The terminal's height, 24 when it is not one.
+fn height() -> usize {
+    crossterm::terminal::size()
+        .map(|(_, h)| h as usize)
+        .unwrap_or(24)
+        .max(10)
+}
+
 /// `items` joined with commas in `max` columns: as many as fit, then
 /// `+N more`.
 fn fit_list(items: &[String], max: usize) -> String {
@@ -385,6 +411,25 @@ fn fit(text: &str, max: usize) -> String {
 }
 
 /// `path` with the home folder as `~`.
+/// The end of `text` in `max` columns, `…` before it when cut.
+fn fit_end(text: &str, max: usize) -> String {
+    if text.width() <= max {
+        return text.to_string();
+    }
+    let mut kept: Vec<char> = Vec::new();
+    let mut used = 1;
+    for ch in text.chars().rev() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > max {
+            break;
+        }
+        used += w;
+        kept.push(ch);
+    }
+    kept.reverse();
+    format!("…{}", kept.into_iter().collect::<String>())
+}
+
 fn tilde(path: &Path) -> String {
     if let Some(home) = dirs::home_dir()
         && let Ok(rest) = path.strip_prefix(&home)
@@ -406,6 +451,9 @@ struct Screen {
     drawn: bool,
     /// The last thing written ended its line.
     line_start: bool,
+    /// While a turn runs: how many messages wait for it to end, and what
+    /// is being typed; shown on the spinner's line.
+    waiting: (usize, String),
 }
 
 struct Spin {
@@ -437,11 +485,28 @@ impl Screen {
         let Some(spin) = &self.spin else { return };
         let frame = FRAMES[spin.frame % FRAMES.len()];
         let secs = spin.since.elapsed().as_secs();
-        let tail = format!(" ({secs}s · esc to interrupt)");
-        let room = width().saturating_sub(tail.width() + 4);
+        let (queued, typed) = &self.waiting;
+        let tail = if *queued > 0 {
+            format!(" ({secs}s · esc to interrupt · {queued} queued)")
+        } else {
+            format!(" ({secs}s · esc to interrupt)")
+        };
+        // What is typed meanwhile: its end, the latest keys.
+        let (typed_w, typed) = match typed.rsplit('\n').next().filter(|_| !typed.is_empty()) {
+            Some(line) => {
+                let hint = " (enter to queue)";
+                let line = fit_end(line, (width() / 3).max(8));
+                (
+                    3 + line.width() + hint.width(),
+                    format!("  {} {line}{}", style.accent("›"), style.dim(hint)),
+                )
+            }
+            None => (0, String::new()),
+        };
+        let room = width().saturating_sub(tail.width() + typed_w + 4);
         let label = fit(&format!("{}…", spin.label), room);
         let text = format!(
-            "\r\x1b[2K{} {}{}",
+            "\r\x1b[2K{} {}{}{typed}",
             style.accent(frame),
             style.accent(&label),
             style.dim(&tail)
@@ -508,6 +573,9 @@ pub(super) struct ChatFront {
     quit: AtomicBool,
     /// What was typed while a turn ran.
     typeahead: Mutex<String>,
+    /// Messages sent (Enter) while a turn ran: the next prompt once it
+    /// ends, back in the prompt box when it is stopped.
+    queued: Mutex<Vec<String>>,
 }
 
 impl ChatFront {
@@ -562,11 +630,13 @@ impl ChatFront {
             return;
         }
         let Some(keys) = &self.keys else { return };
+        let mut typed = false;
         loop {
             let event = match keys.lock().unwrap().try_recv() {
                 Ok(event) => event,
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             };
+            typed = true;
             match event {
                 Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
                     KeyCode::Esc => self.interrupt(),
@@ -574,6 +644,23 @@ impl ChatFront {
                         self.interrupt()
                     }
                     KeyCode::BackTab => self.cycle_mode(),
+                    KeyCode::Enter
+                        if key
+                            .modifiers
+                            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+                    {
+                        self.typeahead.lock().unwrap().push('\n')
+                    }
+                    // Sent while it works: the next prompt.
+                    KeyCode::Enter => {
+                        let text = std::mem::take(&mut *self.typeahead.lock().unwrap());
+                        if !text.trim().is_empty() {
+                            self.queued.lock().unwrap().push(text);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        self.typeahead.lock().unwrap().pop();
+                    }
                     KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                         self.typeahead.lock().unwrap().push(c)
                     }
@@ -583,6 +670,41 @@ impl ChatFront {
                 _ => {}
             }
         }
+        if typed {
+            let waiting = (
+                self.queued.lock().unwrap().len(),
+                self.typeahead.lock().unwrap().clone(),
+            );
+            let mut screen = self.screen.lock().unwrap();
+            screen.waiting = waiting;
+            if screen.drawn || screen.line_start {
+                screen.draw_spin(&self.style);
+                _ = screen.out.flush();
+            }
+        }
+    }
+
+    /// After a turn: the messages queued meanwhile, to send next when it
+    /// ended well; when it was stopped or failed, they go back to the
+    /// prompt box, before what was typed after them.
+    fn take_queued(&self, carry_on: bool) -> Option<String> {
+        self.screen.lock().unwrap().waiting = (0, String::new());
+        let queued = std::mem::take(&mut *self.queued.lock().unwrap());
+        if queued.is_empty() {
+            return None;
+        }
+        let text = queued.join("\n\n");
+        if carry_on {
+            return Some(text);
+        }
+        let mut typed = self.typeahead.lock().unwrap();
+        let rest = std::mem::take(&mut *typed);
+        *typed = if rest.is_empty() {
+            text
+        } else {
+            format!("{text}\n\n{rest}")
+        };
+        None
     }
 
     /// The session the chat is in.
@@ -755,7 +877,8 @@ impl ChatFront {
                         (t.to_string(), s.accent(t))
                     }
                     Mode::Plan => {
-                        let t = "⏸ plan mode on (read-only)";
+                        // Not ⏸: fonts that lack it borrow a blank one.
+                        let t = "‖ plan mode on (read-only)";
                         (t.to_string(), s.paint("36", t))
                     }
                 };
@@ -870,7 +993,9 @@ impl ChatFront {
                         ("\\ enter", "new line (alt+enter too)"),
                         ("shift+tab", "change the mode"),
                         ("esc", "interrupt the turn, clear the prompt"),
-                        ("↑ ↓", "earlier prompts"),
+                        ("enter", "while it works: queue a message for after"),
+                        ("↑ ↓", "earlier prompts; in the / list, move"),
+                        ("tab", "complete the / command"),
                         ("ctrl+c", "clear, twice to quit"),
                         ("ctrl+l", "clear the screen"),
                     ] {
@@ -883,23 +1008,64 @@ impl ChatFront {
                 }
                 self.print(&text);
             }
-            "/mode" => match Mode::from_id(rest) {
-                Some(mode) => {
-                    self.set_mode(mode);
-                    say(format!("Mode: {}.", mode.name()));
+            "/mode" => {
+                let current = self.mode();
+                match Mode::from_id(rest) {
+                    Some(mode) => {
+                        self.set_mode(mode);
+                        say(format!("Mode: {}.", mode.name()));
+                    }
+                    None if self.interactive() => {
+                        let items: Vec<Choice> = Mode::ALL
+                            .iter()
+                            .map(|m| Choice {
+                                label: m.2.to_string(),
+                                note: m.3.to_string(),
+                                current: m.0 == current,
+                            })
+                            .collect();
+                        match self.choose("Mode", &items, None) {
+                            Some(at) => {
+                                let mode = Mode::ALL[at].0;
+                                self.set_mode(mode);
+                                say(format!("Mode: {}.", mode.name()));
+                            }
+                            None => say(format!("Mode: {}, unchanged.", current.name())),
+                        }
+                    }
+                    None if rest.is_empty() => say(format!(
+                        "Mode: {}. /mode ask, auto-edit or plan changes it.",
+                        current.name()
+                    )),
+                    None => say("Modes: ask, auto-edit, plan.".into()),
                 }
-                None if rest.is_empty() => {
-                    self.cycle_mode();
-                    say(format!("Mode: {}.", self.mode().name()));
-                }
-                None => say("Modes: ask, auto-edit, plan.".into()),
-            },
+            }
             "/model" => {
                 let mut state = session.state.lock().unwrap();
                 if !rest.is_empty() && state.models.iter().any(|m| m == rest) {
                     state.model = rest.to_string();
                     drop(state);
                     say(format!("Model: {rest}."));
+                } else if self.interactive() && !state.models.is_empty() {
+                    let models = state.models.clone();
+                    let current = state.model.clone();
+                    drop(state);
+                    let items: Vec<Choice> = models
+                        .iter()
+                        .map(|m| Choice {
+                            label: m.clone(),
+                            note: String::new(),
+                            current: *m == current,
+                        })
+                        .collect();
+                    // `/model glm`: the list narrowed to them.
+                    match self.choose("Model", &items, Some(rest.to_string())) {
+                        Some(at) => {
+                            session.state.lock().unwrap().model = models[at].clone();
+                            say(format!("Model: {}.", models[at]));
+                        }
+                        None => say(format!("Model: {current}, unchanged.")),
+                    }
                 } else {
                     let list = state
                         .models
@@ -960,9 +1126,11 @@ impl ChatFront {
             Ok("max_tokens") => {
                 Some(s.yellow("The answer was cut off (the model's output limit)."))
             }
-            Ok("max_turn_requests") => {
-                Some(s.yellow("Stopped after too many steps: say how to go on."))
-            }
+            Ok("repeated") => Some(s.yellow(super::REPEATED)),
+            Ok("max_turn_requests") => Some(s.yellow(
+                "Stopped at the limit of model calls for one prompt (Settings → Coding Agents \
+                     → Devixar Agent): say \"go on\" to carry on.",
+            )),
             Ok(_) => None,
             Err(err) => Some(s.red(&format!("Error: {err}"))),
         };
@@ -1448,6 +1616,208 @@ impl ChatFront {
     }
 }
 
+/// One row of [`ChatFront::choose`].
+struct Choice {
+    label: String,
+    note: String,
+    /// The one in use: marked ✓, and where the list starts.
+    current: bool,
+}
+
+impl ChatFront {
+    /// A list to choose from, in a box like a question's: ↑ ↓ move, Enter
+    /// chooses, Esc cancels. With `filter` (what to start with), typing
+    /// narrows the list; without, 1–9 choose. The index chosen, in `items`.
+    fn choose(&self, heading: &str, items: &[Choice], filter: Option<String>) -> Option<usize> {
+        let s = &self.style;
+        let filtering = filter.is_some();
+        let mut filter = filter.unwrap_or_default();
+        let mut selected = items.iter().position(|c| c.current).unwrap_or(0);
+        let mut top = 0;
+        let mut drawn = 0;
+        let box_w = width() - 1;
+        let inner = box_w - 4;
+        let numbers = !filtering && items.len() <= 9;
+        let number_w = if numbers { 3 } else { 0 };
+        let label_w = items
+            .iter()
+            .map(|c| c.label.width())
+            .max()
+            .unwrap_or(0)
+            .min(inner / 2);
+        let border = |t: &str| s.accent(t);
+        let row = |width: usize, painted: &str| {
+            format!(
+                "{} {painted}{} {}\n",
+                border("│"),
+                " ".repeat(inner.saturating_sub(width)),
+                border("│")
+            )
+        };
+        let chosen = loop {
+            let wanted = filter.to_lowercase();
+            let shown: Vec<usize> = (0..items.len())
+                .filter(|&i| items[i].label.to_lowercase().contains(&wanted))
+                .collect();
+            let at = shown.iter().position(|&i| i == selected).unwrap_or(0);
+            if let Some(&i) = shown.get(at) {
+                selected = i;
+            }
+            let rows = shown.len().min(height().saturating_sub(10).clamp(3, 12));
+            if at < top {
+                top = at;
+            } else if at >= top + rows {
+                top = at + 1 - rows;
+            }
+            top = top.min(shown.len().saturating_sub(rows));
+
+            let head = fit(heading, inner - 2);
+            let mut text = format!(
+                "{}{}{}\n",
+                border("╭─ "),
+                s.bold(&head),
+                border(&format!(
+                    " {}╮",
+                    "─".repeat(box_w.saturating_sub(head.width() + 5))
+                ))
+            );
+            if filtering {
+                let line = if filter.is_empty() {
+                    s.dim("Type to filter")
+                } else {
+                    format!("{} {}", s.dim("Filter:"), s.bold(&fit(&filter, inner - 8)))
+                };
+                text.push_str(&row(strip_width(&line), &line));
+            }
+            let more = |n: usize, arrow: &str| {
+                let t = format!("  {arrow} {n} more");
+                row(t.width(), &s.dim(&t))
+            };
+            if top > 0 {
+                text.push_str(&more(top, "↑"));
+            }
+            for (n, &i) in shown.iter().enumerate().skip(top).take(rows) {
+                let choice = &items[i];
+                let number = if numbers {
+                    format!("{}. ", i + 1)
+                } else {
+                    String::new()
+                };
+                let tick = if choice.current { " ✓" } else { "" };
+                let label = fit(&choice.label, label_w);
+                let gap = label_w - label.width();
+                let room = inner.saturating_sub(2 + number_w + label_w + 2 + tick.width());
+                let note = fit(&choice.note, room);
+                let width = 2
+                    + number_w
+                    + label_w
+                    + if note.is_empty() { 0 } else { 2 + note.width() }
+                    + tick.width();
+                let gap = " ".repeat(gap);
+                let note = if note.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {}", s.dim(&note))
+                };
+                let tick = s.green(tick);
+                text.push_str(&row(
+                    width,
+                    &if n == at {
+                        format!(
+                            "{}{gap}{note}{tick}",
+                            s.accent(&format!("❯ {number}{label}"))
+                        )
+                    } else {
+                        format!("  {number}{label}{gap}{note}{tick}")
+                    },
+                ));
+            }
+            if shown.is_empty() {
+                text.push_str(&row(10, &s.dim("  No match")));
+            }
+            if top + rows < shown.len() {
+                text.push_str(&more(shown.len() - top - rows, "↓"));
+            }
+            text.push_str(&format!(
+                "{}\n",
+                border(&format!("╰{}╯", "─".repeat(box_w - 2)))
+            ));
+            let keys = if numbers {
+                format!("↑ ↓ or 1–{} · enter to choose · esc to cancel", items.len())
+            } else {
+                "↑ ↓ · enter to choose · esc to cancel".to_string()
+            };
+            text.push_str(&format!("  {}\n", s.dim(&fit(&keys, box_w - 2))));
+            // The last one off, this one on; no cursor meanwhile.
+            let up = if drawn > 0 {
+                format!("\x1b[{drawn}A\r\x1b[J")
+            } else {
+                "\x1b[?25l".to_string()
+            };
+            drawn = text.lines().count();
+            self.print(&format!("{up}{text}"));
+
+            let Some(event) = self.next_event() else {
+                break None;
+            };
+            let Event::Key(key) = event else { continue };
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            let step = |by: isize| {
+                let n = shown.len() as isize;
+                if n == 0 {
+                    return selected;
+                }
+                shown[(at as isize + by).rem_euclid(n) as usize]
+            };
+            match key.code {
+                KeyCode::Up => selected = step(-1),
+                KeyCode::Char('p') if ctrl => selected = step(-1),
+                KeyCode::Down | KeyCode::Tab => selected = step(1),
+                KeyCode::Char('n') if ctrl => selected = step(1),
+                KeyCode::PageUp => {
+                    selected = shown
+                        .get(at.saturating_sub(rows))
+                        .copied()
+                        .unwrap_or(selected)
+                }
+                KeyCode::PageDown => {
+                    selected = shown
+                        .get((at + rows).min(shown.len().saturating_sub(1)))
+                        .copied()
+                        .unwrap_or(selected)
+                }
+                KeyCode::Home => selected = shown.first().copied().unwrap_or(selected),
+                KeyCode::End => selected = shown.last().copied().unwrap_or(selected),
+                KeyCode::Enter => {
+                    if !shown.is_empty() {
+                        break Some(selected);
+                    }
+                }
+                KeyCode::Char('c') if ctrl => break None,
+                KeyCode::Esc if !filter.is_empty() => filter.clear(),
+                KeyCode::Esc => break None,
+                KeyCode::Backspace if filtering => {
+                    filter.pop();
+                }
+                KeyCode::Char(c) if !ctrl && filtering => filter.push(c),
+                KeyCode::Char(c @ '1'..='9') if !ctrl && numbers => {
+                    let i = c as usize - '1' as usize;
+                    if i < items.len() {
+                        break Some(i);
+                    }
+                }
+                _ => {}
+            }
+        };
+        self.print(&format!("\x1b[{drawn}A\r\x1b[J\x1b[?25h"));
+        self.screen.lock().unwrap().line_start = true;
+        chosen
+    }
+}
+
 impl ToolView {
     /// The header's name and what it works on: `Read` and `src/main.rs`.
     fn header(&self) -> (String, String) {
@@ -1869,6 +2239,8 @@ struct Editor {
     drawn_row: Option<usize>,
     /// Ctrl+C on an empty prompt: a second one soon after quits.
     ctrl_c: Option<Instant>,
+    /// The `/` list's highlighted command.
+    pick: usize,
 }
 
 impl Editor {
@@ -1877,6 +2249,7 @@ impl Editor {
         self.cursor = self.text.len();
         self.browsing = None;
         self.ctrl_c = None;
+        self.pick = 0;
         self.draw(front);
         loop {
             let event = front.next_event()?;
@@ -1908,6 +2281,25 @@ impl Editor {
     /// One key; Some when the prompt is done: Some(Some(text)) sent,
     /// Some(None) the user leaves.
     fn key(&mut self, front: &ChatFront, key: KeyEvent) -> Option<Option<String>> {
+        let before = self.text.clone();
+        let done = self.edit(front, key);
+        if self.text != before {
+            // A new text: the `/` list starts at its top, and ↑ ↓ go
+            // through it rather than the earlier prompts.
+            self.pick = 0;
+            if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+                self.browsing = None;
+            }
+        }
+        done
+    }
+
+    /// The commands under the prompt, for what is typed.
+    fn menu(&self) -> Vec<(&'static str, &'static str)> {
+        suggestions(&self.text.iter().collect::<String>())
+    }
+
+    fn edit(&mut self, front: &ChatFront, key: KeyEvent) -> Option<Option<String>> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if !(ctrl && key.code == KeyCode::Char('c')) {
             self.ctrl_c = None;
@@ -1922,7 +2314,11 @@ impl Editor {
                 } else if self.cursor > 0 && self.text[self.cursor - 1] == '\\' {
                     self.text[self.cursor - 1] = '\n';
                 } else {
-                    let text: String = self.text.iter().collect();
+                    // In the `/` list, Enter runs the highlighted command.
+                    let text = match self.menu().get(self.pick) {
+                        Some((cmd, _)) => cmd.to_string(),
+                        None => self.text.iter().collect(),
+                    };
                     if text.trim().is_empty() {
                         return None;
                     }
@@ -1989,11 +2385,18 @@ impl Editor {
             KeyCode::Right => self.cursor = (self.cursor + 1).min(self.text.len()),
             KeyCode::Home => self.cursor = self.line_start(),
             KeyCode::End => self.cursor = self.line_end(),
+            KeyCode::Up | KeyCode::Down if self.browsing.is_none() && !self.menu().is_empty() => {
+                let n = self.menu().len();
+                self.pick = if key.code == KeyCode::Up {
+                    (self.pick + n - 1) % n
+                } else {
+                    (self.pick + 1) % n
+                };
+            }
             KeyCode::Up => self.history_step(true),
             KeyCode::Down => self.history_step(false),
             KeyCode::Tab => {
-                let text: String = self.text.iter().collect();
-                if let Some((cmd, _)) = suggestions(&text).first() {
+                if let Some((cmd, _)) = self.menu().get(self.pick) {
                     let takes = matches!(*cmd, "/mode" | "/model");
                     self.text = format!("{cmd}{}", if takes { " " } else { "" })
                         .chars()
@@ -2110,8 +2513,8 @@ impl Editor {
         let text: String = self.text.iter().collect();
         for (n, (cmd, what)) in suggestions(&text).iter().enumerate() {
             let cmd = format!("{cmd:<12}");
-            lines.push(if n == 0 {
-                format!("  {}{}", s.accent(&cmd), s.dim(what))
+            lines.push(if n == self.pick {
+                format!("{} {}{}", s.accent("❯"), s.accent(&cmd), s.dim(what))
             } else {
                 format!("  {cmd}{}", s.dim(what))
             });
@@ -2143,7 +2546,7 @@ fn suggestions(text: &str) -> Vec<(&'static str, &'static str)> {
     }
     COMMANDS
         .iter()
-        .filter(|(cmd, _)| cmd.starts_with(text) && *cmd != text && *cmd != "/quit")
+        .filter(|(cmd, _)| cmd.starts_with(text) && *cmd != "/quit")
         .copied()
         .collect()
 }
@@ -2339,9 +2742,20 @@ mod tests {
     }
 
     #[test]
+    fn what_is_typed_meanwhile_shows_its_end() {
+        assert_eq!(fit_end("fix the tests", 20), "fix the tests");
+        assert_eq!(fit_end("fix the failing tests", 10), "…ing tests");
+        assert_eq!(fit_end("fix the failing tests", 10).width(), 10);
+    }
+
+    #[test]
     fn slash_commands_are_suggested() {
         assert_eq!(
             suggestions("/m").iter().map(|s| s.0).collect::<Vec<_>>(),
+            ["/mode", "/model"]
+        );
+        assert_eq!(
+            suggestions("/mode").iter().map(|s| s.0).collect::<Vec<_>>(),
             ["/mode", "/model"]
         );
         assert!(suggestions("/mode ask").is_empty());

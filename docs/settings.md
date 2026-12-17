@@ -56,6 +56,7 @@ claude_code_ide = true    # Claude Code's edits as diffs in the editor, see ai-a
 gemini_cli_ide = true     # Gemini CLI's edits as diffs in the editor, see ai-agents.md
 ollama_hosts = []         # Ollama on other computers, see ai-agents.md
 ai_providers = []         # model services for Devixar Agent, see ai-agents.md
+agent_max_steps = 200     # Devixar Agent's model calls for one prompt; 0: no limit
 mcp_servers = []          # MCP servers for the Agent tool window's agents, see ai-agents.md
 
 [agents]                  # your own coding agents, see ai-agents.md
@@ -84,8 +85,10 @@ auto_allow = false
 network = true
 allowed_domains = []      # with network: only these hosts, such as "github.com", "*.npmjs.org"
 allow_session_sockets = false   # D-Bus, ssh-agent, Wayland… reachable from commands
-denied_commands = []      # never run, sandbox or not, such as "ssh", "git push"
+denied_commands = []      # never run, sandbox or not, such as "ssh", "git push", "docker run *"
+allowed_commands = []     # run without asking, such as "ddev *", "npm test"
 allow_write = ["~/.cache/", "~/.cargo/registry/", "~/.npm/"]   # besides the project and /tmp, and more caches; `/`: a folder, made when missing
+deny_read = ["~/.ssh", "~/.aws", "**/.env"]   # and more secrets; patterns too
 
 [docs]
 auto_update = true

@@ -1,6 +1,7 @@
 //! Extension hooks and status items. A hook is a command an extension runs
 //! when something happens to a file in the editor: it is opened, becomes the
-//! one you are in, is edited, its caret moves, it is saved. A status item is
+//! one you are in, is edited, its caret moves, it is saved; or when Devixar
+//! Agent begins a conversation, for context to add to its instructions. A status item is
 //! a command run every few minutes whose first line of output shows in the
 //! status bar. WakaTime is the example: `wakatime-cli` gets a heartbeat for
 //! the file you work on, and `wakatime-cli --today` is the time coded today.
@@ -48,6 +49,10 @@ pub enum Event {
     Caret,
     /// Saved, by hand or by autosave.
     Save,
+    /// Devixar Agent began a conversation, or resumed one: what the
+    /// command prints is added to its instructions. Its input is Claude
+    /// Code's SessionStart hook's, and its output may be too.
+    Agent,
 }
 
 impl Event {
@@ -58,6 +63,7 @@ impl Event {
             Self::Edit => "edit",
             Self::Caret => "caret",
             Self::Save => "save",
+            Self::Agent => "agent",
         }
     }
 }
@@ -307,6 +313,77 @@ impl Outcome {
     }
 }
 
+/// Runs `command` with `input` on its standard input and waits for it,
+/// ending it after `timeout`: its output, or why it failed.
+pub fn run_blocking(command: &Command, input: &str, timeout: Duration) -> Result<String, String> {
+    use std::io::{Read as _, Write as _};
+    let mut std = std::process::Command::new(&command.program);
+    std.args(&command.args)
+        .current_dir(&command.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::platform::no_console_window(&mut std);
+    let mut child = std
+        .spawn()
+        .map_err(|err| format!("{}: {err}", command.program.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let input = input.to_string();
+        std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    }
+    let reader = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut text = Vec::new();
+            if let Some(mut pipe) = pipe {
+                _ = pipe.read_to_end(&mut text);
+            }
+            String::from_utf8_lossy(&text).to_string()
+        })
+    };
+    let stdout = reader(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = reader(child.stderr.take().map(|p| Box::new(p) as _));
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                _ = child.kill();
+                _ = child.wait();
+                return Err(format!("it did not end within {} s", timeout.as_secs()));
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    };
+    let out = stdout.join().unwrap_or_default();
+    let err = stderr.join().unwrap_or_default();
+    if status.success() {
+        Ok(out)
+    } else {
+        Err(Outcome {
+            success: false,
+            code: status.code(),
+            stdout: out,
+            stderr: err,
+        }
+        .failure())
+    }
+}
+
+/// What an `agent` hook's output adds: Claude Code's
+/// `hookSpecificOutput.additionalContext` when it is that JSON, else the
+/// text as it is.
+pub fn added_context(output: &str) -> String {
+    let json = serde_json::from_str::<serde_json::Value>(output.trim()).ok();
+    json.as_ref()
+        .and_then(|v| {
+            v["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .or_else(|| v["additionalContext"].as_str())
+        })
+        .map_or_else(|| output.to_string(), str::to_string)
+}
+
 /// Runs `command`, ending it after `timeout`.
 pub async fn run(command: Command, timeout: Duration) -> Result<Outcome, String> {
     let mut std = std::process::Command::new(&command.program);
@@ -457,6 +534,38 @@ pub fn failure_notice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An `agent` hook's output: Claude Code's JSON, or plain text.
+    #[test]
+    fn agent_hooks_add_their_context() {
+        let claude = r#"{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"Use the hub."}}"#;
+        assert_eq!(added_context(claude), "Use the hub.");
+        assert_eq!(added_context("Plain words.\n"), "Plain words.\n");
+        assert_eq!(added_context("[1, 2]"), "[1, 2]");
+        let manifest: HookDef = toml::from_str("on = [\"agent\"]\ncommand = \"x\"").unwrap();
+        assert_eq!(manifest.on, [Event::Agent]);
+    }
+
+    /// A hook run to the end gets its input and gives its output; one that
+    /// does not end is ended.
+    #[cfg(unix)]
+    #[test]
+    fn hooks_run_to_the_end_get_input_and_time() {
+        let Some(sh) = crate::languages::which("sh") else {
+            return;
+        };
+        let command = |script: &str| Command {
+            program: sh.clone(),
+            args: vec!["-c".into(), script.into()],
+            cwd: std::env::temp_dir(),
+        };
+        let out = run_blocking(&command("cat; echo done"), "{\"a\":1}", TIMEOUT).unwrap();
+        assert_eq!(out, "{\"a\":1}done\n");
+        let err = run_blocking(&command("echo bad >&2; exit 3"), "", TIMEOUT).unwrap_err();
+        assert!(err.contains("exit code 3") && err.contains("bad"), "{err}");
+        let err = run_blocking(&command("sleep 5"), "", Duration::from_millis(200)).unwrap_err();
+        assert!(err.contains("did not end"), "{err}");
+    }
 
     fn hook(on: &[Event], throttle: Option<u64>) -> Hook {
         Owned {

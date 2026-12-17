@@ -205,7 +205,11 @@ To add one: Settings → Coding Agents → Devixar Agent → **Add AI
 Provider…** (also on the first-run setup's AI step). Its buttons fill in
 Hetzner, OpenRouter, Mistral, OpenAI or DeepSeek; give the API key and,
 if you like, the model to start with. Adding it asks the service for its
-models at once and says how many there are.
+models at once and says how many there are. Models that do not chat
+(embeddings such as `bge-m3`, rerankers, speech, images) are left out of
+the list, and a model under two spellings (`zai-org/GLM-5.3` and
+`z-ai/glm-5.3`: the same name after the last `/`) is in it once. A
+`models` list in its settings (below) is offered as it is.
 
 - **What it can do:** read, list and search the project's files, change
   them (`edit_file` replaces text found once, `write_file` creates a file)
@@ -220,8 +224,22 @@ models at once and says how many there are.
   Accept edits: commands ask; Plan: read-only) and the model, from the
   service's list. With `context_window` set, the share of it in use shows
   next to Send.
-- It reads the project's `AGENTS.md` (or `CLAUDE.md`, or
-  `.github/copilot-instructions.md`) as its instructions.
+- **Its instructions:** the project's `AGENTS.md` (or `CLAUDE.md`, or
+  `.github/copilot-instructions.md`); your own `AGENTS.md` in Devixar's
+  settings folder (`~/.config/devixar/AGENTS.md`, on macOS
+  `~/Library/Application Support/devixar/`), for every project; what each
+  MCP server says about its tools; and what extensions' `agent` hooks
+  print when a conversation begins or is resumed
+  ([Extensions](extensions.md#hooks)), as Claude Code's SessionStart
+  hooks do.
+- **How far it goes on its own:** at most 200 model calls for one prompt
+  (each round of reading, searching, editing or running a command is one),
+  then it stops and "go on" carries on. Settings → Coding Agents → Devixar
+  Agent → **Model calls per prompt** (`agent_max_steps`; 0: no limit)
+  changes it, also for the conversations open; Esc stops it any time. It
+  also stops when the model makes the same calls three times in a row and
+  gets the same results each time, as it is going round in circles; the
+  model is told why, should you say "go on".
 
 The model must support tool calls (function calling): most current ones do,
 the smallest local ones often don't, and the service then says so.
@@ -234,6 +252,7 @@ name = "Hetzner"
 base_url = "https://inference.hetzner.com/v1"  # /chat/completions and /models are added
 api_key_env = "HETZNER_INFERENCE_TOKEN"         # or api_key_command, or the key in secrets.toml
 # model = "…"                                   # the one to start with; else the first listed
+# models = ["…", "…"]                           # the list to offer, instead of asking /models
 # context_window = 128000                       # optional, for the share in use
 ```
 
@@ -265,7 +284,7 @@ command:
 - cannot read `~/.ssh`, `~/.aws`, `~/.gnupg`, the keyring and other
   secrets (Settings → Coding Agents → Sandbox → **Hidden files**,
   `deny_read` in settings.toml; also kept from the agent's `read_file`
-  and `search`);
+  and `search`). Add `**/.env` to hide every `.env` in the project;
 - cannot change the project's `.devixar`, `.git/hooks`, `.git/config`,
   `.vscode` and `.idea`, which could make Devixar, Git or another editor
   run something later, nor make one that is not there yet (while a
@@ -298,14 +317,27 @@ enabled = true             # Claude Code: sandbox.enabled
 auto_allow = false         # autoAllowBashIfSandboxed: sandboxed commands don't ask
 allow_unsandboxed = true   # allowUnsandboxedCommands
 excluded_commands = ["docker", "podman"]   # excludedCommands: always outside, asking
-denied_commands = ["ssh", "scp", "git push"]   # permissions.deny Bash(…): never run
+denied_commands = ["ssh", "scp", "git push", "docker run *"]   # permissions.deny Bash(…): never run
+allowed_commands = ["ddev *", "npm test"]   # permissions.allow Bash(…): run without asking
 network = true
 allowed_domains = ["github.com", "*.github.com", "registry.npmjs.org"]  # allowedDomains; empty: any
 allow_session_sockets = false   # D-Bus, ssh-agent, Wayland… reachable from commands
 allow_write = ["~/.cache/", "~/.cargo/registry/", "~/.npm/", "~/.npmrc"]  # besides the project and /tmp
-deny_read = ["~/.ssh", "~/.aws", "~/.gnupg"]
+deny_read = ["~/.ssh", "~/.aws", "~/.gnupg", "**/.env", "**/.env.*"]
 deny_write = [".devixar", ".git/hooks", ".git/config"]    # in the project unless ~/ or absolute
 ```
+
+Entries of `deny_read` and `deny_write` may be patterns: `*` and `?`
+stand for any characters but `/`, and `**` for any folders. `**/.env` is
+`.env` in the project's folder and every one below it, `.env.*` is
+`.env.local` in its top folder only, `~/.config/*/token` one in each of
+those folders. Claude Code's `Read(…)` and `Edit(…)` rules can be pasted as
+they are (`Read(.env)`, with no `/`, is `.env` in any folder, as in
+`.gitignore`). For the agent's own tools a pattern holds for files made
+later too; for commands it hides what it matches when the command starts,
+looked for in every folder below its first wildcard except `.git` and
+`node_modules`. Keep `**` inside the project: `~/**/token` would look
+through your whole home folder before each command.
 
 With `allowed_domains`, the command has no network of its own: it gets
 `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` (HTTP and SOCKS5) pointing to
@@ -321,20 +353,46 @@ can be reached, but not ones running on your computer.
 `denied_commands` (Settings → Coding Agents → Sandbox → **Denied
 commands**) are never run, in the sandbox or outside it, and also with the
 sandbox off or missing: the agent is told so and asked not to get around
-them, and the model hears the list from the start. An entry is a program
-(`ssh`), or a program and words that follow it (`git push` refuses
-`git -C repo push origin`). Each command of the line counts: after `;`,
-`&&` and `|`, in `$(…)` and backquotes, after `sudo`, `env` or
-`timeout 10`, and in `sh -c '…'`. A script or program that runs one itself
-(a Makefile, `git` reaching a server over ssh) is not seen; there the
-sandbox is what holds, which hides `~/.ssh` and ssh-agent.
+them, and the model hears the list from the start. An entry is one of:
+
+- a program: `ssh`, or `sudo`, which refuses `sudo make`;
+- a program and words that follow it, past its options: `git push`
+  refuses `git -C repo push origin` but not `git log push`, and
+  `docker run` refuses `docker run alpine` but not
+  `docker exec web npm run build` or `docker compose run`. Options in the
+  entry are found anywhere in the command, short ones by their letters in
+  any order and bundle: `rm -rf` refuses `rm -fr x`, `rm -r -f x` and
+  `rm -rfv x`, and `rm -r` all of those (not `rm -Rf`: `R` is another
+  letter). A word after an option must come right after it:
+  `find -exec rm` refuses `find . -exec rm {} \;`;
+- a pattern for the whole command, with `*` for any text: `docker run *`,
+  `* --version`. A `*` after a space matches nothing too (`git push *` is
+  `git push` alone as well).
+
+Claude Code's `Bash(…)` rules, `:*` included, can be pasted as they are.
+Each command of the line counts: after `;`, `&&` and `|`, in `$(…)` and
+backquotes, after `sudo`, `env` or `timeout 10`, and in `sh -c '…'`. A
+script or program that runs one itself (a Makefile, `git` reaching a
+server over ssh) is not seen; there the sandbox is what holds, which hides
+`~/.ssh` and ssh-agent.
+
+`allowed_commands` (Settings → Coding Agents → Sandbox → **Allowed
+commands**) run without asking, in the sandbox or outside it: with
+`ddev *`, ddev, which runs outside because it needs docker, no longer asks
+each time. They are written as `denied_commands` are, but an entry without
+`*` allows that command only (`npm test`, not `npm test -- --watch`). Each
+command of the line must be one: `npm test && curl example.com` asks.
+`cd` needs no entry, nor `env`, `timeout 10` or `nice` in front; `sudo`
+does. Denied commands are still refused, Plan mode still runs none, and a
+command the model asks to run outside the sandbox still asks.
 
 `excluded_commands` (Settings → Coding Agents → Sandbox → **Excluded
 commands**, docker and podman unless changed) always run outside the
 sandbox, and ask first even with `auto_allow`: programs that need what the
-sandbox takes away, such as their sockets. Only the program a command
-starts with counts (`VAR=value` in front is skipped): `echo $(docker ps)`
-runs in the sandbox. An empty list runs everything in it.
+sandbox takes away, such as their sockets. Allowed commands among them
+do not ask. Each command of the line counts, as for `denied_commands`:
+`cd web && docker compose up` runs outside too. An empty list runs
+everything in it.
 
 A protected path the project does not have yet cannot be created either:
 on Linux an empty read-only folder holds its place while a command runs,
@@ -350,19 +408,25 @@ scrollback, as Claude Code and Codex do:
 - a card with the model, the folder and the MCP servers in use;
 - the prompt in a box: Enter sends, `\` then Enter (or Alt+Enter) starts a
   new line, ↑ and ↓ go through earlier prompts, Esc clears it, Ctrl+C
-  twice quits; typing `/` lists the commands, Tab completes one;
+  twice quits; typing `/` lists the commands: ↑ and ↓ move in the list,
+  Tab completes the highlighted one and Enter runs it;
 - under it the mode (Shift+Tab cycles Ask, Accept edits and Plan), the
   model and the context in use;
 - while it works, a spinner with the time taken and the model's latest
-  thought; Esc stops the turn;
+  thought; Esc stops the turn. What you type meanwhile shows beside it,
+  and Enter queues it: queued messages are sent together once the turn
+  ends, or come back to the prompt box when you stop it (as in the Agent
+  tool window);
 - answers drawn from their Markdown, each tool call as `● Read(src/main.rs)`
   with its result under it, and a command's first lines of output;
 - an edit shows its numbered diff and asks in a menu: Yes, Yes for the rest
   of the session, or No (Esc), with ↑↓ and Enter or 1 2 3.
 
 Edits are written straight to disk, and the editor reloads them. The
-commands: `/mode`, `/model NAME`, `/clear` (a new conversation; the last
-stays saved), `/thinking` (show the model's thinking in full), `/help` and
+commands: `/mode` and `/model` open a list to choose from (↑ ↓ and Enter,
+Esc keeps the one in use; typing narrows the models, and `/model glm`
+starts with the list narrowed), `/mode plan` and `/model NAME` choose
+straight away, `/clear` (a new conversation; the last stays saved), `/thinking` (show the model's thinking in full), `/help` and
 `/exit`. `devixar --chat NAME --yes` asks nothing. With its input or output not a terminal, it reads
 lines and writes the same transcript without colors.
 
@@ -394,8 +458,8 @@ more tools. Ones listed in `settings.toml` reach every agent of the Agent
 tool window: they are passed in its `session/new`, and Claude Code's,
 Gemini CLI's and the other agents' adapters start them. Devixar Agent
 starts them too, in the tool window and in a terminal tab, and offers
-their tools to the model as `server__tool` (`memory__search_nodes`). These
-run without asking.
+their tools to the model as `server__tool` (`memory__search_nodes`), with
+what each server says about using them. These run without asking.
 
 ```toml
 [[mcp_servers]]

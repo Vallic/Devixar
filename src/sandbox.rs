@@ -52,8 +52,14 @@ pub struct SandboxSettings {
     pub excluded_commands: Vec<String>,
     /// Commands never run, in the sandbox or outside it, sandbox on or off:
     /// a program (`ssh`), or a program and words that follow it
-    /// (`git push`). Claude Code's `permissions.deny` with `Bash(…)`.
+    /// (`git push`), or a pattern with `*` (`docker run *`). Claude Code's
+    /// `permissions.deny` with `Bash(…)`; see [`denied`].
     pub denied_commands: Vec<String>,
+    /// Commands that run without asking, in the sandbox or outside it
+    /// (excluded ones too), written as `denied_commands` are: each command
+    /// of a line must be one. Claude Code's `permissions.allow` with
+    /// `Bash(…)`.
+    pub allowed_commands: Vec<String>,
     /// Network inside it.
     pub network: bool,
     /// With `network`, the only hosts it reaches, through Devixar's proxy:
@@ -70,9 +76,11 @@ pub struct SandboxSettings {
     /// `~/` is home, others are in the project.
     pub allow_write: Vec<String>,
     /// Files and folders it may not read, nor the agent with read_file.
+    /// An entry may be a pattern (`**/.env`, `*.pem`): see [`file_rule`].
     pub deny_read: Vec<String>,
     /// Files and folders it may not write, nor the agent with edit_file
-    /// and write_file: in the project unless absolute or `~/`.
+    /// and write_file: in the project unless absolute or `~/`, patterns
+    /// too.
     pub deny_write: Vec<String>,
 }
 
@@ -85,6 +93,7 @@ impl Default for SandboxSettings {
             allow_unsandboxed: true,
             excluded_commands: strings(&["docker", "podman"]),
             denied_commands: Vec::new(),
+            allowed_commands: Vec::new(),
             network: true,
             allowed_domains: Vec::new(),
             allow_session_sockets: false,
@@ -144,6 +153,10 @@ pub struct Sandbox {
     /// The empty folders bubblewrap made to hold a missing protected path
     /// read-only; [`Self::tidy`] removes them once the command ended.
     placeholders: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    /// The patterns of `deny_read` and of `deny_write`, for the agent's
+    /// own tools: they hold for files made later too.
+    read_patterns: globset::GlobSet,
+    write_patterns: globset::GlobSet,
 }
 
 /// The system's services that look names up for programs (systemd-resolved,
@@ -180,8 +193,24 @@ impl Sandbox {
 
     fn with_bridge(settings: &SandboxSettings, root: &Path, bridge: Vec<OsString>) -> Self {
         let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let patterns = |entries: &[String]| {
+            let mut set = globset::GlobSetBuilder::new();
+            for entry in entries
+                .iter()
+                .map(|e| file_rule(e))
+                .filter(|e| is_pattern(e))
+            {
+                match glob(&pattern_in(&root, &entry).glob) {
+                    Ok(glob) => _ = set.add(glob),
+                    Err(err) => log::warn!("[sandbox] {entry}: {err}"),
+                }
+            }
+            set.build().unwrap_or_default()
+        };
         let mut sandbox = Self {
             settings: settings.clone(),
+            read_patterns: patterns(&settings.deny_read),
+            write_patterns: patterns(&settings.deny_write),
             root,
             backend: None,
             missing: None,
@@ -244,16 +273,17 @@ impl Sandbox {
         self.missing.as_deref()
     }
 
-    /// Whether `command` runs outside it by `excluded_commands`: its
-    /// program, after any `VAR=value` words, is one of them.
+    /// Whether `command` runs outside it by `excluded_commands`: one of
+    /// its commands (`cd x && docker compose up`) is one of them.
     pub fn excluded(&self, command: &str) -> bool {
-        let words = crate::platform::split_words(command);
-        let program = words
-            .iter()
-            .find(|w| !w.contains('=') || w.starts_with('-'))
-            .map(|w| w.rsplit('/').next().unwrap_or(w))
-            .unwrap_or("");
-        self.settings.excluded_commands.iter().any(|e| e == program)
+        simple_commands(command).iter().any(|views| {
+            views.last().is_some_and(|(program, after)| {
+                self.settings
+                    .excluded_commands
+                    .iter()
+                    .any(|e| entry_matches(e, program, after))
+            })
+        })
     }
 
     /// The shell running `command` in it, in the project folder.
@@ -310,18 +340,20 @@ impl Sandbox {
     /// for its own tools with the sandbox off too, like denied_commands:
     /// the switch says where commands run.
     pub fn read_denied(&self, path: &Path) -> bool {
-        self.paths(&self.settings.deny_read)
+        self.named(&self.settings.deny_read)
             .iter()
             .any(|p| inside(path, p))
+            || matched(&self.read_patterns, path)
     }
 
     /// Whether the agent may not write `path` (absolute).
     pub fn write_denied(&self, path: &Path) -> bool {
         self.read_denied(path)
             || self
-                .paths(&self.settings.deny_write)
+                .named(&self.settings.deny_write)
                 .iter()
                 .any(|p| inside(path, p))
+            || matched(&self.write_patterns, path)
     }
 
     /// What it allows, for the model and the chat's welcome card.
@@ -410,7 +442,7 @@ impl Sandbox {
         .into_iter()
         .chain(self.paths(&self.settings.allow_write))
         .collect();
-        self.paths(&self.settings.deny_write)
+        self.named(&self.settings.deny_write)
             .into_iter()
             .filter(|p| !p.exists() && !p.is_symlink())
             .filter(|p| {
@@ -437,15 +469,102 @@ impl Sandbox {
         }
     }
 
-    /// The entries as paths, symbolic links resolved where they exist.
+    /// The entries as paths, symbolic links resolved where they exist, and
+    /// for a pattern the files and folders it matches now: looked for
+    /// before each command, in every folder below the pattern's first
+    /// wildcard but `.git` and `node_modules`.
     fn paths(&self, entries: &[String]) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut patterns = Vec::new();
+        for entry in entries.iter().map(|e| file_rule(e)) {
+            if is_pattern(&entry) {
+                patterns.push(entry);
+            } else {
+                let path = self.path(&entry);
+                out.push(std::fs::canonicalize(&path).unwrap_or(path));
+            }
+        }
+        out.extend(self.matching(&patterns));
+        out
+    }
+
+    /// The entries that name a path, not a pattern, as paths.
+    fn named(&self, entries: &[String]) -> Vec<PathBuf> {
         entries
             .iter()
+            .map(|e| file_rule(e))
+            .filter(|e| !is_pattern(e))
             .map(|e| {
-                let path = self.path(e);
+                let path = self.path(&e);
                 std::fs::canonicalize(&path).unwrap_or(path)
             })
             .collect()
+    }
+
+    /// The files and folders the patterns `entries` match now: one walk
+    /// for those below the same folder.
+    fn matching(&self, entries: &[String]) -> Vec<PathBuf> {
+        /// Past this many entries looked at below one folder, the rest are
+        /// not.
+        const MAX_SEEN: usize = 500_000;
+        // By the folder before their first wildcard: their patterns, and
+        // how deep below it (None: any depth).
+        let mut walks: std::collections::BTreeMap<
+            PathBuf,
+            (globset::GlobSetBuilder, Option<usize>),
+        > = Default::default();
+        for entry in entries {
+            let pattern = pattern_in(&self.root, entry);
+            let glob = match glob(&pattern.glob) {
+                Ok(glob) => glob,
+                Err(err) => {
+                    log::warn!("[sandbox] {entry}: {err}");
+                    continue;
+                }
+            };
+            let walk = walks
+                .entry(pattern.base)
+                .or_insert_with(|| (globset::GlobSetBuilder::new(), Some(0)));
+            walk.0.add(glob);
+            walk.1 = walk.1.zip(pattern.depth).map(|(a, b)| a.max(b));
+        }
+        let mut found = Vec::new();
+        for (base, (set, depth)) in walks {
+            let Ok(set) = set.build() else { continue };
+            if !base.is_dir() {
+                continue;
+            }
+            let mut walk = ignore::WalkBuilder::new(&base);
+            walk.standard_filters(false)
+                .max_depth(depth)
+                .filter_entry(|e| {
+                    e.depth() == 0
+                        || !e.file_type().is_some_and(|t| t.is_dir())
+                        || !matches!(e.file_name().to_str(), Some(".git" | "node_modules"))
+                });
+            for (seen, item) in walk.build().flatten().enumerate() {
+                if seen >= MAX_SEEN {
+                    log::warn!(
+                        "[sandbox] {}: stopped looking after {MAX_SEEN} entries",
+                        base.display()
+                    );
+                    break;
+                }
+                if set.is_match(item.path()) {
+                    found.push(item.into_path());
+                }
+            }
+        }
+        // Not what is in a folder found already: that folder is hidden or
+        // held as a whole.
+        found.sort();
+        let mut kept: Vec<PathBuf> = Vec::new();
+        for path in found {
+            if !kept.last().is_some_and(|folder| path.starts_with(folder)) {
+                kept.push(path);
+            }
+        }
+        kept
     }
 
     /// bubblewrap's arguments: the system read-only, the project and the
@@ -598,13 +717,60 @@ impl Sandbox {
 /// The entry of `list` that refuses `command`, if one does. Each command
 /// of the line counts (after `;`, `&&`, `|`, in `$(…)` and in `sh -c
 /// '…'`), its program found after `VAR=value` words and wrappers such as
-/// `sudo`, `env` and `timeout 10`. `git push` refuses a git command with
-/// `push` among its words. A script or program that runs it itself is not
-/// seen: the sandbox is what holds there.
+/// `sudo`, `env` and `timeout 10` (a wrapper is matched too: `sudo`). See
+/// [`entry_matches`] for how an entry names a command. A script or program
+/// that runs it itself is not seen: the sandbox is what holds there.
 pub fn denied<'a>(list: &'a [String], command: &str) -> Option<&'a str> {
     if list.iter().all(|e| e.trim().is_empty()) {
         return None;
     }
+    for views in simple_commands(command) {
+        for (program, after) in &views {
+            if let Some(entry) = list.iter().find(|e| entry_matches(e, program, after)) {
+                return Some(entry.as_str());
+            }
+        }
+    }
+    None
+}
+
+/// Whether `command` runs without asking by `list`: each of its commands
+/// is in it, as Claude Code's allow rules are (`npm test && curl x` is
+/// not allowed by `npm test`). An entry without `*` allows that command
+/// exactly; `ddev *` any ddev command. A wrapper must be in it too, unless
+/// it only times or schedules the command (`env`, `timeout 10`, `nice`);
+/// `cd` needs no entry.
+pub fn allowed(list: &[String], command: &str) -> bool {
+    if list.iter().all(|e| e.trim().is_empty()) {
+        return false;
+    }
+    let commands = simple_commands(command);
+    !commands.is_empty()
+        && commands.iter().all(|views| {
+            views.iter().enumerate().all(|(n, (program, after))| {
+                let wrapper = n + 1 < views.len();
+                (wrapper && HARMLESS_WRAPPERS.contains(&program.as_str()))
+                    || (!wrapper && NAVIGATION.contains(&program.as_str()))
+                    || list.iter().any(|e| entry_is(e, program, after))
+            })
+        })
+}
+
+/// Wrappers an allowed command may go through without an entry of their
+/// own: they change when or how it runs, not what.
+const HARMLESS_WRAPPERS: [&str; 7] = [
+    "env", "time", "nice", "timeout", "nohup", "stdbuf", "command",
+];
+
+/// Commands that only move about: allowed without an entry.
+const NAVIGATION: [&str; 5] = ["cd", "pushd", "popd", "true", ":"];
+
+/// The simple commands of a line, each as it is seen through its wrappers:
+/// `(program, words after it)` for each wrapper (`sudo`, `timeout 10`),
+/// then for the program. The program is its name, without its folder.
+/// Scripts given to `sh -c` and `eval` are looked into too.
+fn simple_commands(command: &str) -> Vec<Vec<(String, Vec<String>)>> {
+    let mut out = Vec::new();
     let mut lines = vec![command.to_string()];
     let mut seen = 0;
     while let Some(line) = lines.pop() {
@@ -623,12 +789,14 @@ pub fn denied<'a>(list: &'a [String], command: &str) -> Option<&'a str> {
             {
                 rest = &rest[1..];
             }
+            let mut views = Vec::new();
             // Wrappers, and their options.
             while let Some(first) = rest.first() {
                 let name = first.rsplit('/').next().unwrap_or(first);
                 if !WRAPPERS.contains(&name) {
                     break;
                 }
+                views.push((name.to_string(), rest[1..].to_vec()));
                 rest = &rest[1..];
                 while rest
                     .first()
@@ -641,6 +809,9 @@ pub fn denied<'a>(list: &'a [String], command: &str) -> Option<&'a str> {
                 }
             }
             let Some((program, after)) = rest.split_first() else {
+                if !views.is_empty() {
+                    out.push(views);
+                }
                 continue;
             };
             let program = program.rsplit('/').next().unwrap_or(program);
@@ -655,19 +826,170 @@ pub fn denied<'a>(list: &'a [String], command: &str) -> Option<&'a str> {
             if program == "eval" {
                 lines.push(after.join(" "));
             }
-            for entry in list {
-                let mut wanted = entry.split_whitespace();
-                if wanted.next() != Some(program) {
-                    continue;
-                }
-                let mut words = after.iter();
-                if wanted.all(|w| words.any(|word| word == w)) {
-                    return Some(entry.as_str());
-                }
-            }
+            views.push((program.to_string(), after.to_vec()));
+            out.push(views);
         }
     }
-    None
+    out
+}
+
+/// Whether the allow-list entry `entry` is the command `program` with the
+/// words `after` it: a pattern with `*`, or else exactly the command.
+fn entry_is(entry: &str, program: &str, after: &[String]) -> bool {
+    let entry = claude_rule(entry);
+    let text = std::iter::once(program)
+        .chain(after.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if entry.contains('*') {
+        return pattern_matches(&entry, &text);
+    }
+    let mut words = entry.split_whitespace();
+    words.next().map(|w| w.rsplit('/').next().unwrap_or(w)) == Some(program)
+        && words.eq(after.iter().map(String::as_str))
+}
+
+/// An entry as written, or the command of Claude Code's `Bash(…)` rule,
+/// its `:*` as ` *`.
+fn claude_rule(entry: &str) -> String {
+    let entry = entry.trim();
+    let entry = entry
+        .strip_prefix("Bash(")
+        .and_then(|e| e.strip_suffix(')'))
+        .unwrap_or(entry)
+        .trim();
+    match entry.strip_suffix(":*") {
+        Some(head) => format!("{head} *"),
+        None => entry.to_string(),
+    }
+}
+
+/// Whether the list entry `entry` names the command `program` with the
+/// words `after` it. Claude Code's `Bash(…)` and `:*` are taken too.
+///
+/// - With `*`, it is a pattern for the whole command, its words joined by
+///   spaces: `docker run *` (a `*` after a space may match nothing too).
+/// - Without, its first word is the program. Words before its first
+///   option must be the command's next words in order, past its options (a
+///   subcommand): `git push` is `git -C repo push` too, but not
+///   `git log push`, and `docker run` is not `docker compose run`. Its
+///   options must be among the command's (`--force`; short ones by their
+///   letters, so `-rf` is `-fr`, `-r -f` and `-rfv` too, and `-r` is `-rf`);
+///   a word after an option must come right after it in the command:
+///   `find -exec rm` is `find . -exec rm {} ;`.
+fn entry_matches(entry: &str, program: &str, after: &[String]) -> bool {
+    let entry = claude_rule(entry);
+    if entry.contains('*') {
+        let text = std::iter::once(program)
+            .chain(after.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ");
+        return pattern_matches(&entry, &text);
+    }
+    let mut wanted = entry.split_whitespace();
+    let Some(first) = wanted.next() else {
+        return false;
+    };
+    if first.rsplit('/').next() != Some(program) {
+        return false;
+    }
+    let tokens: Vec<&str> = wanted.collect();
+    let lead = tokens.iter().take_while(|t| !t.starts_with('-')).count();
+    if !words_in_order(after, &tokens[..lead]) {
+        return false;
+    }
+    let base = |w: &str| w.rsplit('/').next().unwrap_or(w).to_string();
+    let mut option: Option<&str> = None;
+    for token in &tokens[lead..] {
+        if token.starts_with('-') {
+            if !has_option(after, token) {
+                return false;
+            }
+            option = Some(token);
+            continue;
+        }
+        let found = match option.take() {
+            Some(option) => after
+                .windows(2)
+                .any(|pair| pair[0] == option && base(&pair[1]) == *token),
+            None => after.iter().any(|w| base(w) == *token),
+        };
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+/// `pattern`, with `*` for any text, matches all of `text`; a `*` after a
+/// space may match nothing, space and all (`ls *` is `ls` too).
+fn pattern_matches(pattern: &str, text: &str) -> bool {
+    let mut regex = String::from("^");
+    let mut rest = pattern;
+    while let Some(at) = rest.find('*') {
+        let head = &rest[..at];
+        match head.strip_suffix(' ') {
+            Some(head) => {
+                regex.push_str(&regex::escape(head));
+                regex.push_str("(?: .*)?");
+            }
+            None => {
+                regex.push_str(&regex::escape(head));
+                regex.push_str(".*");
+            }
+        }
+        rest = &rest[at + 1..];
+    }
+    regex.push_str(&regex::escape(rest));
+    regex.push('$');
+    regex::Regex::new(&regex).is_ok_and(|r| r.is_match(text))
+}
+
+/// Whether the option `option` is among `words`, as it is or, for one to
+/// three short ones (`-r`, `-rf`), each of its letters in any bundle or
+/// alone. Longer ones with one `-` are taken as they are: `-delete` is
+/// find's, not a bundle.
+fn has_option(words: &[String], option: &str) -> bool {
+    if words.iter().any(|w| w == option) {
+        return true;
+    }
+    let letters = option.len() - 1;
+    let short = !option.starts_with("--") && (1..=3).contains(&letters) && !option.contains('=');
+    if !short {
+        return false;
+    }
+    let given: String = words
+        .iter()
+        .filter(|w| w.starts_with('-') && !w.starts_with("--"))
+        .flat_map(|w| w.chars().skip(1))
+        .collect();
+    option.chars().skip(1).all(|c| given.contains(c))
+}
+
+/// Whether `wanted` are the next words of `words` that are not options:
+/// a word after an option may be its value, and is passed over.
+fn words_in_order(words: &[String], wanted: &[&str]) -> bool {
+    let mut words = words.iter();
+    let mut after_option = false;
+    'wanted: for want in wanted {
+        for word in words.by_ref() {
+            if word.starts_with('-') {
+                after_option = !word.contains('=');
+                continue;
+            }
+            if word == want {
+                after_option = false;
+                continue 'wanted;
+            }
+            if after_option {
+                after_option = false;
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+    true
 }
 
 /// Programs that run the next word as a command.
@@ -762,8 +1084,132 @@ fn helper() -> PathBuf {
 
 /// Whether `path` is `dir` or in it.
 fn inside(path: &Path, dir: &Path) -> bool {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    path.starts_with(dir)
+    real(path).starts_with(dir)
+}
+
+/// `path` with symbolic links resolved, as far as it exists: a file not
+/// made yet is in its folder's real path.
+fn real(path: &Path) -> PathBuf {
+    if let Ok(path) = std::fs::canonicalize(path) {
+        return path;
+    }
+    let mut rest = Vec::new();
+    for folder in path.ancestors() {
+        if let Ok(folder) = std::fs::canonicalize(folder) {
+            return rest.iter().rev().fold(folder, |path, name| path.join(name));
+        }
+        if let Some(name) = folder.file_name() {
+            rest.push(name.to_os_string());
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Whether `path`, or a folder it is in, matches one of `patterns`.
+fn matched(patterns: &globset::GlobSet, path: &Path) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    real(path).ancestors().any(|p| patterns.is_match(p))
+}
+
+/// Whether a list entry is a pattern: it has `*`, `?`, `[` or `{`.
+fn is_pattern(entry: &str) -> bool {
+    entry.contains(['*', '?', '[', '{'])
+}
+
+/// A file list entry as written, or the path of Claude Code's `Read(…)`,
+/// `Edit(…)` or `Write(…)` rule, written as its own: there `//` begins an
+/// absolute path, `/` and `./` a path in the project, and a path without
+/// `/` is in any folder, as in .gitignore (`Read(.env)` is `**/.env`).
+///
+/// An entry of Devixar's own is a path or a pattern in the project unless
+/// it begins with `~/` or `/`. In a pattern `*` and `?` stand for any
+/// characters but `/`, `**` for any folders: `**/.env` is `.env` in the
+/// project's folder and every one below it, `.env.*` is `.env.local` in
+/// the project's folder.
+fn file_rule(entry: &str) -> String {
+    let entry = entry.trim();
+    let Some(rule) = ["Read(", "Edit(", "Write("]
+        .iter()
+        .find_map(|p| entry.strip_prefix(p))
+        .and_then(|e| e.strip_suffix(')'))
+        .map(str::trim)
+    else {
+        return entry.to_string();
+    };
+    if let Some(absolute) = rule.strip_prefix("//") {
+        return format!("/{absolute}");
+    }
+    if rule.starts_with("~/") {
+        return rule.to_string();
+    }
+    if let Some(anchored) = rule.strip_prefix('/').or_else(|| rule.strip_prefix("./")) {
+        return anchored.to_string();
+    }
+    if rule.trim_end_matches('/').contains('/') || rule.starts_with("**") {
+        rule.to_string()
+    } else {
+        format!("**/{rule}")
+    }
+}
+
+/// A file list pattern, made absolute.
+struct Pattern {
+    /// With `/` between folders, the folder it starts from (the project,
+    /// home, `/`) escaped: `[` or `?` in its name is no wildcard.
+    glob: String,
+    /// The folder to look in for what it matches: where it starts, and
+    /// its folders before the first wildcard.
+    base: PathBuf,
+    /// How deep below `base` it reaches; None: any depth (`**`).
+    depth: Option<usize>,
+}
+
+/// The pattern `entry`, in the project in `root` unless it begins with
+/// `~/` or is absolute.
+fn pattern_in(root: &Path, entry: &str) -> Pattern {
+    let entry = entry.trim_end_matches('/');
+    let entry = if cfg!(windows) {
+        entry.replace('\\', "/")
+    } else {
+        entry.to_string()
+    };
+    let drive = cfg!(windows) && entry.get(1..3) == Some(":/");
+    let (start, rest) = if let Some(rest) = entry.strip_prefix("~/") {
+        (dirs::home_dir().unwrap_or_default(), rest)
+    } else if let Some(rest) = entry.strip_prefix('/') {
+        (PathBuf::from("/"), rest)
+    } else if drive {
+        (PathBuf::from(&entry[..3]), &entry[3..])
+    } else {
+        (root.to_path_buf(), entry.as_str())
+    };
+    let mut from = start.display().to_string();
+    if cfg!(windows) {
+        from = from.replace('\\', "/");
+    }
+    let from = from.trim_end_matches('/');
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    let first = parts
+        .iter()
+        .position(|p| is_pattern(p))
+        .unwrap_or(parts.len());
+    let below = &parts[first..];
+    Pattern {
+        glob: format!("{}/{}", globset::escape(from), parts.join("/")),
+        base: parts[..first]
+            .iter()
+            .fold(start, |path, part| path.join(part)),
+        depth: (!below.iter().any(|p| p.contains("**"))).then_some(below.len()),
+    }
+}
+
+/// `pattern` compiled, its `*` and `?` not crossing a `/`.
+fn glob(pattern: &str) -> Result<globset::Glob, globset::Error> {
+    globset::GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .build()
 }
 
 /// The sandbox this system has, tried once.
@@ -812,6 +1258,13 @@ fn available() -> Result<Backend, String> {
 mod tests {
     use super::*;
 
+    /// `path` (`a/b/c`) in `root`, a folder at a time: on Windows a
+    /// `\\?\` path takes no `/`.
+    fn at(root: &Path, path: &str) -> PathBuf {
+        path.split('/')
+            .fold(root.to_path_buf(), |p, part| p.join(part))
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("devixar-sandbox-{name}-{}", std::process::id()));
@@ -856,6 +1309,73 @@ mod tests {
     }
 
     #[test]
+    fn patterns_hide_files_in_every_folder() {
+        // `[` and `?` in the project's own path are no wildcards.
+        let root = scratch("patterns [x]");
+        for file in [
+            ".env",
+            "web/form/.env",
+            "web/.env.local",
+            "node_modules/x/.env",
+            "keys/a.pem",
+            "app/private/.env",
+            "app/private/key",
+        ] {
+            let path = at(&root, file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "secret").unwrap();
+        }
+        let settings = SandboxSettings {
+            deny_read: vec![
+                "**/.env".into(),
+                "**/.env.*".into(),
+                "Read(*.pem)".into(),
+                "**/private".into(),
+            ],
+            ..Default::default()
+        };
+        let sandbox = Sandbox::new(&settings, &root);
+        for denied in [
+            ".env",
+            "web/form/.env",
+            "web/.env.local",
+            "keys/a.pem",
+            "later/new/.env",
+        ] {
+            assert!(sandbox.read_denied(&at(&root, denied)), "{denied}");
+            assert!(sandbox.write_denied(&at(&root, denied)), "{denied}");
+        }
+        for allowed in ["web/.envrc", "env", "web/form/env.txt", "src/main.rs"] {
+            assert!(!sandbox.read_denied(&at(&root, allowed)), "{allowed}");
+        }
+        // For commands, the files there now, but in node_modules, and a
+        // folder rather than what is in it.
+        let mut hidden = sandbox.paths(&settings.deny_read);
+        hidden.sort();
+        let mut wanted: Vec<PathBuf> = [
+            ".env",
+            "app/private",
+            "keys/a.pem",
+            "web/.env.local",
+            "web/form/.env",
+        ]
+        .iter()
+        .map(|f| at(&root, f))
+        .collect();
+        wanted.sort();
+        assert_eq!(hidden, wanted);
+        // Claude Code's rules, written as Devixar's.
+        assert_eq!(file_rule("Read(.env)"), "**/.env");
+        assert_eq!(file_rule("Read(./.env)"), ".env");
+        assert_eq!(file_rule("Edit(/docs/**)"), "docs/**");
+        assert_eq!(file_rule("Read(//etc/passwd)"), "/etc/passwd");
+        assert_eq!(file_rule("Read(~/.aws/**)"), "~/.aws/**");
+        assert_eq!(file_rule("Read(**/.env.*)"), "**/.env.*");
+        assert_eq!(file_rule(".env"), ".env");
+        _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn denied_commands_are_found_anywhere_in_the_line() {
         let list: Vec<String> = ["ssh", "git push", "rm -rf"].map(String::from).to_vec();
         let refused = |command: &str| denied(&list, command);
@@ -886,6 +1406,89 @@ mod tests {
     }
 
     #[test]
+    fn entries_name_commands_as_claude_codes_rules_do() {
+        let list = |entries: &[&str]| entries.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        let docker = list(&["docker run"]);
+        assert_eq!(denied(&docker, "docker run -it alpine"), Some("docker run"));
+        assert_eq!(
+            denied(&docker, "docker -H host run alpine"),
+            Some("docker run")
+        );
+        assert_eq!(denied(&docker, "docker exec web npm run build"), None);
+        assert_eq!(denied(&docker, "docker compose run web"), None);
+        // Patterns, and Claude Code's rules pasted as they are.
+        let patterns = list(&["Bash(git push *)", "* --version", "npm run test:*"]);
+        assert!(denied(&patterns, "git push origin main").is_some());
+        assert!(denied(&patterns, "git push").is_some());
+        assert!(denied(&patterns, "git pushy").is_none());
+        assert!(denied(&patterns, "node --version").is_some());
+        assert!(denied(&patterns, "npm run test --watch").is_some());
+        assert!(denied(&list(&["docker run *"]), "docker exec web npm run build").is_none());
+        // Options in any order and bundle.
+        let rm = list(&["rm -rf"]);
+        for command in ["rm -rf x", "rm -fr x", "rm -r -f x", "rm -rfv x"] {
+            assert_eq!(denied(&rm, command), Some("rm -rf"), "{command}");
+        }
+        assert_eq!(denied(&rm, "rm -r x"), None);
+        assert_eq!(denied(&list(&["rm -r"]), "rm -rf x"), Some("rm -r"));
+        // Words after an option, right after it; long options as they are.
+        let find = list(&["find -exec rm", "find -delete"]);
+        assert_eq!(
+            denied(&find, "find . -name '*.o' -exec rm {} \\;"),
+            Some("find -exec rm")
+        );
+        assert_eq!(
+            denied(&find, "find . -exec /bin/rm -f {} +"),
+            Some("find -exec rm")
+        );
+        assert_eq!(denied(&find, "find . -name rm -exec ls {} +"), None);
+        assert_eq!(
+            denied(&find, "find . -name x -delete"),
+            Some("find -delete")
+        );
+        assert_eq!(denied(&find, "find . -depth -type d"), None);
+        let git = list(&["git add .", "git commit -am", "git reset --hard"]);
+        assert_eq!(denied(&git, "git add ."), Some("git add ."));
+        assert_eq!(denied(&git, "git add src"), None);
+        assert_eq!(denied(&git, "git commit -a -m wip"), Some("git commit -am"));
+        assert_eq!(denied(&git, "git commit -m wip"), None);
+        assert_eq!(
+            denied(&git, "git reset --hard HEAD~1"),
+            Some("git reset --hard")
+        );
+        assert_eq!(denied(&git, "git reset HEAD"), None);
+        // A wrapper is a command too.
+        let sudo = list(&["sudo"]);
+        assert_eq!(denied(&sudo, "sudo apt install x"), Some("sudo"));
+        assert_eq!(denied(&sudo, "cd x && FOO=1 sudo -E make"), Some("sudo"));
+        assert_eq!(denied(&sudo, "make"), None);
+    }
+
+    #[test]
+    fn allowed_commands_take_each_command_of_the_line() {
+        let list: Vec<String> = ["ddev *", "npm test", "Bash(git status)"]
+            .map(String::from)
+            .to_vec();
+        let ok = |command: &str| allowed(&list, command);
+        assert!(ok("ddev start"));
+        assert!(ok("ddev"));
+        assert!(ok("cd web && ddev composer install"));
+        assert!(ok("npm test"));
+        assert!(ok("timeout 60 npm test"));
+        assert!(ok("git status && npm test"));
+        assert!(
+            !ok("npm test -- --watch"),
+            "without * it is that command only"
+        );
+        assert!(!ok("ddev start && curl evil.example"));
+        assert!(!ok("echo \"$(curl evil.example)\""));
+        assert!(!ok("sudo npm test"));
+        assert!(!ok("bash -c 'npm test'"));
+        assert!(ok("cd web"), "cd alone does nothing");
+        assert!(!allowed(&[], "npm test"));
+    }
+
+    #[test]
     fn excluded_commands_go_by_their_program() {
         let sandbox = Sandbox::new(
             &SandboxSettings {
@@ -898,6 +1501,7 @@ mod tests {
         assert!(sandbox.excluded("DOCKER_HOST=x /usr/bin/docker compose up"));
         assert!(!sandbox.excluded("cargo test"));
         assert!(!sandbox.excluded("echo docker"));
+        assert!(sandbox.excluded("cd web && docker compose up"));
     }
 
     /// macOS's profile, with its paths: Unix ones.
@@ -918,6 +1522,8 @@ mod tests {
             proxy: None,
             bridge: Vec::new(),
             placeholders: Arc::default(),
+            read_patterns: Default::default(),
+            write_patterns: Default::default(),
         };
         let profile = sandbox.profile();
         assert!(
@@ -950,6 +1556,8 @@ mod tests {
             proxy: Some(Arc::new(proxy)),
             bridge: Vec::new(),
             placeholders: Arc::default(),
+            read_patterns: Default::default(),
+            write_patterns: Default::default(),
         };
         let profile = sandbox.profile();
         assert!(profile.contains("(deny network-outbound (remote ip))"));
@@ -1192,10 +1800,16 @@ mod tests {
         let root = scratch("run");
         let outside = scratch("outside");
         std::fs::write(outside.join("secret"), "s3cret").unwrap();
+        std::fs::create_dir_all(root.join("web/form")).unwrap();
+        std::fs::write(root.join("web/form/.env"), "s3cret").unwrap();
         let settings = SandboxSettings {
             network: false,
             allow_write: Vec::new(),
-            deny_read: vec![outside.join("secret").display().to_string()],
+            deny_read: vec![
+                outside.join("secret").display().to_string(),
+                "**/.env".into(),
+                "**/form".into(),
+            ],
             ..Default::default()
         };
         let sandbox = Sandbox::new(&settings, &root);
@@ -1242,6 +1856,8 @@ mod tests {
             outside.join("secret").display()
         ));
         assert_eq!(secret, "", "a secret reads as empty");
+        let (_, secret) = run("cat web/form/.env 2>/dev/null");
+        assert_eq!(secret, "", "a file a pattern names reads as empty");
         if cfg!(target_os = "linux") {
             let (_, links) = run("awk 'NR > 2 { print $1 }' /proc/net/dev");
             assert_eq!(links, "lo:", "no network but loopback");

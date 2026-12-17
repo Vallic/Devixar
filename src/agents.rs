@@ -216,7 +216,7 @@ pub fn remote_models(host: &str) -> anyhow::Result<Vec<String>> {
         .models
         .into_iter()
         .map(|m| m.name)
-        .filter(|n| !is_embedding_model(n))
+        .filter(|n| !is_non_chat_model(n))
         .collect())
 }
 
@@ -266,17 +266,42 @@ fn parse_ollama_list(text: &str) -> Vec<String> {
     text.lines()
         .skip(1)
         .filter_map(|line| line.split_whitespace().next())
-        .filter(|name| !is_embedding_model(name))
+        .filter(|name| !is_non_chat_model(name))
         .map(str::to_string)
         .collect()
 }
 
-pub(crate) fn is_embedding_model(name: &str) -> bool {
+/// A model that does not chat, by its name: embeddings, rerankers,
+/// speech, images, moderation. Judged on the name's last part, so
+/// `BAAI/bge-m3` and `bge-m3:latest` alike.
+pub(crate) fn is_non_chat_model(name: &str) -> bool {
     let lower = name.to_lowercase();
-    lower.contains("embed")
-        || lower.starts_with("bge")
-        || lower.starts_with("all-minilm")
-        || lower.contains("rerank")
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    [
+        "embed",
+        "rerank",
+        "minilm",
+        "mpnet",
+        "colbert",
+        "moderation",
+        "dall-e",
+        "-tts",
+    ]
+    .iter()
+    .any(|part| base.contains(part))
+        || [
+            "bge",
+            "e5-",
+            "multilingual-e5",
+            "gte-",
+            "whisper",
+            "tts-",
+            "clip",
+            "stable-diffusion",
+            "flux",
+        ]
+        .iter()
+        .any(|start| base.starts_with(start))
 }
 
 /// "Name = command" from the settings input.
@@ -301,6 +326,38 @@ mod tests {
                     bge-m3:latest    790764642607    1.2 GB    6 weeks ago\n\
                     nomic-embed-text:latest 0a109f422b47 274 MB 2 months ago\n";
         assert_eq!(parse_ollama_list(text), ["gemma4:e4b", "qwen3.5:4b"]);
+    }
+
+    #[test]
+    fn models_that_do_not_chat_are_known_by_name() {
+        for name in [
+            "BAAI/bge-m3",
+            "baai/bge-m3",
+            "bge-reranker-v2-m3",
+            "intfloat/multilingual-e5-large",
+            "thenlper/gte-large",
+            "sentence-transformers/all-MiniLM-L6-v2",
+            "text-embedding-3-small",
+            "jina-embeddings-v3",
+            "whisper-large-v3",
+            "openai/gpt-4o-mini-tts",
+            "omni-moderation-latest",
+            "black-forest-labs/FLUX.1-schnell",
+        ] {
+            assert!(is_non_chat_model(name), "{name}");
+        }
+        for name in [
+            "zai-org/GLM-5.3-Flash",
+            "Qwen/Qwen4-35B-A3B",
+            "qwen3.5:4b",
+            "Aleph-Alpha/Kolibri-1",
+            "meta-llama/Llama-Guard-4",
+            "mistral/devstral-3",
+            "gemma4:e4b",
+            "deepseek/v4",
+        ] {
+            assert!(!is_non_chat_model(name), "{name}");
+        }
     }
 
     #[test]

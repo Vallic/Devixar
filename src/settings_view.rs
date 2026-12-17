@@ -889,7 +889,28 @@ fn agents_page(
                 ),
             ),
         )
-        .group(section("Devixar Agent").item(ai_providers_item()))
+        .group(
+            section("Devixar Agent").item(ai_providers_item()).item(
+                SettingItem::new(
+                    "Model calls per prompt",
+                    SettingField::number_input(
+                        NumberFieldOptions {
+                            min: 0.,
+                            max: 10000.,
+                            step: 10.,
+                        },
+                        |cx| Settings::global(cx).agent_max_steps as f64,
+                        |value, cx| save("agent_max_steps", value.round() as i64, cx),
+                    )
+                    .default_value(crate::builtin_agent::DEFAULT_MAX_STEPS as f64),
+                )
+                .description(
+                    "How many times Devixar Agent may call the model for one prompt: each round of \
+                     reading, searching, editing or running a command is one. At the limit it stops, \
+                     and \"go on\" carries on. 0: no limit; Esc stops it any time.",
+                ),
+            ),
+        )
         .group(sandbox_section(probed.sandbox_missing.as_deref()))
         .group(
             section("Ollama")
@@ -960,7 +981,8 @@ fn sandbox_section(missing: Option<&str>) -> SettingGroup {
             .description(
                 "Files and folders that commands, the agent's read_file and its search cannot read: \
                  keys, tokens and other secrets. ~ is your home folder; in the project unless they \
-                 start with ~/ or /. Commas between them.",
+                 start with ~/ or /. Patterns too: **/.env is .env in every folder of the project, \
+                 *.pem those in its top folder. Commas between them.",
             ),
         )
         .item(
@@ -972,8 +994,8 @@ fn sandbox_section(missing: Option<&str>) -> SettingGroup {
             .description(
                 "Files and folders that stay read-only, for commands and the agent's own edits: ones \
                  that could make Devixar, Git or another editor run something later. In the project, \
-                 unless they start with ~/ or /. One not there yet cannot be made either. Commas \
-                 between them.",
+                 unless they start with ~/ or /; patterns such as **/.env too. One not there yet \
+                 cannot be made either. Commas between them.",
             ),
         )
         .item(
@@ -1001,9 +1023,23 @@ fn sandbox_section(missing: Option<&str>) -> SettingGroup {
             )
             .layout(Axis::Vertical)
             .description(
-                "Never run, in the sandbox or outside it, also with the sandbox off: a program (ssh), or a \
-                 program and words after it (git push). Commas between them. Found anywhere in the command \
-                 line, after sudo or env, and in sh -c; a script that runs one itself is not seen.",
+                "Never run, in the sandbox or outside it, also with the sandbox off: a program (ssh, sudo), \
+                 a program and words after it (git push: also git -C repo push; rm -rf: also rm -fr), or a \
+                 pattern with * (docker run *). Claude Code's Bash(…) rules can be pasted. Commas between \
+                 them. Found anywhere in the command line, after sudo or env, and in sh -c; a script that \
+                 runs one itself is not seen.",
+            ),
+        )
+        .item(
+            SettingItem::new(
+                "Allowed commands",
+                list_input("sandbox.allowed_commands", |s| &s.sandbox.allowed_commands, false),
+            )
+            .layout(Axis::Vertical)
+            .description(
+                "Run without asking, in the sandbox or outside it (Excluded commands too), written as \
+                 Denied commands are: ddev *, npm test. Each command of a line must be one (npm test && \
+                 curl x asks). Commas between them. Claude Code's permissions.allow.",
             ),
         )
         .item(
@@ -1013,9 +1049,9 @@ fn sandbox_section(missing: Option<&str>) -> SettingGroup {
             )
             .layout(Axis::Vertical)
             .description(
-                "Programs that always run outside the sandbox, asking first: ones that need what it \
-                 takes away, such as docker's and podman's sockets. The program the command \
-                 starts with counts, not the words after it. Commas or spaces between them.",
+                "Programs that always run outside the sandbox, asking first (unless in Allowed \
+                 commands): ones that need what it takes away, such as docker's and podman's sockets. \
+                 A command line with one of them runs outside. Commas or spaces between them.",
             ),
         )
         .item(

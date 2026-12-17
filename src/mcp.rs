@@ -160,6 +160,8 @@ pub struct Tool {
 /// One running MCP server, its tools listed.
 pub struct Server {
     name: String,
+    /// What it says about using its tools, in its answer to `initialize`.
+    instructions: String,
     child: Child,
     stdin: ChildStdin,
     next_id: i64,
@@ -208,6 +210,7 @@ impl Server {
         let pending = Arc::new(Mutex::new(Vec::new()));
         let mut this = Self {
             name,
+            instructions: String::new(),
             child,
             stdin,
             next_id: 1,
@@ -215,7 +218,7 @@ impl Server {
         };
         this.read(stdout, pending);
         // The handshake, as the protocol wants it.
-        this.request(
+        let answer = this.request(
             "initialize",
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
@@ -228,6 +231,11 @@ impl Server {
             }),
             TIMEOUT,
         )?;
+        this.instructions = answer["instructions"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         _ = this.write(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
         Ok(this)
     }
@@ -420,6 +428,8 @@ fn blocks_text(answer: &Value) -> String {
 pub struct Pool {
     servers: Mutex<Vec<Server>>,
     tools: Vec<Tool>,
+    /// Each server's name and what it says about using its tools.
+    instructions: Vec<(String, String)>,
 }
 
 impl Pool {
@@ -427,6 +437,7 @@ impl Pool {
         let mut servers = Vec::new();
         let mut tools = Vec::new();
         let mut notes = Vec::new();
+        let mut instructions = Vec::new();
         for def in defs.iter().filter(|d| !d.disabled) {
             match Server::spawn(def, root) {
                 Ok(mut server) => match server.tools() {
@@ -436,6 +447,9 @@ impl Pool {
                     }
                     Ok(list) => {
                         tools.extend(list);
+                        if !server.instructions.is_empty() {
+                            instructions.push((server.name.clone(), server.instructions.clone()));
+                        }
                         servers.push(server);
                     }
                     Err(err) => {
@@ -450,6 +464,7 @@ impl Pool {
             Arc::new(Self {
                 servers: Mutex::new(servers),
                 tools,
+                instructions,
             }),
             notes,
         )
@@ -457,6 +472,11 @@ impl Pool {
 
     pub fn tools(&self) -> &[Tool] {
         &self.tools
+    }
+
+    /// Each server's name and what it says about using its tools.
+    pub fn instructions(&self) -> &[(String, String)] {
+        &self.instructions
     }
 
     /// Calls the tool `server__name` with `arguments`.
@@ -491,7 +511,8 @@ for line in sys.stdin:
         continue
     if m["method"] == "initialize":
         a = { "protocolVersion": m["params"]["protocolVersion"],
-              "capabilities": {}, "serverInfo": { "name": "fake", "version": "0" } }
+              "capabilities": {}, "serverInfo": { "name": "fake", "version": "0" },
+              "instructions": "Echo before you answer." }
     elif m["method"] == "tools/list":
         a = tools
     elif m["method"] == "tools/call":
@@ -602,6 +623,10 @@ mod tests {
         };
         let (pool, notes) = Pool::start(&[def], &dir);
         assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(
+            pool.instructions(),
+            [("fake".to_string(), "Echo before you answer.".to_string())]
+        );
         assert_eq!(pool.tools().len(), 1);
         assert_eq!(pool.tools()[0].call, "fake__echo");
         assert_eq!(

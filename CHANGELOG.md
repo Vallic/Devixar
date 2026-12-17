@@ -7,6 +7,63 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
+## [0.3.1] - 2026-12-17
+
+### Added
+
+- Devixar Agent in a terminal queues messages as the Agent tool window
+  does: what you type while it works shows beside the spinner, Enter
+  queues it, and queued messages are sent together when the turn ends (or
+  come back to the prompt box when you stop it).
+- Settings → Coding Agents → Devixar Agent → Model calls per prompt
+  (`agent_max_steps`): how far Devixar Agent goes on its own for one
+  prompt; 0 for no limit.
+- Devixar Agent stops when the model makes the same calls three times in
+  a row with the same results, instead of going round until the limit.
+- Sandbox: Allowed commands (`allowed_commands`, Claude Code's
+  `permissions.allow`): commands that run without asking, in the sandbox
+  or outside it, such as `ddev *`. Each command of the line must be one.
+- Sandbox: Denied and Allowed commands may be patterns (`docker run *`),
+  and Claude Code's `Bash(…)` rules can be pasted as they are. Hidden and
+  Protected files take patterns too (`**/.env` in every folder of the
+  project) and Claude Code's `Read(…)` and `Edit(…)` rules.
+- Devixar Agent reads your own `AGENTS.md` in Devixar's settings folder,
+  for every project, and passes on what MCP servers say about their
+  tools. An extension hook `on = ["agent"]` adds what it prints to the
+  agent's instructions when a conversation begins; it takes Claude Code's
+  SessionStart hook input and output.
+
+### Changed
+
+- Devixar Agent makes up to 200 model calls for one prompt, up from 60,
+  which stopped longer tasks partway; at the limit it says that "go on"
+  carries on.
+- Denied commands: an entry's words follow the program past its options,
+  so `docker run` no longer refuses `docker exec web npm run build` or
+  `docker compose run`; short options are found by their letters, in any
+  order and bundle (`rm -rf` refuses `rm -fr`, `rm -r` refuses `rm -rf`);
+  and `sudo` refuses `sudo make`, which it did not.
+- Excluded commands: each command of the line counts, so
+  `cd web && docker compose up` runs outside the sandbox.
+
+### Fixed
+
+- Devixar Agent in a terminal: ↑ and ↓ move in the `/` list, and Enter
+  runs the highlighted command (`/` then Enter ran nothing). `/mode` and
+  `/model` open a list to choose from, with ↑ ↓ and Enter; typing narrows
+  the models. `/mode` no longer just moved to the next mode.
+- Terminal: a character the font lacks, drawn from another font wider than
+  its cell, no longer pushes the rest of its line out of place (the space
+  after it went missing). Plan mode's mark in the chat is ‖, which fonts
+  have: ⏸ was blank in Devixar's terminal.
+- Devixar Agent's model lists (`/model`, the Agent tool window, Settings)
+  leave out models that do not chat: embeddings such as `BAAI/bge-m3`
+  (with its organization in front, it got through), rerankers, speech,
+  images and moderation, by name or by what the provider's list says.
+  A model listed under two spellings (`Qwen/Qwen4-35B-A3B` and
+  `qwen/qwen4-35b-a3b`, `zai-org/GLM-5.3` and `z-ai/glm-5.3`) is listed
+  once, in the spelling of settings.toml's `model` when it is one of them.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added
@@ -916,7 +973,8 @@ The first release.
   app or the terminal, before tasks and git operations, and on closing a
   tab; it never overwrites a file changed on disk.
 
-[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/Vallic/Devixar/releases/tag/v0.3.1
 [0.3.0]: https://github.com/Vallic/Devixar/releases/tag/v0.3.0
 [0.2.6]: https://github.com/Vallic/Devixar/releases/tag/v0.2.6
 [0.2.5]: https://github.com/Vallic/Devixar/releases/tag/v0.2.5
