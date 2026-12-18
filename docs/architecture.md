@@ -57,9 +57,12 @@ Highlighting uses tree-sitter; the terminal uses alacritty's terminal engine.
 | `src/app_root.rs` | Windows: what each shows (the start screen or a project), which window shows which project, opening new ones and what other starts hand over |
 | `src/instance.rs` | Running once: a second start hands its folders and files to the running Devixar over a socket |
 | `src/welcome.rs`, `src/projects.rs` | The start screen and the project list |
+| `src/new_project.rs` | New Project…: the dialog, the folder, `git init` and a language's starter (`cargo init`, `go mod init`, …) |
 | `src/debugger/` | Breakpoints, the Debug window, Delve (DAP) and Xdebug (DBGp) clients |
 | `src/code_style.rs` | Code style: presets, `.editorconfig`, formatters |
 | `src/diff_view.rs`, `src/local_history.rs`, `src/local_history_view.rs` | Diffs, and local history |
+| `src/merge_view.rs` | Resolving merge conflicts: side by side or unified, and the model of the choices |
+| `src/text_rename.rs`, `src/workspace/rename.rs` | Rename by text where no language server can: a symbol, and what names a renamed or moved file, chosen place by place |
 | `src/tree_search.rs` | The Search tool window (text in files) |
 | `src/grammars.rs`, `assets/grammars/` | Grammars beyond GPUI Kit's (XML, SCSS, HCL, Twig, VCL, Dockerfile, nginx, INI) |
 | `crates/tree-sitter-dockerfile/` | The Dockerfile grammar, vendored (its crate needs an older tree-sitter) |

@@ -1,6 +1,6 @@
 //! The start screen: every project opened before, grouped by language or by
-//! the folder it is in, or listed latest first, with a search box, Open…
-//! and Settings. Projects can be given a name of their own.
+//! the folder it is in, or listed latest first, with a search box, New
+//! Project…, Open… and Settings. Projects can be given a name of their own.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -633,6 +633,23 @@ impl Render for Welcome {
                             .on_click(|_, window, cx| {
                                 crate::settings_view::import_projects(window, cx)
                             }),
+                    )
+                    .child(
+                        Button::new("welcome-new")
+                            .icon(IconName::Plus)
+                            .label("New Project…")
+                            .outline()
+                            .small()
+                            .on_click(cx.listener(|_, _, window, cx| {
+                                let this = cx.entity().downgrade();
+                                crate::new_project::dialog(
+                                    move |root, window, cx| {
+                                        _ = this.update(cx, |w, cx| w.open(root, window, cx));
+                                    },
+                                    window,
+                                    cx,
+                                )
+                            })),
                     )
                     .child(
                         Button::new("welcome-open")

@@ -125,7 +125,7 @@ Windows zip doesn't.
 ## Windows
 
 Each window shows one project. The project's menu (its name at the top
-left) has Open Folder… and Recent Projects; Devixar asks whether to open the
+left) has New Project…, Open Folder… and Recent Projects; Devixar asks whether to open the
 project in a new window or in this one, in place of its project. Tick
 "Remember my choice" to stop asking, or set it in Settings → Appearance →
 Open projects (`open_project_in` in [settings](settings.md)). A project that
@@ -171,6 +171,17 @@ The start screen lists your projects, grouped by language or by folder, or
 as one list with the latest opened first (`project_grouping = "language"`,
 `"location"` or `"recent"` in [settings](settings.md)). Projects can have names of your own: Rename… in a
 project's menu.
+
+**New Project…** (also in the project's menu and in Find Action) makes a
+folder for a new project and opens it. Give it a name and the folder to put
+it in: the folder of the project you opened last is filled in, and
+**Browse…** picks another. **Start with** fills it using a language's own
+tool, if it is installed: `cargo init` for Rust, `go mod init` for Go,
+`npm init` for Node.js, `uv init` for Python or `composer init` for PHP.
+**Create a Git repository** runs `git init` first. A name that is taken
+already (unless the folder is empty) is refused. The new project is
+[trusted](trusted-projects.md), since you made it. If the tool fails, the
+project still opens, and a message says what went wrong.
 
 **Import…** brings over the projects of JetBrains IDEs and VS Code: it lists
 the folders on their lists that still exist, and you tick the ones you want.
