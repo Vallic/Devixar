@@ -1116,7 +1116,10 @@ mod tests {
         assert_eq!(merge.conflicts[0].base, None);
         let merged = merged_with_bases(&dir, "a.txt").unwrap();
         merge.fill_bases(&crate::merge_view::Merge::parse(&merged).unwrap());
-        assert_eq!(merge.result_lines(0), ["two\n"]);
+        // The base takes the file's line endings: Git for Windows writes
+        // the conflict with CRLF while its stages have LF.
+        let eol = if file.contains("\r\n") { "\r\n" } else { "\n" };
+        assert_eq!(merge.result_lines(0), [format!("two{eol}")]);
         // Resolved: git keeps no versions.
         run(&["add", "a.txt"]);
         assert_eq!(merged_with_bases(&dir, "a.txt"), None);
