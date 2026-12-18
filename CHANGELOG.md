@@ -7,14 +7,36 @@ All notable changes to Devixar are recorded here. The format follows
 A release's section is its release notes: the GitHub release shows it, and so
 does the app when it offers the update (docs/releasing.md).
 
-## [0.3.1] - 2026-12-17
+## [0.3.2] - 2026-12-18
 
 ### Added
 
+- Resolve Conflicts… shows a file's conflicts side by side, as JetBrains
+  does: the current change on the left, the incoming one on the right and
+  the result between them. » and « put a side's lines in the result (both,
+  in the order you take them), × leaves them out, and the pen edits the
+  result by hand. While a conflict is open, the result shows the text both
+  sides changed, which Devixar asks Git for. **Unified** shows each
+  conflict's two sides one above the other, as before; switching keeps the
+  choices.
+- The project tree's Git menu has Resolve Conflicts… for a file in
+  conflict, or for a folder with one.
+- Rename (Shift+F6) works where the language server can't, such as
+  intelephense without its licence: Devixar finds the name by text in the
+  project's files and lists each place to untick before anything changes.
+  A PHP or shell `$variable` is renamed in its own file only.
+- Renaming or moving a file or folder in the project tree offers to update
+  what names it as text, such as a Twig `include`, a `require` or a path
+  in a `.libraries.yml`, when no language server did.
+- The editor's right-click menu has Find Usages, and Refactor → Rename….
 - New Project…, on the start screen, in the project's menu and in Find
   Action: makes a folder for a new project, with a Git repository and a
   language's own starter if you want (`cargo init`, `go mod init`,
   `npm init`, `uv init` or `composer init`, those installed), and opens it.
+
+## [0.3.1] - 2026-12-17
+
+### Added
 
 - Devixar Agent in a terminal queues messages as the Agent tool window
   does: what you type while it works shows beside the spinner, Enter
@@ -978,7 +1000,8 @@ The first release.
   app or the terminal, before tasks and git operations, and on closing a
   tab; it never overwrites a file changed on disk.
 
-[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/Vallic/Devixar/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/Vallic/Devixar/releases/tag/v0.3.2
 [0.3.1]: https://github.com/Vallic/Devixar/releases/tag/v0.3.1
 [0.3.0]: https://github.com/Vallic/Devixar/releases/tag/v0.3.0
 [0.2.6]: https://github.com/Vallic/Devixar/releases/tag/v0.2.6

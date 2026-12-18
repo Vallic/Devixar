@@ -2857,6 +2857,29 @@ impl LspStore {
         Ok(summary)
     }
 
+    /// Who renames a symbol in `path`: its language server, or no one yet
+    /// (it is starting), or Devixar by text, with why.
+    pub fn rename_by(&self, path: &Path) -> RenameBy {
+        let Some(doc) = self.docs.get(path) else {
+            return RenameBy::Text("No language server here can rename.".into());
+        };
+        match self.servers.get(&doc.server) {
+            Some(ServerState::Running(server)) => {
+                let can = server
+                    .capabilities()
+                    .and_then(|c| c.rename_provider)
+                    .is_some_and(|p| !matches!(p, lsp::OneOf::Left(false)));
+                if can {
+                    RenameBy::Server
+                } else {
+                    RenameBy::Text(format!("{} can't rename.", server.name))
+                }
+            }
+            Some(ServerState::Starting(server)) => RenameBy::Starting(server.name.clone()),
+            _ => RenameBy::Text(format!("{} isn't running.", doc.server)),
+        }
+    }
+
     /// The server for a request about `path`, if it has `capability`.
     fn capable(
         &self,
@@ -3183,6 +3206,14 @@ impl LspStore {
 }
 
 /// How many files and edits a workspace edit changed.
+/// Who renames a symbol: see [`LspStore::rename_by`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenameBy {
+    Server,
+    Starting(String),
+    Text(String),
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EditSummary {
     pub files: usize,

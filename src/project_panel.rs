@@ -155,6 +155,9 @@ pub enum ProjectPanelEvent {
     Rename {
         from: PathBuf,
         to: PathBuf,
+        /// When no language server changes what names it, offer the
+        /// places that name it as text: for one file, not for many moved.
+        references: bool,
     },
     GitHistory(PathBuf),
     GitDiff(PathBuf),
@@ -163,6 +166,9 @@ pub enum ProjectPanelEvent {
     /// Replace a file or folder with its version on another branch.
     GitGetFromBranch(PathBuf),
     GitBlame(PathBuf),
+    /// Resolve the merge conflicts of a file, or of the first one in a
+    /// folder.
+    GitResolve(PathBuf),
     LocalHistory(PathBuf),
     Reformat(PathBuf),
     /// Open a web page in the browser: as a file, or served (`true`).
@@ -855,8 +861,13 @@ impl ProjectPanel {
     /// and language servers may fix the imports that name the files.
     fn move_paths(&mut self, pairs: Vec<(PathBuf, PathBuf)>, cx: &mut Context<Self>) {
         self.cut.clear();
+        let references = pairs.len() == 1;
         for (from, to) in pairs {
-            cx.emit(ProjectPanelEvent::Rename { from, to });
+            cx.emit(ProjectPanelEvent::Rename {
+                from,
+                to,
+                references,
+            });
         }
         cx.notify();
     }
@@ -1047,6 +1058,7 @@ impl ProjectPanel {
             cx.emit(ProjectPanelEvent::Rename {
                 from: path.clone(),
                 to: target,
+                references: true,
             });
             let _ = panel;
             Ok(())
@@ -1558,12 +1570,23 @@ impl ProjectPanel {
                     }
                     let gp = p.clone();
                     let git_panel = panel.clone();
+                    let in_conflict = git_state == Some(crate::git::FileState::Conflict);
                     menu.submenu("Git", window, cx, move |sub, _, _| {
                         let p = gp.clone();
                         let item = |label: &'static str, f: MenuAction| {
                             menu_entry(git_panel.clone(), label, f)
                         };
                         let mut sub = sub;
+                        if in_conflict {
+                            sub = sub
+                                .item(item("Resolve Conflicts…", {
+                                    let p = p.clone();
+                                    Box::new(move |_, _, cx| {
+                                        cx.emit(ProjectPanelEvent::GitResolve(p.clone()))
+                                    })
+                                }))
+                                .separator();
+                        }
                         if !is_dir {
                             sub = sub
                                 .item(item("Show Diff", {

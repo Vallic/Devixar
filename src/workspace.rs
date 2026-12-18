@@ -170,6 +170,7 @@ pub fn init(cx: &mut App) {
 mod agent;
 mod hooks;
 mod ide;
+mod rename;
 mod trust;
 
 type MenuAction = Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
@@ -929,7 +930,7 @@ impl Workspace {
     }
 
     /// Path of `path` in its repository, and the repository's top folder.
-    fn repo_path(path: &Path) -> Option<(PathBuf, String)> {
+    pub(crate) fn repo_path(path: &Path) -> Option<(PathBuf, String)> {
         let dir = if path.is_dir() { path } else { path.parent()? };
         let top = git::toplevel(dir)?;
         let path = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -1548,7 +1549,9 @@ impl Workspace {
                 this.apply_resolution(target, text, window, cx)
             });
         });
-        if !crate::diff_view::open_conflicts(rel.clone(), &text, on_apply, window, cx) {
+        let opened =
+            crate::merge_view::open(&path, &self.root, rel.clone(), &text, on_apply, window, cx);
+        if !opened {
             window.push_notification(
                 format!("{rel} has no conflict markers left. Mark it resolved in the Git tool window (✓) when it is ready."),
                 cx,
@@ -2813,6 +2816,19 @@ impl Workspace {
             ProjectPanelEvent::GitBlame(path) => {
                 self.show_git_blame(path.clone(), None, window, cx)
             }
+            ProjectPanelEvent::GitResolve(path) => {
+                // A folder: its first file in conflict.
+                let file = if path.is_dir() {
+                    let files = self.editor.read(cx).conflicted_files();
+                    files.into_iter().find(|file| file.starts_with(path))
+                } else {
+                    Some(path.clone())
+                };
+                match file {
+                    Some(file) => self.resolve_conflicts(file, window, cx),
+                    None => window.push_notification("No files with merge conflicts there.", cx),
+                }
+            }
             ProjectPanelEvent::LocalHistory(path) => {
                 crate::local_history_view::open(self.root.clone(), path.clone(), window, cx)
             }
@@ -2838,18 +2854,23 @@ impl Workspace {
             ProjectPanelEvent::FilesChanged => {
                 self.rescan_files(cx);
             }
-            ProjectPanelEvent::Rename { from, to } => {
-                self.rename_path(from.clone(), to.clone(), window, cx)
-            }
+            ProjectPanelEvent::Rename {
+                from,
+                to,
+                references,
+            } => self.rename_path(from.clone(), to.clone(), *references, window, cx),
         }
     }
 
     /// Renames or moves a file or folder: the language servers change what
-    /// names it first, and its open tabs follow it.
+    /// names it first, and its open tabs follow it. With `references`, when
+    /// no server changed anything, the places that name it as text are
+    /// offered to change too.
     fn rename_path(
         &mut self,
         from: PathBuf,
         to: PathBuf,
+        references: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2870,6 +2891,9 @@ impl Workspace {
                     });
                     ws.project
                         .update(cx, |project, cx| project.renamed(&from, &to, cx));
+                    if summary.edits == 0 && references {
+                        ws.offer_reference_update(from.clone(), to.clone(), window, cx);
+                    }
                     if summary.edits > 0 {
                         window.push_notification(
                             format!(
@@ -6032,6 +6056,20 @@ impl Workspace {
         let Some((path, _, text, offset)) = self.cursor(cx) else {
             return;
         };
+        match self.lsp.read(cx).rename_by(&path) {
+            crate::lsp::RenameBy::Server => {}
+            crate::lsp::RenameBy::Starting(server) => {
+                window.push_notification(
+                    format!("{server} is starting: rename again when it is ready."),
+                    cx,
+                );
+                return;
+            }
+            crate::lsp::RenameBy::Text(reason) => {
+                self.rename_by_text(path, text.to_string(), offset, reason, window, cx);
+                return;
+            }
+        }
         let prepare = self.lsp.read(cx).prepare_rename(&path, &text, offset, cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = prepare.await;

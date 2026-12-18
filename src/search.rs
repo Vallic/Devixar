@@ -552,7 +552,7 @@ pub fn added_and_removed<'a, T: Ord>(old: &'a [T], new: &'a [T]) -> (Vec<&'a T>,
 /// A walk of the files in `scope`: without what `.gitignore` and the other
 /// ignore files leave out, unless `include_ignored`, and only what `mask`
 /// lets through. Never `.git`.
-fn walker(scope: &Path, include_ignored: bool, mask: Option<&Mask>) -> ignore::Walk {
+pub(crate) fn walker(scope: &Path, include_ignored: bool, mask: Option<&Mask>) -> ignore::Walk {
     walk_builder(scope, include_ignored, mask).build()
 }
 

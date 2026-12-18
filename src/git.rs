@@ -660,6 +660,56 @@ pub fn head_text(file: &Path) -> Option<String> {
     })
 }
 
+/// The file merged again from the three versions git keeps while a merge
+/// is under way (base, current, incoming), with each conflict's base in its
+/// markers (`zdiff3`, else `diff3`): for conflicts whose markers in the file
+/// have none. None when git has no such versions, as once the file is added.
+pub fn merged_with_bases(top: &Path, rel: &str) -> Option<String> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let show = |stage: u8| git(top, &["show", &format!(":{stage}:{rel}")]).ok();
+    let (base, current, incoming) = (show(1)?, show(2)?, show(3)?);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("devixar-merge-{}-{next}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let mut paths = Vec::new();
+    for (name, text) in [
+        ("current", &current),
+        ("base", &base),
+        ("incoming", &incoming),
+    ] {
+        let path = dir.join(name);
+        if std::fs::write(&path, text).is_err() {
+            _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        paths.push(path);
+    }
+    let mut merged = None;
+    for style in ["--zdiff3", "--diff3"] {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["merge-file", "-p", style])
+            .args(["-L", "current", "-L", "base", "-L", "incoming"])
+            .args(&paths)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output();
+        // The exit code is the number of conflicts; an unknown option, as
+        // `--zdiff3` before Git 2.35, is 129.
+        if let Ok(output) = output
+            && output
+                .status
+                .code()
+                .is_some_and(|code| (0..128).contains(&code))
+        {
+            merged = Some(String::from_utf8_lossy(&output.stdout).into_owned());
+            break;
+        }
+    }
+    _ = std::fs::remove_dir_all(&dir);
+    merged
+}
+
 /// The commit HEAD is at; it changes with a commit, a switch, a pull.
 pub fn head_oid(root: &Path) -> Option<String> {
     git(root, &["rev-parse", "--verify", "--quiet", "HEAD"])
@@ -1032,6 +1082,44 @@ mod tests {
         assert_eq!(status(&dir).unwrap()[0].area, Area::Unstaged);
         commit(&dir, "Second message", true).unwrap();
         assert_eq!(last_message(&dir).as_deref(), Some("Second message"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merges_a_conflict_again_with_its_base() {
+        let dir = std::env::temp_dir().join(format!("devixar-merge-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::trust::trust_here(&dir);
+        let run = |args: &[&str]| git(&dir, args).unwrap();
+        run(&["init", "--quiet", "--initial-branch=main"]);
+        run(&["config", "user.name", "Ana Author"]);
+        run(&["config", "user.email", "ana@example.invalid"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        // Markers without the base, whatever the user's own setting.
+        run(&["config", "merge.conflictStyle", "merge"]);
+        let commit = |text: &str| {
+            std::fs::write(dir.join("a.txt"), text).unwrap();
+            run(&["commit", "--quiet", "-am", text]);
+        };
+        std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "--quiet", "-m", "base"]);
+        run(&["switch", "--quiet", "-c", "feature"]);
+        commit("one\n2 feature\nthree\n");
+        run(&["switch", "--quiet", "main"]);
+        commit("one\n2 main\nthree\n");
+        assert!(git(&dir, &["merge", "--quiet", "--no-edit", "feature"]).is_err());
+
+        let file = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+        let mut merge = crate::merge_view::Merge::parse(&file).unwrap();
+        assert_eq!(merge.conflicts[0].base, None);
+        let merged = merged_with_bases(&dir, "a.txt").unwrap();
+        merge.fill_bases(&crate::merge_view::Merge::parse(&merged).unwrap());
+        assert_eq!(merge.result_lines(0), ["two\n"]);
+        // Resolved: git keeps no versions.
+        run(&["add", "a.txt"]);
+        assert_eq!(merged_with_bases(&dir, "a.txt"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

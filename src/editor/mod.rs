@@ -3408,7 +3408,7 @@ impl EditorPane {
             // would be a cycle that never frees the buffer (nor the language
             // server its providers hold).
             let state = state.downgrade();
-            move |menu: PopupMenu, _: &mut Window, cx: &mut Context<PopupMenu>| {
+            move |menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>| {
                 let Some(state) = state.upgrade() else {
                     return menu;
                 };
@@ -3424,8 +3424,17 @@ impl EditorPane {
                 let menu = editing_menu(menu, state.read(cx).context_menu_capabilities())
                     .separator()
                     .menu("Go to Declaration", Box::new(GoToDefinition))
+                    .menu("Find Usages", Box::new(FindUsages))
                     .menu("Quick Documentation", Box::new(ShowHover))
                     .menu("Parameter Info", Box::new(ParameterInfo))
+                    .submenu("Refactor", window, cx, {
+                        let focus = state.read(cx).focus_handle(cx);
+                        move |sub, _, _| {
+                            sub.action_context(focus.clone())
+                                .menu("Rename…", Box::new(RenameSymbol))
+                                .menu("Show Code Actions", Box::new(ToggleCodeActions))
+                        }
+                    })
                     .separator()
                     .menu(
                         if selection {
@@ -4633,6 +4642,23 @@ fn wraps(setting: &str, path: &Path, language: Option<&LanguageDef>) -> bool {
                         ["txt", "text", "rst", "adoc"].contains(&ext.to_ascii_lowercase().as_str())
                     })
         }
+    }
+}
+
+/// The indentation of the file at `path` in the project at `root`: its code
+/// style, or else what its text uses.
+pub fn indent_of(
+    path: &Path,
+    root: &Path,
+    language: Option<&crate::languages::LanguageDef>,
+    text: &str,
+    cx: &App,
+) -> TabSize {
+    let settings = Settings::global(cx);
+    let style = code_style::resolve(path, root, language, &settings.code_style);
+    TabSize {
+        tab_size: style.indent_size.unwrap_or(settings.tab_size),
+        hard_tabs: style.hard_tabs.unwrap_or_else(|| indented_with_tabs(text)),
     }
 }
 

@@ -154,18 +154,39 @@ open one shows a bar above the editor: **Resolve Conflicts…** and **Mark
 Resolved**. **Git: Resolve Conflicts…** (Ctrl+Alt+Shift+M, also in the
 editor's right-click menu and Find Action) does the same for the open file,
 or, when it has no conflicts, for the first conflicted file of the project.
+In the project tree, right-click a file in conflict (red), or a folder with
+one, → **Git → Resolve Conflicts…**.
 
-The resolver shows the file with each conflict in place. The bar above it
-works on one conflict at a time: the arrows (or the conflict's own row) pick
-it, then Accept Current (your side, HEAD), Accept Incoming (theirs) or Accept
-Both; the bar then moves on to the next open conflict, and Undo takes a
-choice back. **All Current** and **All Incoming** decide every conflict at
-once. **Apply and Mark Resolved**, once every conflict has a side, writes the
+The resolver shows the file side by side, as JetBrains does: the current
+change on the left (your side, HEAD), the incoming one on the right
+(theirs), and the result between them, scrolling together. Each conflict
+has its own buttons:
+
+- **»** puts the current lines in the result, **«** the incoming ones. Take
+  both and they come in the order you took them.
+- **×** leaves that side's lines out.
+- The pen edits the conflict's result by hand (**Done** keeps it, **Cancel**
+  or Escape drops it), and the arrow undoes the conflict's choices.
+
+While a conflict is open, the result shows the text both sides changed:
+from the markers when Git wrote them with it (`merge.conflictStyle` diff3
+or zdiff3), else from the three versions Git keeps during the merge. The
+changes Git merged by itself are already in all three columns.
+
+**Unified** shows the file in one column instead, each conflict's two sides
+one above the other with its own Accept buttons. Switching between the two
+keeps the choices made.
+
+The bar above works on the conflict in focus: the arrows (or a click on a
+conflict) pick it, then Accept Current, Accept Incoming or Accept Both
+decide it and move on to the next open conflict, and Undo takes a choice
+back. **All Current** and **All Incoming** decide every conflict at once.
+**Apply and Mark Resolved**, once every conflict is resolved, writes the
 result into the file (one Ctrl+Z takes it back) and runs `git add` on it.
 **Mark Resolved** (or the ✓ beside the file in the Git window) adds the file
 as it is, after you edited it by hand. During a rebase, "current" is the
-branch being rebased onto; the marker labels on the buttons say which is
-which.
+branch being rebased onto; the marker labels in the column names and on the
+buttons say which is which.
 
 ## Comparing
 

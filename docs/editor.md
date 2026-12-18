@@ -34,7 +34,12 @@ the selected folder (a file's folder when a file is selected), and Ctrl+D
 duplicates: a copy that would take an existing name is called `a copy.txt`,
 then `a copy 2.txt`. Drag rows onto a folder to move them, after a
 question; open tabs follow, and language servers may update the imports
-that name them. Files dropped from a file manager are copied in. Copied
+that name them. When you rename or move one file or folder and no
+language server changed anything, Devixar looks for what names it as text
+and lists the places to update, as Rename does: its name (a Twig
+`include 'partials/line.html.twig'`, a `require`), its path from the
+project's folder after a move, and for a folder, `css/` in the files
+beside it (`css/cart.css` in a `.libraries.yml`). Files dropped from a file manager are copied in. Copied
 files paste into other apps as their paths; on macOS and Windows files
 copied in a file manager paste into the tree, on Linux the file manager's
 text does when it is only paths.
@@ -465,9 +470,22 @@ Find Usages lists every place with a preview of its line in the Usages
 tool window at the bottom, where it stays while you go through it with Up,
 Down and Enter. Show Usages (Ctrl+Alt+F7) shows them in a list to choose
 from instead; type to filter.
-Rename changes the name everywhere the language server knows of, in open
-and closed files, and says how many places changed; Ctrl+Z undoes it in
-an open file. Alt+Enter offers what the server has for the cursor or the
+Find Usages and Refactor → Rename… are also in the editor's right-click
+menu. Rename changes the name everywhere the language server knows of, in
+open and closed files, and says how many places changed; Ctrl+Z undoes it
+in an open file.
+
+Where no language server can rename (intelephense without its paid
+licence, or a file with no server), Rename finds the name by text instead:
+as a whole word, in the project's files without what `.gitignore` leaves
+out. It lists each place with its line, to untick what is something else
+before anything changes, as text can't tell one class's `total()` from
+another's. A PHP or shell `$variable` is renamed in its own file only;
+renaming a function, variables with its name are listed but not ticked.
+Open files change in their tab, where Ctrl+Z undoes it; the others change
+on disk, with their content before kept in Local History.
+
+Alt+Enter offers what the server has for the cursor or the
 selection: fixes for the problem on the line, extract method or variable,
 inline, add the missing import, and so on, depending on the language
 server.
